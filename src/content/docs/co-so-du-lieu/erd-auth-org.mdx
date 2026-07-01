@@ -1,0 +1,517 @@
+---
+title: "ERD — Người dùng, Tổ chức & Nhân sự"
+description: Sơ đồ quan hệ thực thể cho domain Người dùng, Tổ chức, RBAC động và Nhân sự — đọc trực tiếp từ prisma/schema.prisma.
+sidebar:
+  order: 2
+---
+
+## Các model trong domain
+
+| Model | Vai trò |
+|---|---|
+| `User` | Tài khoản đăng nhập hệ thống (nhân viên hoặc phụ huynh) |
+| `Account` | Liên kết OAuth provider (NextAuth) |
+| `VerificationToken` | Token xác minh email (NextAuth) |
+| `OtpRequest` | Yêu cầu OTP (hash) để kích hoạt / reset mật khẩu |
+| `OtpDeliveryLog` | Log mỗi lần gửi OTP qua provider (Resend / SpeedSMS) |
+| `UserPermissionGrant` | Quyền per-user (ALLOW/DENY) bổ sung ngoài role matrix |
+| `OrgUnit` | Cây tổ chức: ROOT → HO, CS1, CS2 độc lập ngang hàng |
+| `RoleDef` | Định nghĩa role động (HO_ACCOUNTANT, CENTER_MANAGER...) |
+| `RolePermission` | Cặp (role, action, scopeType) trong DB |
+| `UserOrgRole` | Gán user vào OrgUnit với RoleDef + thời hạn hiệu lực |
+| `Center` | Cơ sở vật lý (CS1, CS2) — legacy, song song OrgUnit |
+| `CenterSetting` | Cấu hình ghi đè theo cơ sở (key/valueJson) |
+| `DepartmentDef` | Danh mục phòng ban động (thay enum Department) |
+| `Employee` | Hồ sơ nhân viên (3 tier: cơ bản / HR / mở rộng) |
+| `EmployeeOrgAssignment` | Kiêm nhiệm nhân sự vào OrgUnit (không sinh quyền) |
+| `EmployeeCheckin` | Bản ghi chấm công QR + GPS + geofence |
+| `ShiftRegistration` | Đăng ký ca làm việc của nhân viên theo ngày |
+| `WorkShiftConfig` | Cấu hình ca (giờ + sai số) per-center trong DB |
+| `TimesheetAdjustmentRequest` | Yêu cầu chỉnh công của nhân viên |
+| `TimesheetEditLog` | Log mỗi lần chỉnh bản ghi công (ai, từ/đến, lý do) |
+| `CenterDayChecklist` | Checklist mở/đóng cơ sở theo ngày |
+| `TeacherProfile` | Hồ sơ chuyên môn giáo viên (1-1 với User) |
+| `TeacherCourse` | Khóa học giáo viên dạy được (n-n TeacherProfile ↔ Course) |
+| `TeacherReview` | Đánh giá nội bộ / dự giờ giáo viên |
+| `JobPosting` | Tin tuyển dụng |
+| `JobApplication` | Hồ sơ ứng tuyển |
+| `RbacAuditLog` | Audit thay đổi role / permission / assignment (RBAC) |
+| `RbacShadowDiff` | Log so sánh kết quả can() v1 vs v2 (shadow mode) |
+| `RoleAuditLog` | Audit thay đổi User.role gắn với Employee |
+| `UserAuditLog` | Audit mọi thay đổi tài khoản User |
+| `PermissionGrantAuditLog` | Audit thay đổi UserPermissionGrant |
+
+---
+
+## Diagram 1 — Auth & Người dùng
+
+```mermaid
+erDiagram
+    User {
+        string id PK
+        string email "unique"
+        string password
+        Role role "primary role"
+        Role[] roles "multi-role"
+        string centerId FK
+        string orgUnitId FK
+        string employeeId FK "unique"
+        AccountStatus accountStatus
+        bool isActive
+        datetime deletedAt
+        int tokenVersion
+        datetime lastLoginAt
+        datetime createdAt
+    }
+    Account {
+        string id PK
+        string userId FK
+        string provider
+        string providerAccountId
+        string access_token
+        datetime expires_at
+    }
+    VerificationToken {
+        string identifier
+        string token "unique"
+        datetime expires
+    }
+    OtpRequest {
+        string id PK
+        string target "email hoac SDT"
+        OtpChannel channel
+        OtpPurpose purpose
+        string codeHash "HMAC-SHA256"
+        datetime expiresAt
+        int attempts
+        int maxAttempts
+        datetime verifiedAt
+        datetime consumedAt
+        string userId FK
+        datetime createdAt
+    }
+    OtpDeliveryLog {
+        string id PK
+        string otpRequestId FK
+        OtpChannel channel
+        string target
+        string provider "resend | speedsms"
+        string status "SENT | FAILED"
+        string error
+        datetime createdAt
+    }
+    UserPermissionGrant {
+        string id PK
+        string userId FK
+        string action "leads:edit..."
+        GrantType grant "ALLOW | DENY"
+        string reason
+        string grantedBy FK
+        datetime createdAt
+    }
+    UserAuditLog {
+        string id PK
+        string userId FK
+        string action "CREATE | UPDATE | DISABLE..."
+        string changedByUserId
+        string changedByName
+        json oldValues
+        json newValues
+        string[] changedFields
+        datetime createdAt
+    }
+    PermissionGrantAuditLog {
+        string id PK
+        string userId FK
+        string grantId
+        string actionKey
+        string action "ADD | UPDATE | REMOVE"
+        string changedByUserId
+        string oldGrant
+        string newGrant
+        datetime createdAt
+    }
+
+    User ||--o{ Account : "OAuth accounts"
+    User ||--o{ OtpRequest : "OTP requests"
+    OtpRequest ||--o{ OtpDeliveryLog : "delivery logs"
+    User ||--o{ UserPermissionGrant : "grants"
+    User ||--o{ UserAuditLog : "audit trail"
+    User ||--o{ PermissionGrantAuditLog : "grant audit"
+```
+
+---
+
+## Diagram 2 — Tổ chức & RBAC động
+
+```mermaid
+erDiagram
+    OrgUnit {
+        string id PK
+        OrgUnitType type "ROOT|HO|CENTER|CAMPUS..."
+        string code "unique: SATAROBO,HO,CS1,CS2"
+        string name
+        string parentId FK
+        string centerId FK "unique, only CENTER"
+        bool isActive
+        datetime deletedAt
+        datetime createdAt
+    }
+    RoleDef {
+        string id PK
+        string code "unique: HO_ACCOUNTANT..."
+        string name
+        bool isSystem "SUPER_ADMIN/PARENT: khong xoa"
+        bool isActive
+        datetime createdAt
+    }
+    RolePermission {
+        string roleId PK,FK
+        string action PK "validate qua ACTION_REGISTRY"
+        ScopeType scopeType "GLOBAL|CENTER|CLASS|OWN..."
+    }
+    UserOrgRole {
+        string userId PK,FK
+        string orgUnitId PK,FK
+        string roleId PK,FK
+        datetime effectiveFrom
+        datetime effectiveTo "null = vo thoi han"
+        AssignStatus status "ACTIVE|SUSPENDED|EXPIRED"
+        string grantedById "audit: ai cap"
+        datetime createdAt
+    }
+    Center {
+        string id PK
+        string code "unique: CS1, CS2"
+        string name
+        string slug "unique"
+        string address
+        float latitude
+        float longitude
+        int allowedRadiusMeters
+        bool isActive
+        datetime createdAt
+    }
+    CenterSetting {
+        string orgUnitId PK,FK
+        string key PK "centerOverridable=true"
+        json valueJson
+        string updatedById
+        string updatedByName
+        datetime updatedAt
+    }
+    RbacAuditLog {
+        string id PK
+        string entity "ROLE|PERMISSION|ASSIGNMENT"
+        string entityId
+        string action "CREATE|UPDATE|DELETE|ASSIGN|REVOKE"
+        string changedByUserId
+        string changedByName
+        json oldValues
+        json newValues
+        string reason
+        datetime createdAt
+    }
+    RbacShadowDiff {
+        string id PK
+        string action "permission action"
+        string userId
+        bool v1 "ket qua can() v1"
+        bool v2 "ket qua can() v2"
+        string targetKey "centerId/classId..."
+        datetime createdAt
+    }
+
+    OrgUnit ||--o{ OrgUnit : "parent/children"
+    OrgUnit ||--o| Center : "maps to Center (type=CENTER)"
+    OrgUnit ||--o{ CenterSetting : "center settings"
+    RoleDef ||--o{ RolePermission : "permissions"
+    RoleDef ||--o{ UserOrgRole : "user assignments"
+    OrgUnit ||--o{ UserOrgRole : "scoped roles"
+```
+
+---
+
+## Diagram 3 — Nhân sự & Chấm công
+
+```mermaid
+erDiagram
+    Employee {
+        string id PK
+        string employeeCode "unique"
+        string fullName
+        string jobTitle
+        Department department "enum cu, dual-write"
+        string departmentId FK
+        string email "unique"
+        EmploymentStatus status "ACTIVE|ON_LEAVE|RESIGNED..."
+        ContractType contractType
+        Gender gender
+        datetime joinedAt
+        datetime endDate
+        int salaryRank
+        int bhxhBase "muc luong BHXH (VND)"
+        string nationalId "CCCD/CMND"
+        string centerId FK
+        string orgUnitId FK
+        string managerId FK "self-relation"
+        bool isCEO
+        bool isActive
+        bool isPublic
+        datetime createdAt
+    }
+    DepartmentDef {
+        string id PK
+        string code "unique: DAO_TAO, MARKETING..."
+        string name
+        bool isTeaching
+        bool isActive
+        datetime createdAt
+    }
+    EmployeeOrgAssignment {
+        string id PK
+        string employeeId FK
+        string orgUnitId FK
+        string roleInOrg "mo ta vai tro, khong phai RoleDef"
+        AssignmentType assignmentType "PRIMARY|SECONDARY|SUPPORT..."
+        datetime effectiveFrom
+        datetime effectiveTo
+        AssignStatus status
+        int allocationPercent "0..100 phan bo luong"
+        string createdById
+        datetime createdAt
+    }
+    RoleAuditLog {
+        string id PK
+        string employeeId FK
+        string fromRole "snapshot string"
+        string toRole "snapshot string"
+        string changedByUserId
+        string changedByName
+        string reason
+        datetime createdAt
+    }
+    TeacherProfile {
+        string id PK
+        string userId FK "unique"
+        TeacherRank rank "TRAINEE|JUNIOR|ADVANCED..."
+        EmploymentType employmentType "FULLTIME|PARTTIME"
+        TeacherStatus status "ACTIVE|ON_LEAVE|INACTIVE"
+        string bio
+        datetime createdAt
+    }
+    TeacherCourse {
+        string teacherProfileId PK,FK
+        string courseId PK,FK
+    }
+    TeacherReview {
+        string id PK
+        string teacherProfileId FK
+        string reviewerId FK "nullable"
+        string reviewerName "snapshot"
+        int score "1-5"
+        string note
+        datetime createdAt
+    }
+    JobPosting {
+        string id PK
+        string slug "unique"
+        string title
+        string department
+        JobStatus status "DRAFT|OPEN|CLOSED|PAUSED..."
+        ExperienceLevel experienceLevel
+        int openings
+        string authorId FK
+        datetime closesAt
+        datetime createdAt
+    }
+    JobApplication {
+        string id PK
+        string jobId FK
+        string name
+        string email
+        string phone
+        string cvUrl
+        ApplicationStatus status "PENDING|REVIEWING|ACCEPTED..."
+        datetime createdAt
+    }
+    EmployeeCheckin {
+        string id PK
+        string userId
+        string centerId FK
+        string orgUnitId FK
+        CheckinType type "CHECK_IN|CHECK_OUT"
+        datetime checkedAt
+        float latitude
+        float longitude
+        int distanceMeters
+        bool withinGeofence
+        string qrToken
+    }
+    ShiftRegistration {
+        string id PK
+        string userId FK
+        string centerId FK
+        string orgUnitId FK
+        datetime date "1 record/nhan vien/ngay"
+        WorkShift[] shifts
+        ShiftRegStatus status "REGISTERED|LEAVE_REQUESTED|APPROVED"
+        string note
+        datetime createdAt
+    }
+    WorkShiftConfig {
+        string id PK
+        string centerId FK "null = toan he thong"
+        string code "CA_SANG|CA_CHIEU|CA_TOI"
+        string name
+        string startTime "HH:MM"
+        string endTime "HH:MM"
+        int toleranceMinutes
+        bool isActive
+        datetime createdAt
+    }
+    TimesheetAdjustmentRequest {
+        string id PK
+        string userId FK
+        string centerId FK
+        string orgUnitId FK
+        datetime date
+        string reason
+        AdjustStatus status "PENDING|APPROVED|REJECTED"
+        string reviewedById
+        datetime reviewedAt
+        datetime createdAt
+    }
+    TimesheetEditLog {
+        string id PK
+        string userId "chu ban ghi cong"
+        datetime date
+        string field "CHECK_IN|CHECK_OUT"
+        string fromValue "gio cu"
+        string toValue "gio moi"
+        string reason
+        string editedById
+        string requestId "lien ket yeu cau"
+        datetime createdAt
+    }
+    CenterDayChecklist {
+        string id PK
+        string centerId FK
+        string orgUnitId FK
+        datetime date
+        bool openPower
+        bool openDevices
+        bool openRoomsReady
+        bool closePower
+        bool closeDevices
+        bool closeLock
+        string byUserId
+        datetime updatedAt
+    }
+
+    Employee ||--o| DepartmentDef : "departmentRef"
+    Employee ||--o{ EmployeeOrgAssignment : "kiemnhiem"
+    Employee ||--o{ RoleAuditLog : "role change log"
+    Employee ||--o{ Employee : "manager/subordinates"
+    Employee ||--o| TeacherProfile : "1-1 via User"
+    TeacherProfile ||--o{ TeacherCourse : "day duoc"
+    TeacherProfile ||--o{ TeacherReview : "danh gia"
+    JobPosting ||--o{ JobApplication : "applications"
+    Center ||--o{ EmployeeCheckin : "cham cong tai CS"
+    Center ||--o{ ShiftRegistration : "dang ky ca"
+    Center ||--o{ WorkShiftConfig : "cau hinh ca"
+    Center ||--o{ TimesheetAdjustmentRequest : "yeu cau chinh cong"
+    Center ||--o{ CenterDayChecklist : "checklist ngay"
+```
+
+---
+
+## Enum trong domain
+
+### Auth & OTP
+
+| Enum | Giá trị |
+|---|---|
+| `Role` | `SUPER_ADMIN` \| `CENTER_MANAGER` \| `HR` \| `SALES_CSM` \| `TEACHER` \| `MARKETING` \| `ACCOUNTANT` \| `PARENT` |
+| `GrantType` | `ALLOW` \| `DENY` |
+| `AccountStatus` | `PENDING_ACTIVATION` \| `ACTIVE` \| `DISABLED` |
+| `OtpChannel` | `EMAIL` \| `SMS` |
+| `OtpPurpose` | `ACTIVATION` \| `RESET` \| `CHANGE_CONTACT` |
+
+### Tổ chức & RBAC
+
+| Enum | Giá trị |
+|---|---|
+| `OrgUnitType` | `ROOT` \| `HO` \| `CENTER` \| `CAMPUS` \| `PARTNER` \| `FRANCHISE` |
+| `ScopeType` | `GLOBAL` \| `CENTER` \| `CLASS` \| `OWN` \| `CHILDREN` \| `ASSIGNED` |
+| `AssignStatus` | `ACTIVE` \| `SUSPENDED` \| `EXPIRED` |
+
+### Nhân sự
+
+| Enum | Giá trị |
+|---|---|
+| `Department` | `BAN_GIAM_DOC` \| `DAO_TAO` \| `MARKETING` \| `KINH_DOANH` \| `IT` \| `HANH_CHANH_NHAN_SU` \| `KE_TOAN` \| `TUYEN_SINH` \| `GIAO_VU` \| `GIANG_DAY` |
+| `EmploymentStatus` | `ACTIVE` \| `ON_LEAVE` \| `RESIGNED` \| `TERMINATED` |
+| `ContractType` | `FULLTIME` \| `PARTTIME` \| `INTERN` \| `FREELANCE` \| `THU_VIEC` \| `CHINH_THUC_XAC_DINH` \| `CHINH_THUC_KHONG_XAC_DINH` |
+| `Gender` | `MALE` \| `FEMALE` \| `OTHER` |
+| `AssignmentType` | `PRIMARY` \| `SECONDARY` \| `SUPPORT` \| `SUBSTITUTE` \| `SHARED` |
+
+### Giáo viên & Tuyển dụng
+
+| Enum | Giá trị |
+|---|---|
+| `TeacherRank` | `TRAINEE` \| `JUNIOR` \| `ADVANCED` \| `SENIOR` \| `EXPERT` |
+| `EmploymentType` | `FULLTIME` \| `PARTTIME` |
+| `TeacherStatus` | `ACTIVE` \| `ON_LEAVE` \| `INACTIVE` |
+| `JobStatus` | `DRAFT` \| `OPEN` \| `CLOSED` \| `ON_HOLD` \| `PAUSED` |
+| `ApplicationStatus` | `PENDING` \| `REVIEWING` \| `INTERVIEWED` \| `ACCEPTED` \| `REJECTED` |
+| `ExperienceLevel` | `ENTRY` \| `JUNIOR` \| `MID` \| `SENIOR` \| `EXPERT` |
+
+### Chấm công
+
+| Enum | Giá trị |
+|---|---|
+| `CheckinType` | `CHECK_IN` \| `CHECK_OUT` |
+| `WorkShift` | `CA_SANG` \| `CA_CHIEU` \| `CA_TOI` |
+| `ShiftRegStatus` | `REGISTERED` \| `LEAVE_REQUESTED` \| `APPROVED` |
+| `AdjustStatus` | `PENDING` \| `APPROVED` \| `REJECTED` |
+
+---
+
+## Quy ước & Ràng buộc nổi bật
+
+### Soft-delete
+- `User`, `OrgUnit` có cột `deletedAt` — query luôn filter `WHERE deletedAt IS NULL`.
+- `Employee.isActive` không phải soft-delete nhưng cũng được filter trong hầu hết query.
+
+### Unique constraints quan trọng
+| Model | Constraint |
+|---|---|
+| `UserOrgRole` | PK composite `(userId, orgUnitId, roleId)` — 1 user chỉ có 1 role per OrgUnit per RoleDef |
+| `UserPermissionGrant` | `UNIQUE(userId, action)` — 1 grant per action per user |
+| `ShiftRegistration` | `UNIQUE(userId, date)` — 1 bản ghi đăng ký ca/ngày/người |
+| `EmployeeCheckin` | `UNIQUE(userId, type, qrToken)` — chống chấm công trùng trong 1 window QR |
+| `CenterDayChecklist` | `UNIQUE(centerId, date)` — 1 checklist/ngày/cơ sở |
+| `OtpRequest` | Index `(target, purpose, createdAt)` — rate-limit phía app |
+
+### Audit trail
+- **`UserAuditLog`** — mọi thay đổi tài khoản User (role, trạng thái, mật khẩu).
+- **`PermissionGrantAuditLog`** — ADD / UPDATE / REMOVE grant per-user.
+- **`RoleAuditLog`** — thay đổi `User.role` gắn với Employee (cascade xóa khi Employee xóa).
+- **`RbacAuditLog`** — thay đổi RoleDef / RolePermission / UserOrgRole (RBAC động).
+- **`AuditLog`** (bảng hợp nhất A0-06) — 1 bảng cho mọi module, scoped theo `orgUnitId`.
+- **`TimesheetEditLog`** — mỗi lần chỉnh công, ai sửa, từ giờ nào đến giờ nào.
+
+### Quan hệ đáng chú ý
+- `User` ↔ `Employee` 1-1 qua `User.employeeId` (nullable, unique) — nhân viên có tài khoản thì link, phụ huynh thì không.
+- `OrgUnit` tự tham chiếu `parentId` để dựng cây — ROOT → HO/CS1/CS2 ngang hàng. HO **không** là cha của CS1/CS2.
+- `OrgUnit` ↔ `Center` 1-1 qua `OrgUnit.centerId` (chỉ `type=CENTER`) — Phase A song song centerId cũ.
+- `EmployeeOrgAssignment.allocationPercent` phân bổ chi phí/lương khi kiêm nhiệm — **không sinh quyền** (quyền chỉ từ `UserOrgRole`).
+- `Employee.managerId` self-relation để dựng cây quản lý trực tiếp.
+
+---
+
+## Liên kết liên quan
+
+- [RBAC v2 — Thiết kế & Vận hành](/auth/rbac-v2/)
+- [Quản lý Nhân sự & Giáo viên](/admin/nhan-su-giao-vien/)

@@ -1,0 +1,423 @@
+---
+title: "LMS chi tiết — Chương trình & Buổi học"
+description: Engine domain logic của subsystem Chương trình & Buổi học — versioning, sinh lịch, chống trùng, vòng đời buổi, và checklist GV — đọc thẳng từ lib/lms/*.
+sidebar:
+  order: 3
+---
+
+> Đào sâu **engine** của module Chương trình & Buổi học. Mọi mô tả lấy trực tiếp từ `lib/lms/` và `prisma/schema.prisma`. Giao diện quản trị → xem [Lớp & Lịch học](/admin/lop-lich-hoc/) và [Học liệu LMS](/admin/lms-hoc-lieu/).
+
+## Vị trí code
+
+| File | Vai trò |
+|---|---|
+| `lib/lms/curriculum.ts` | Resize số buổi, đổi trạng thái Lesson, khóa/mở khóa, soft-archive |
+| `lib/lms/session-gen.ts` | Thuần — sinh danh sách ngày buổi từ weekdays \+ holidays |
+| `lib/lms/scheduling.ts` | Thuần — phát hiện overlap thời gian, chống trùng phòng/GV/lớp |
+| `lib/lms/schedule-conflict.ts` | Server-only — nối scheduling vào DB (query + rowsToSlots + detectBatchConflicts) |
+| `lib/lms/session-lifecycle.ts` | Server-only — hoàn tất buổi (completeSession), phát `session.taught` |
+| `lib/lms/calendar.ts` | Thuần — lưới tháng VN (T2 đầu tuần), dayKey, monthGridRange |
+| `lib/lms/calendar-data.ts` | Server-only — query buổi cho lịch tháng (admin scope \+ portal scope) |
+| `lib/lms/pre-session.ts` | Server-only — gom thông tin GV cần trước buổi (bài dạy, HV cần chú ý, bài chưa chấm) |
+| `lib/lms/checklist.ts` | Thuần — 7 bước checklist GV, kiểm tra đủ bước bắt buộc |
+
+---
+
+## 1. Mô hình dữ liệu
+
+```mermaid
+erDiagram
+    Curriculum {
+        string id PK
+        string courseId FK
+        int version
+        string name
+        CurriculumStatus status
+        boolean isActive
+    }
+    Lesson {
+        string id PK
+        string curriculumId FK
+        int order
+        string title
+        LessonStatus status
+        datetime lockedAt
+        string lockedById
+        datetime archivedAt
+        int version
+        string[] materials
+    }
+    ClassSessionPlan {
+        string id PK
+        string classId FK
+        int seq
+        string lessonId "snapshot (no FK)"
+        string customTitle
+        int order
+    }
+    ClassSession {
+        string id PK
+        string classId FK
+        string lessonId FK "nullable - pointer trực tiếp cũ"
+        string planId FK "nullable - R7-06 pointer mới"
+        datetime date
+        SessionStatus status
+        string actualTeacherId
+        string actualRoomId
+        string substituteTeacherId
+        string substituteRoomId
+        datetime actualStartAt
+        datetime actualEndAt
+        string classComment
+        string completedById
+        datetime completedAt
+    }
+
+    Curriculum ||--o{ Lesson : "có N buổi"
+    Lesson ||--o{ ClassSession : "lessonId (cũ)"
+    ClassSessionPlan ||--o{ ClassSession : "planId (R7-06)"
+    ClassSession }o--o| ClassSessionPlan : "plan"
+```
+
+**Unique constraints quan trọng:**
+- `Curriculum`: `@@unique([courseId, version])` — mỗi khoá chỉ có 1 phiên bản cùng số.
+- `Lesson`: `@@unique([curriculumId, order])` — số thứ tự buổi không trùng trong cùng giáo trình.
+
+**Optimistic lock:**
+- `Lesson.version` tăng mỗi lần update (`version: { increment: 1 }`).
+- Khi resize giảm, `resizeCurriculum` nhận `expectedVersions: Record<lessonId, version>` → `updateMany` lọc `{ id, version: expected }` → 0 dòng = conflict → throw `CurriculumConflictError`.
+
+**Dual-pointer design (ClassSession):**
+- `lessonId` (cũ, FK cứng) — pointer trực tiếp tới `Lesson`.
+- `planId` (R7-06, FK sang `ClassSessionPlan`) — kế hoạch buổi của lớp; `ClassSessionPlan.lessonId` là snapshot mềm (không FK constraint).
+- Cả hai nullable — backward compatible với buổi tạo trước R7-06.
+
+---
+
+## 2. Versioning chương trình & Lesson lifecycle
+
+### 2.1 CurriculumStatus
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT: tạo mới
+    DRAFT --> ACTIVE: kích hoạt (isActive=true)
+    ACTIVE --> UNPUBLISHED: tạm ẩn
+    UNPUBLISHED --> ACTIVE: kích hoạt lại
+    ACTIVE --> ARCHIVED: lưu trữ
+    DRAFT --> ARCHIVED: hủy bỏ
+    ARCHIVED --> [*]
+```
+
+Enum thật: `DRAFT` · `ACTIVE` · `ARCHIVED` · `UNPUBLISHED`.
+
+Unique constraint `[courseId, version]` đảm bảo một khoá học không có 2 giáo trình cùng số phiên bản. Khi cần nâng cấp nội dung, tạo bản `version+1` rồi chuyển bản cũ sang `ARCHIVED`.
+
+### 2.2 LessonStatus — vòng đời từng buổi
+
+```mermaid
+stateDiagram-v2
+    [*] --> INCOMPLETE: tạo (resize tăng)
+    INCOMPLETE --> COMPLETE: biên soạn xong
+    COMPLETE --> IN_USE: gắn vào lớp đang dạy
+    IN_USE --> NEEDS_UPDATE: phản hồi GV
+    NEEDS_UPDATE --> COMPLETE: cập nhật xong
+    COMPLETE --> LOCKED: khóa (setLessonStatus LOCKED)
+    LOCKED --> COMPLETE: mở khóa (setLessonStatus COMPLETE)
+    IN_USE --> LOCKED: khóa trực tiếp
+    INCOMPLETE --> [*]: soft-archive (archiveLesson)
+    COMPLETE --> [*]: soft-archive
+    NEEDS_UPDATE --> [*]: soft-archive
+```
+
+Enum thật: `INCOMPLETE` · `COMPLETE` · `IN_USE` · `NEEDS_UPDATE` · `LOCKED`.
+
+**Quy tắc:**
+- `IN_USE` → **chặn** `archiveLesson` (trả `{ ok: false, code: "IN_USE" }`).
+- `LOCKED` → hàm `isLessonLocked(status)` trả `true` → UI/action chặn mọi sửa nội dung.
+- Soft-archive (`archivedAt`) là **reversible**: `unarchiveLesson` đặt `archivedAt: null`.
+- Mọi đổi trạng thái qua `setLessonStatus` đều tăng `version` (optimistic lock).
+
+---
+
+## 3. Thuật toán sinh buổi học (`session-gen.ts`)
+
+File: `lib/lms/session-gen.ts` — **hoàn toàn thuần** (không DB, test được độc lập).
+
+### 3.1 Hàm chính
+
+```ts
+export function generateSessionDates(input: {
+  start: Date;
+  count: number;
+  weekdays: number[];   // 0=CN, 1=T2, ..., 6=T7
+  holidays?: Date[];
+  maxScan?: number;     // chặn vòng vô hạn; default = count * 14 + 60
+}): Date[]
+```
+
+### 3.2 Thuật toán từng bước
+
+```
+1. Chuẩn bị:
+   holidaySet  = Set<"YYYY-MM-DD"> từ holidays[]
+   weekdaySet  = Set<number> từ weekdays[]
+   cursor      = new Date(start)   // đi tiến từng ngày
+   out[]       = []                // tích lũy ngày hợp lệ
+   maxScan     = count * 14 + 60  // chặn vòng vô hạn
+
+2. Loop cho đến khi out.length == count (hoặc scanned >= maxScan):
+   a. Nếu cursor.getUTCDay() ∈ weekdaySet           → ngày đúng thứ
+      VÀ toKey(cursor) ∉ holidaySet                 → không nghỉ lễ
+      → push new Date(cursor) vào out
+
+   b. cursor += 1 ngày (setUTCDate)
+   c. scanned++
+
+3. Trả out[]
+```
+
+**Điểm quan trọng:**
+- Dùng `getUTCDay()` + `setUTCDate()` để tránh timezone shift khi cộng ngày.
+- `toKey(d)` = `d.toISOString().slice(0, 10)` — so sánh bằng chuỗi ISO UTC.
+- `maxScan` mặc định `count * 14 + 60` đủ xử lý kỳ nghỉ lễ dài; nếu không đủ ngày hợp lệ, trả danh sách ngắn hơn `count` (caller cần kiểm tra).
+- Hàm **không ghi DB** — caller (Server Action) nhận danh sách ngày rồi tự `db.classSession.createMany`.
+
+### 3.3 Ví dụ
+
+```
+start      = 2026-07-01 (Thứ Tư)
+count      = 8
+weekdays   = [2, 4]   // Thứ Ba, Thứ Năm
+holidays   = [2026-09-02]  // Quốc khánh
+
+→ Kết quả: 2026-07-02, 07-07, 07-09, 07-14, 07-16, 07-21, 07-23, 07-28
+  (bỏ qua 09-01 Thứ Ba nếu có lịch, hoặc 09-02 Thứ Tư nếu rơi vào weekdays)
+```
+
+---
+
+## 4. Chống trùng lịch
+
+### 4.1 Lớp thuần (`scheduling.ts`)
+
+```ts
+/** 2 khoảng thời gian có giao nhau không. */
+export function overlaps(a, b): boolean {
+  return a.startAt < b.endAt && b.startAt < a.endAt;
+}
+
+/** Phát hiện trùng phòng (C3.1) / trùng GV (C3.2) với các slot hiện có. */
+export function detectScheduleConflict(
+  existing: Slot[],
+  candidate: Slot,
+): { roomConflict: boolean; teacherConflict: boolean; conflictIds: string[] }
+```
+
+Logic: duyệt `existing`, với mỗi slot:
+1. Bỏ qua nếu `slot.id === candidate.id` (chính nó).
+2. Nếu `overlaps(slot, candidate)`:
+   - `candidate.roomId && slot.roomId === candidate.roomId` → `roomConflict = true`.
+   - `candidate.teacherId && slot.teacherId === candidate.teacherId` → `teacherConflict = true`.
+3. Trả `conflictIds` deduplicated.
+
+Hàm phụ: `hasCapacity(currentCount, maxStudents)` — trả `true` nếu `maxStudents == null` (không giới hạn) hoặc `currentCount < maxStudents`.
+
+### 4.2 Lớp DB (`schedule-conflict.ts`)
+
+**Chuẩn hóa thời gian buổi (`sessionWindow`):**
+
+```ts
+export function sessionWindow(
+  date: Date,
+  startTime: string | null,
+  endTime: string | null,
+): { startAt: Date; endAt: Date }
+```
+
+Parse `"HH:mm"` → phút; `endAt = date + durMin * 60_000`; fallback `durMin = 90` phút.
+
+**Ưu tiên phòng/GV (`rowsToSlots`):**
+
+```
+substituteRoomId    ?? actualRoomId    ?? class.roomId    → roomId của Slot
+substituteTeacherId ?? actualTeacherId ?? class.teacherId → teacherId của Slot
+```
+
+Phản ánh thứ tự: dạy thay / thực tế đã xác nhận / kế hoạch lớp.
+
+**Dò trùng 1 buổi (`detectSessionConflicts`):**
+- Query `classSession` cùng ngày (`gte dayStart, lt dayEnd`), cùng `centerId`, loại `CANCELLED`.
+- Gọi `detectScheduleConflict(rowsToSlots(others), candidate)`.
+- Trả `ConflictResult { roomConflict, teacherConflict, conflictIds, messages[] }`.
+
+**Dò trùng hàng loạt (`detectBatchConflicts`):**
+- 1 query duy nhất lấy toàn bộ buổi trong khoảng `[minDay, maxDay+1)` của cơ sở.
+- Kiểm tra in-memory từng ngày candidate bằng `detectScheduleConflict`.
+- Trả `{ date, messages[] }[]` — chỉ báo cáo, **không chặn** (caller quyết).
+
+---
+
+## 5. Vòng đời buổi học (`session-lifecycle.ts`)
+
+### 5.1 SessionStatus
+
+```mermaid
+stateDiagram-v2
+    [*] --> SCHEDULED: tạo buổi (createMany)
+    SCHEDULED --> IN_PROGRESS: bắt đầu
+    IN_PROGRESS --> COMPLETED: completeSession()
+    SCHEDULED --> COMPLETED: completeSession() (GV quên đổi trạng thái)
+    SCHEDULED --> CANCELLED: hủy buổi
+    IN_PROGRESS --> CANCELLED: hủy buổi
+    COMPLETED --> [*]
+    CANCELLED --> [*]: buổi bù sinh cuối lịch
+```
+
+Enum thật: `SCHEDULED` · `IN_PROGRESS` · `COMPLETED` · `CANCELLED`.
+
+### 5.2 `completeSession` — hàm cốt lõi
+
+```ts
+export async function completeSession(opts: {
+  sessionId: string;
+  actualTeacherId?: string | null;
+  actualRoomId?: string | null;
+  actualStartAt?: Date | null;
+  actualEndAt?: Date | null;
+  classComment?: string | null;
+  confirmNoAttendance?: boolean;
+  assignMode?: "NOW" | "DEFER" | "CUSTOM_DUE";
+  assignDueAt?: Date | null;
+  actorId: string | null;
+  actorName: string;
+  now?: Date;
+}): Promise<CompleteSessionResult>
+```
+
+**Luồng xử lý:**
+
+```
+1. Đọc session (status, date, class.teacherId, class.roomId, class.startTime/endTime)
+2. classifySessionForComplete(status):
+   - CANCELLED       → BLOCKED_CANCELLED (trả lỗi)
+   - COMPLETED       → ALREADY_COMPLETED (idempotent, không phát lại event)
+   - khác            → OK → tiếp tục
+
+3. Nếu !confirmNoAttendance:
+   - db.attendance.count({ where: { sessionId } })
+   - count == 0 → trả { needsConfirm: true, warning: "Chưa lưu điểm danh..." }
+   - UI bắt người dùng xác nhận rồi gọi lại với confirmNoAttendance: true
+
+4. Cảnh báo không chặn:
+   - session.date < now → warning "Hoàn tất buổi đã qua ngày diễn ra"
+
+5. db.$transaction:
+   a. classSession.update: status=COMPLETED, completedAt, completedById,
+      actualTeacherId (fallback class.teacherId), actualRoomId, classComment, ...
+   b. writeAudit(module="classes", action="COMPLETE_SESSION")
+   c. publishEvent("session.taught", { sessionId, classId, assignMode, dueAt, ... },
+      { dedupeKey: "session.taught:{sessionId}" })   ← idempotent
+
+6. Trả { ok: true, warning? }
+```
+
+**Idempotency:** `publishEvent` dùng `dedupeKey = "session.taught:{sessionId}"` → gọi 2 lần không phát 2 event. `ALREADY_COMPLETED` trả về sớm, không update lại.
+
+**R7-14 hook:** consumer của `session.taught` đọc `assignMode` để quyết giao bài:
+- `NOW` (mặc định) — giao ngay, hạn = `Exam.defaultDueDays`.
+- `DEFER` — chưa giao, GV bấm "Giao bài" sau.
+- `CUSTOM_DUE` — giao với hạn `assignDueAt` do GV chọn.
+
+---
+
+## 6. Checklist GV sau buổi (`checklist.ts`)
+
+```ts
+export const SESSION_CHECKLIST_STEPS = [
+  "attendance",   // điểm danh
+  "lesson",       // ghi bài đã dạy
+  "feedback",     // nhận xét học viên
+  "media",        // ảnh/clip (nếu có) — optional
+  "homework",     // giao bài tập
+  "incident",     // ghi sự cố (nếu có) — optional
+  "complete",     // xác nhận hoàn tất
+] as const;
+
+export const REQUIRED_STEPS: ChecklistStep[] = [
+  "attendance", "lesson", "feedback", "homework"
+];
+```
+
+7 bước; bắt buộc 4 bước (`media`, `incident` optional).
+
+```ts
+/** Đủ bước bắt buộc mới cho hoàn tất buổi. */
+export function isChecklistComplete(doneSteps: string[]): boolean
+
+/** Bước bắt buộc còn thiếu (cho UI hiển thị badge). */
+export function missingRequiredSteps(doneSteps: string[]): ChecklistStep[]
+```
+
+Checklist state lưu vào `ClassSession` dưới dạng các cột boolean riêng (`ckClean`, `ckEquipment`, `ckKit`, `ckAttendance`, `ckLessonConfirmed`, `ckFeedback`, `ckMedia`, `ckHomework`, `ckIncident`).
+
+---
+
+## 7. Thông tin trước buổi (`pre-session.ts`)
+
+`getPreSessionInfo(sessionId)` gom 4 nhóm thông tin cho GV:
+
+| Trường | Nguồn | Mô tả |
+|---|---|---|
+| `expectedLesson` | `Curriculum.lessons` | Bài sẽ dạy hôm nay (gắn cứng theo `lessonId` hoặc gợi ý) |
+| `expectedIsSuggested` | logic | `true` = chưa gắn cứng, hệ thống tự gợi ý bài tiếp theo |
+| `students` | `Enrollment (ACTIVE)` | Danh sách HV đang ghi danh, sort theo tên |
+| `studentsToNote` | `Attendance + Feedback` | HV vắng ≥ 2 buổi **hoặc** có feedback ≤ 2★ gần đây |
+| `ungraded` | `AssignmentSubmission` | Bài SUBMITTED/LATE chưa chấm (tối đa 50) |
+
+**Logic gợi ý bài (`expectedIsSuggested = true`):**
+```
+past = classSession WHERE classId = ? AND lessonId IS NOT NULL AND date < today
+maxOrder = max(past[].lesson.order)   // bài cao nhất đã dạy
+next = lessons.find(l => l.order > maxOrder) ?? lessons[0]
+```
+
+Fallback về `lessons[0]` nếu tất cả đã dạy (hoặc chưa có lịch sử).
+
+---
+
+## 8. Lịch tháng (`calendar.ts` + `calendar-data.ts`)
+
+### 8.1 Lưới tháng thuần (`calendar.ts`)
+
+```ts
+export function monthGrid(year: number, monthIndex0: number): CalDay[][]
+// → mảng 6 tuần × 7 ngày (T2..CN, VN), có inMonth=false cho ngày tràn
+```
+
+- `dayKey(d)` — chuỗi `"YYYY-MM-DD"` theo giờ địa phương (không UTC shift).
+- `monthGridRange(year, month0)` — khoảng `[from, to)` bao trọn lưới → dùng để query DB.
+- `shiftMonth(year, month0, delta)` — tháng trước/sau cho điều hướng.
+- Hằng: `WEEKDAY_LABELS = ["T2","T3","T4","T5","T6","T7","CN"]`.
+
+### 8.2 Query buổi cho lịch (`calendar-data.ts`)
+
+```ts
+// Admin — scope theo actor (SUPER_ADMIN/HO xem tất cả; cơ sở xem centerId của mình)
+getAdminCalendarEvents(actor: Actor, from: Date, to: Date): Promise<CalEvent[]>
+
+// Portal — ownership-scoped theo studentId
+getStudentCalendarEvents(studentId: string, from: Date, to: Date): Promise<CalEvent[]>
+```
+
+Cả hai hàm:
+- Loại `CANCELLED` (`status: { not: "CANCELLED" }`).
+- Giới hạn `take: 2000` (admin) / `take: 500` (portal) để tránh query không giới hạn.
+- Trả `CalEvent[] { iso: "YYYY-MM-DD", label: string, sublabel?: string }`.
+
+---
+
+## Cross-links
+
+- Giao diện quản trị lớp & lịch: [Lớp & Lịch học](/admin/lop-lich-hoc/)
+- Giao diện quản lý học liệu: [Học liệu LMS](/admin/lms-hoc-lieu/)

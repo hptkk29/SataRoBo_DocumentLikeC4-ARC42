@@ -1,0 +1,418 @@
+---
+title: "UI/UX — Luồng CMS (Bảng / Form / Modal)"
+description: Mẫu tương tác chung của các module quản trị Admin — từ bảng danh sách đến form tạo/sửa, xác nhận xoá 2-click, modal vòng đời, liên kết phụ huynh và nhập Excel; lấy Học viên làm ví dụ điển hình, đọc thẳng từ code component thật.
+sidebar:
+  order: 3
+---
+
+> Tài liệu này mô tả **mẫu tương tác UI/UX thực tế** của Admin CMS. Mọi chi tiết đọc thẳng từ `app/(admin)/admin/students/` và các component liên quan. Dùng làm chuẩn khi xây module CMS mới.
+
+## 1. Màn hình danh sách (list)
+
+### Kiến trúc Server Component → Client Table
+
+Trang danh sách (`students/page.tsx`) là **React Server Component** (`export const dynamic = "force-dynamic"`). Flow:
+
+1. RSC `auth()` → `can(session.user, 'students:view-all')` — thiếu quyền → `redirect('/dashboard')`.
+2. Đọc search params (`q`, `status`, `centerId`, `grade`, `page`, `view`), build `where` filter Prisma.
+3. Fetch đồng thời: `db.student.findMany(...)` + `db.student.count(...)` bằng `Promise.all`.
+4. Truyền plain data (serializable) xuống Client Components.
+
+### Tab lifecycle view
+
+Ngay dưới tiêu đề là thanh tab ngang lọc theo vòng đời (đọc từ `LIFECYCLE_VIEWS`). Tab active hiển thị gạch dưới màu `#7C3AED`. Mỗi click là một navigation (Server-side, không state client).
+
+### Bộ lọc
+
+Form `method="GET"` với 4–5 input: ô tìm kiếm (tên / mã / phụ huynh / SĐT), select Trạng thái (chỉ hiện ở tab "all"), select Cơ sở, select Lớp, nút "Áp dụng". Submit là full page reload (Server).
+
+### Cột bảng
+
+| Cột | Nguồn |
+|---|---|
+| Ảnh | `avatarUrl` (20×20 px rounded) |
+| Học viên | `name` + `studentCode` + badge trạng thái màu |
+| Lớp | `currentGrade` |
+| Phụ huynh | `parentName` + `parentPhone` |
+| Cơ sở | `preferredCenter.name` \| `center.name` |
+| Khoá | `_count.enrollments` (badge số) |
+| Trạng thái | badge màu theo `StudentStatus` |
+| Ngày tạo | `createdAt` format `vi-VN` |
+| Hành động | Nút "Sửa" + `<DeleteStudentButton>` (chỉ hiện nếu `canUpdate\|canDelete`) |
+
+Màu badge trạng thái: ACTIVE = xanh lá · PAUSED = vàng · GRADUATED = xanh dương · INACTIVE = xám.
+
+### Nút thêm mới & Import
+
+Ở góc trên phải (chỉ hiển thị nếu `canCreate`):
+
+- **"Thêm học viên"** — Link tím `bg-[#7C3AED]` → `/students/new`.
+- **"Import Excel"** — Link trắng viền → `/students/import`.
+
+### Phân trang
+
+Nút "← Trước" / "Sau →", `PAGE_SIZE = 20`. URL param `page=N`.
+
+---
+
+## 2. Form tạo / sửa — `StudentForm`
+
+`student-form.tsx` là **Client Component** (`'use client'`). Dùng native `<form action={asyncFn}>` + `useFormStatus()` (React DOM — không phải React Hook Form). State quản lý: `avatarUrl` (string\|null), `allergies` (string[]), `error` (string\|null).
+
+### Submit flow
+
+```mermaid
+flowchart TD
+    A([Nhấn Tạo / Cập nhật]) --> B[useFormStatus: pending=true\nnút hiển thị 'Đang lưu...']
+    B --> C{createStudent / updateStudent\nServer Action}
+    C -- ok --> D[redirect /students]
+    C -- error --> E[setError\nhiển thị banner đỏ đầu form]
+    E --> A
+```
+
+Submit gọi `createStudent(formData)` hoặc `updateStudent(id, formData)` — Server Action trong `_actions.ts`. Không dùng `revalidatePath` sau create (redirect thẳng); edit trang ở lại và RSC refetch tự động khi user quay lại list.
+
+### Các section và field đầy đủ
+
+**Section 1 — Thông tin học viên**
+
+| Field | Component | Bắt buộc? | Ghi chú |
+|---|---|---|---|
+| Ảnh đại diện | `<ImageUploader prefix="uploads/students" aspect="square">` | Không | Helper: "Ảnh chân dung 200×200px hoặc lớn hơn" |
+| Họ và tên | `<input type="text" name="name">` | **Có** | |
+| Mã học viên | `<input name="studentCode">` | Không | VD: SR.HV.001 — phải duy nhất toàn hệ thống |
+| Ngày sinh | `<input type="date" name="dateOfBirth">` | Không | |
+| Giới tính | `<select name="gender">` | Không | MALE / FEMALE / OTHER |
+| Trạng thái | `<select name="status">` | **Có** | ACTIVE (mặc định) / PAUSED / GRADUATED / INACTIVE |
+| SĐT học viên | `<input name="phone">` | Không | |
+| Email học viên | `<input type="email" name="email">` | Không | |
+
+**Section 2 — Học vấn**
+
+| Field | Component | Bắt buộc? |
+|---|---|---|
+| Lớp hiện tại | `<input type="number" min=1 max=12 name="currentGrade">` | Không |
+| Trường đang học | `<input name="school">` | Không |
+
+**Section 3 — Phụ huynh**
+
+| Field | Component | Bắt buộc? |
+|---|---|---|
+| Họ tên PH chính | `<input name="parentName">` | **Có** |
+| SĐT PH chính | `<input name="parentPhone">` | **Có** |
+| Quan hệ | `<input name="parentRelation">` | Không |
+| Email PH chính | `<input type="email" name="parentEmail">` | Không |
+| PH thứ hai (collapsible `<details>`) | `parent2Name`, `parent2Phone`, `parent2Relation` | Không |
+
+**Section 4 — Địa chỉ**
+
+`address`, `ward`, `district`, `city` — đều `<input>`, không bắt buộc.
+
+**Section 5 — Thông tin Sata Robo**
+
+| Field | Component | Bắt buộc? | Ghi chú |
+|---|---|---|---|
+| Ngày đăng ký lần đầu | `<input type="date" name="enrollmentDate">` | Không | |
+| Đơn vị mong muốn | `<select name="preferredOrgUnitId">` | Không | Gợi ý xếp lớp khi enrollment |
+| Đơn vị đang học (legacy) | `<select name="orgUnitId">` | Không | Field cũ, sẽ thay bằng quan hệ Class ở D3 |
+| Ghi chú nội bộ | `<textarea name="notes" rows=3>` | Không | Không hiển thị public |
+
+**Section 6 — Sức khoẻ (collapsible `<details>`, bị thu gọn mặc định)**
+
+| Field | Component | Bắt buộc? |
+|---|---|---|
+| Nhóm máu | `<select name="bloodType">` | Không |
+| Dị ứng | `<StringArrayEditor>` (managed state `allergies`) | Không |
+| Ghi chú sức khoẻ | `<textarea name="healthNotes" rows=3>` | Không |
+
+### Trích code — SubmitButton với useFormStatus
+
+```tsx
+function SubmitButton({ isEdit }: { isEdit: boolean }) {
+  const { pending } = useFormStatus();
+  return (
+    <button
+      type="submit"
+      disabled={pending}
+      className="rounded-xl bg-[#7C3AED] px-6 py-3 font-bold text-white shadow-md hover:opacity-90 disabled:opacity-60"
+    >
+      {pending ? "Đang lưu..." : isEdit ? "Cập nhật" : "Tạo học viên"}
+    </button>
+  );
+}
+```
+
+---
+
+## 3. Xác nhận xoá 2-click — `DeleteStudentButton`
+
+Mẫu xoá an toàn dùng xuyên suốt Admin CMS. Không có modal/dialog — chỉ dùng state `confirming` trong nút.
+
+### Luồng
+
+1. **Click lần 1**: `setConfirming(true)` → nút đổi nhãn từ **"Xoá"** (viền đỏ, chữ đỏ) sang **"Xác nhận xoá?"** (nền đỏ, chữ trắng).
+2. **Click lần 2**: vào `startTransition`, gọi Server Action `deleteStudent(studentId)`. Spinner implicit (nút `disabled`).
+3. **Thành công**: `toast.success("Đã xoá học viên …")` → `router.refresh()`.
+4. **Lỗi**: `toast.error(r.error)` → reset `confirming`.
+5. **`onBlur`**: nếu user click ra ngoài sau click 1 → tự reset `confirming` (phòng ngừa xoá nhầm).
+
+Nút chỉ render nếu học viên có `status === 'INACTIVE'` (kiểm tra ở RSC, không truyền xuống component).
+
+### Trích code
+
+```tsx
+export function DeleteStudentButton({ studentId, studentName }: { studentId: string; studentName: string }) {
+  const [isPending, startTransition] = useTransition();
+  const [confirming, setConfirming] = useState(false);
+
+  function onClick() {
+    if (!confirming) { setConfirming(true); return; }
+    startTransition(async () => {
+      const r = await deleteStudent(studentId);
+      if (r.error) { toast.error(r.error); setConfirming(false); }
+      else { toast.success(`Đã xoá học viên $`{studentName}``); router.refresh(); }
+    });
+  }
+
+  return (
+    <button
+      onClick={onClick}
+      onBlur={() => setConfirming(false)}
+      disabled={isPending}
+      className={confirming
+        ? "border-red-600 bg-red-600 text-white"
+        : "border-red-300 text-red-700 hover:bg-red-50"}
+    >
+      {confirming ? "Xác nhận xoá?" : "Xoá"}
+    </button>
+  );
+}
+```
+
+---
+
+## 4. Modal vòng đời học viên
+
+### Điều phối modal — `LifecycleActions`
+
+`LifecycleActions` là Client Component điều khiển state `open: ModalKind = "reserve" | "resume" | "withdraw" | "reactivate" | null`. Hiển thị badge trạng thái hiện tại và các nút theo điều kiện:
+
+| Điều kiện | Nút hiển thị |
+|---|---|
+| `ACTIVE` + có `enrollments STUDYING` + không có `activeReserve` | "Bảo lưu" |
+| Có `activeReserve` | "Kết thúc bảo lưu" |
+| `status !== 'INACTIVE'` | "Nghỉ học hẳn" (đỏ) |
+| `status === 'INACTIVE'` | "Kích hoạt lại" (xanh lá) |
+
+Khi `activeReserve` tồn tại, hiển thị banner vàng với ngày bắt đầu bảo lưu, ngày dự kiến trở lại, và lý do.
+
+### Modal Bảo lưu — `ReserveModal`
+
+Dialog `sm:max-w-md`. Tiêu đề: **"Bảo lưu — `{studentName}`"**.
+
+| Field | Component | Bắt buộc? | Ghi chú |
+|---|---|---|---|
+| Lớp bảo lưu | `<Select>` shadcn | Không | Mặc định "Tất cả lớp đang học"; hoặc chọn từng lớp |
+| Lý do | `<Textarea rows=3>` | **Có** | Validate client: `if (!reason.trim()) toast.error(...)` |
+| Dự kiến trở lại | `<Input type="date">` | Không | |
+
+Action: `reserveStudentAction({ studentId, enrollmentId, reason, expectedEndAt })`.
+
+### Modal Kết thúc bảo lưu — `ResumeReserveModal`
+
+Dialog `sm:max-w-md`. Tiêu đề: **"Kết thúc bảo lưu — `{studentName}`"**.
+Description: "Học viên sẽ chuyển về trạng thái 'Đang học' và các lớp đang bảo lưu sẽ được resume."
+
+| Field | Component | Bắt buộc? |
+|---|---|---|
+| Ghi chú | `<Textarea>` placeholder "Lý do trở lại sớm/muộn..." | Không |
+
+Action: `resumeStudentReserveAction({ reserveId, endReason })`. Toast: **"Đã kết thúc bảo lưu — học viên trở lại học"**.
+
+### Modal Nghỉ học hẳn — `WithdrawModal`
+
+Dialog `sm:max-w-md`. Tiêu đề đỏ: **"Nghỉ học hẳn — `{studentName}`"**.
+Banner cảnh báo `bg-red-50` kèm icon `AlertTriangle`: "Học viên chuyển sang INACTIVE, tất cả đợt bảo lưu sẽ kết thúc, mọi enrollment chưa hoàn thành chuyển sang WITHDREW. Có thể kích hoạt lại sau."
+
+| Field | Component | Bắt buộc? |
+|---|---|---|
+| Lý do nghỉ học | `<Textarea rows=3>` placeholder "VD: Chuyển trường, gia đình khó khăn..." | **Có** |
+
+Nút xác nhận: `variant="destructive"` — **"Xác nhận nghỉ học"**. Action: `withdrawStudentAction({ studentId, reason })`. Toast: **"Đã đánh dấu nghỉ học"**.
+
+### Modal Kích hoạt lại — `ReactivateModal`
+
+Dialog `sm:max-w-md`. Tiêu đề xanh lá: **"Kích hoạt lại — `{studentName}`"**.
+Description: "Học viên chuyển về trạng thái ACTIVE. KHÔNG tự động tạo enrollment mới — admin phải tạo Enrollment thủ công sau đó."
+
+| Field | Component | Bắt buộc? |
+|---|---|---|
+| Ghi chú | `<Textarea>` placeholder "Lý do quay lại..." | Không |
+
+Nút: **"Kích hoạt"**. Action: `reactivateStudentAction({ studentId, note })`. Toast: **"Đã kích hoạt lại học viên"**.
+
+### Luồng chung tất cả modal vòng đời
+
+```mermaid
+flowchart TD
+    A([Nhấn nút lifecycle\ntrên LifecycleActions]) --> B["setOpen = reserve | resume | withdraw | reactivate"]
+    B --> C[Dialog mở\nnhập dữ liệu bắt buộc]
+    C --> D{validate client\nvd reason.trim?}
+    D -- thiếu --> E[toast.error 'Vui lòng nhập lý do']
+    E --> C
+    D -- OK --> F[startTransition\nServer Action]
+    F --> G{result.ok?}
+    G -- có --> H[toast.success\nonClose + router.refresh]
+    G -- không --> I[toast.error result.error]
+    I --> C
+    H --> J([Dialog đóng\ntrang reload data])
+```
+
+Tất cả modal dùng `<Loader2 className="animate-spin">` khi `isPending`. Dialog không đóng được khi đang pending (`onOpenChange={(o) => !isPending && !o && onClose()}`).
+
+---
+
+## 5. Liên kết tài khoản phụ huynh — `ParentAccountSection`
+
+Section **"Tài khoản phụ huynh (Portal)"** (icon `KeyRound` tím) ở trang `/students/[id]/edit/`.
+
+### Trạng thái chưa liên kết
+
+Form 2 field + 1 nút:
+
+- **Email đăng nhập** (input email, placeholder `phuhuynh@email.com`) — bắt buộc (validate client: `if (!email) toast.error(...)`).
+- **Tên phụ huynh** (input text) — tuỳ chọn.
+- Nút **"Cấp tài khoản phụ huynh"** tím `bg-[#7C3AED]`.
+
+Action: `createParentAccount({ studentId, email, name })`. Toast thành công: `"Đã cấp tài khoản phụ huynh · liên kết {N} con · đã gửi email kích hoạt"`. Hệ thống tự liên kết các con cùng SĐT phụ huynh.
+
+### Trạng thái đã liên kết — chờ kích hoạt (`pendingActivation=true`)
+
+Banner vàng `bg-amber-50`: "Tài khoản **đang chờ kích hoạt** — phụ huynh cần mở email + nhập mã để đặt mật khẩu." + nút **"Gửi lại mã kích hoạt"** (`Send` icon amber). Action: `resendParentActivationOtp(studentId)`.
+
+### Trạng thái đã liên kết và kích hoạt
+
+Banner xanh lá `bg-emerald-50`: "Đã liên kết tài khoản phụ huynh (`{email}`). Phụ huynh đăng nhập tại `hocvien.satarobo.vn` để xem 'site con'." (icon `CheckCircle2`).
+
+---
+
+## 6. Quản lý con — `ParentChildrenManager`
+
+Section này chỉ hiển thị nếu học viên đã có `parentUserId` (đã liên kết tài khoản phụ huynh).
+
+- **Danh sách con hiện tại**: tên học viên, badge "đang xem" cho học viên hiện tại, nút **"Gỡ"** cho các học viên khác. Action: `unlinkChildFromParent(...)`.
+- **Tìm thêm con**: ô input Enter hoặc nút "Tìm" → `searchLinkableStudents(...)` → hiển thị kết quả → nút **"Thêm con"**. Action: `addChildToParent(...)`.
+
+---
+
+## 7. Nhập Excel — `/students/import`
+
+Trang `'use client'` dùng component `<ExcelImporter>` dùng chung toàn Admin.
+
+### Luồng
+
+```mermaid
+flowchart TD
+    A([Chọn file .xlsx]) --> B[ExcelImporter đọc file\nclient-side parseRow]
+    B --> C{Validate từng dòng\nclient-side}
+    C -- lỗi dòng X --> D[Hiển thị lỗi kèm số dòng\nvd: Dòng 3 - Thiếu fullName]
+    C -- OK --> E[Preview bảng kết quả]
+    E --> F[Nhấn Import]
+    F --> G[POST /api/admin/import/students]
+    G --> H{API response}
+    H -- thành công --> I[Hiển thị số dòng đã import]
+    H -- lỗi server --> J[Hiển thị lỗi từng dòng]
+```
+
+### Cột Excel được hỗ trợ (24 cột)
+
+`studentCode` (key upsert — rỗng = luôn CREATE) · `fullName`\* · `dateOfBirth` · `gender` · `currentGrade` · `school` · `parentName`\* · `parentPhone`\* · `parentEmail` · `parentRelation` · `parent2Name` · `parent2Phone` · `parent2Relation` · `address` · `ward` · `district` · `city` · `centerSlug` · `enrollmentDate` · `status` · `bloodType` · `allergies` · `healthNotes` · `notes`
+
+(\* = bắt buộc, validate client trước khi gọi API)
+
+### Validation client-side
+
+| Field | Rule |
+|---|---|
+| `fullName` | Không rỗng |
+| `parentName` | Không rỗng |
+| `parentPhone` | Không rỗng |
+| `currentGrade` | Số nguyên 1–12 |
+| `gender` | MALE / FEMALE / OTHER |
+| `status` | ACTIVE / PAUSED / GRADUATED / INACTIVE |
+| `bloodType` | A_POS / A_NEG / B_POS / B_NEG / O_POS / O_NEG / AB_POS / AB_NEG / UNKNOWN |
+| `parentEmail` | Regex email |
+| `dateOfBirth`, `enrollmentDate` | YYYY-MM-DD hoặc DD/MM/YYYY |
+
+Mẫu tải về: `/templates/mau-hoc-vien.xlsx`.
+
+---
+
+## 8. Tổng kết mẫu UX chung — áp cho mọi module CMS Admin
+
+Mọi module quản trị (Tin tức, Khoá học, Nhân sự, Leads...) dùng cùng **5 mẫu** sau, chỉ khác domain data:
+
+### Mẫu 1 — List page (Server Component)
+
+```
+RSC auth() + can(user, 'resource:view-all')
+  → Prisma findMany + count (Promise.all)
+  → Plain data → Client table
+  → URL search params = filter state
+  → Pagination: page=N
+```
+
+### Mẫu 2 — Form tạo/sửa (Client Component)
+
+```
+<form action={serverAction}>
+  useFormStatus() → pending state → SubmitButton disabled + text "Đang lưu..."
+  Error → setError → banner đỏ đầu form
+  Success → redirect (create) hoặc ở lại (edit)
+```
+
+Không dùng React Hook Form cho form đơn giản — chỉ dùng native `FormData`.
+
+### Mẫu 3 — Xoá 2-click (không modal)
+
+```
+useState(confirming=false)
+  → Click 1: setConfirming(true), nút đổi màu + text "Xác nhận xoá?"
+  → Click 2: startTransition → Server Action → toast.success → router.refresh()
+  → onBlur: setConfirming(false) (reset nếu click ra ngoài)
+```
+
+### Mẫu 4 — Modal hành động phụ (Dialog shadcn)
+
+```
+useState<ActionKind | null>(null)
+  → Nút mở: setOpen('action-name')
+  → Dialog chứa form → validate client → startTransition → Server Action
+  → ok: toast.success + onClose() + router.refresh()
+  → error: toast.error (Dialog giữ nguyên)
+  → isPending: Loader2 animate-spin + Dialog không đóng được
+```
+
+### Mẫu 5 — Module news (tham chiếu so sánh)
+
+`news-list-row.tsx` dùng cùng mẫu nhưng đơn giản hơn: xoá dùng native `confirm()` dialog thay vì 2-click (legacy — các module mới dùng mẫu 3). Toggle publish là button inline `startTransition → Server Action → toast`. Form (`news-form.tsx`) chia section tương tự nhưng dùng nút `bg-orange-500` (màu cam thương hiệu public) thay vì `bg-[#7C3AED]` tím admin — lưu ý màu nút không chuẩn hoá giữa các module.
+
+### Bảng tra nhanh pattern
+
+| Tình huống | Dùng gì |
+|---|---|
+| Cần state / event handler | `'use client'` |
+| Data fetch | RSC async/await (không `useEffect`) |
+| Submit form | `<form action={serverAction}>` + `useFormStatus` |
+| Xoá có rủi ro | 2-click confirm (không modal) |
+| Hành động phức tạp (nhập lý do, ngày...) | `Dialog` shadcn + `startTransition` |
+| Thông báo kết quả | `toast.success / toast.error` từ `sonner` |
+| Cập nhật list sau mutation | `router.refresh()` |
+| Reload page server | `revalidatePath('/admin/resource')` trong Server Action |
+
+---
+
+## Tham khảo thêm
+
+- Dữ liệu và state machine Học viên: [/admin/hoc-vien/](/admin/hoc-vien/)
+- Tổng quan module Admin: [/admin/tong-quan/](/admin/tong-quan/)

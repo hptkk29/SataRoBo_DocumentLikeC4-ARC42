@@ -1,0 +1,22 @@
+# build output
+dist/
+.astro/
+
+# deps
+node_modules/
+
+# env
+.env
+.env.*
+!.env.example
+
+# os / editor
+.DS_Store
+Thumbs.db
+
+# logs
+*.log
+
+# C4 render output (sinh bởi `npm run diagrams` / prebuild)
+public/likec4-views.js
+public/diagrams/*.svg

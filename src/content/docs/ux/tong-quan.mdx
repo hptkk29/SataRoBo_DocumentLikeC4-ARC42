@@ -1,0 +1,75 @@
+---
+title: Tổng quan UI/UX (Admin)
+description: Shell giao diện, thư viện UI và các mẫu tương tác chung của site Admin — luồng người dùng thấy gì, nhập gì, nhận phản hồi gì.
+sidebar:
+  order: 1
+---
+
+> Phân tích **lớp giao diện & tương tác thực tế** của site Admin (`admin.satarobo.vn`), từ component thật (`app/(admin)/**/_components`, `components/admin`, `components/ui`). Góc này bổ sung cho các trang data/engine. Hiện chỉ site **Admin** được phân tích UX (Portal đã có mục bảo mật riêng).
+
+## Shell — bố cục sau đăng nhập
+
+```mermaid
+flowchart LR
+    subgraph Shell["app/(admin)/admin/layout.tsx"]
+      SB["Sidebar trái (w-64)<br/>13 nhóm menu · lọc theo quyền"]
+      subgraph Main
+        TB["Topbar: search · 🔔 chuông · user dropdown"]
+        CT["Nội dung trang (RSC)"]
+      end
+    end
+    SB --- Main
+    TB --- CT
+```
+
+- **Sidebar** (`components/admin/sidebar.tsx`): 13 nhóm (Tổng quan → Báo cáo), **lọc động theo quyền** (union multi-role); nhóm chứa trang hiện tại mở sẵn; trạng thái thu gọn lưu `localStorage` (`satarobo:sidebar:collapsed`).
+- **Topbar** (`components/admin/topbar.tsx`): ô search ("Tìm leads, học viên, blog..."), **chuông thông báo** (polling 60s), dropdown user (Hồ sơ cá nhân / Đăng xuất → `/login`).
+- **Brand**: cam `#F97316` + tím `#7C3AED` (avatar gradient, nút chính).
+
+→ Chi tiết đăng nhập + 6 dashboard theo vai trò: [Đăng nhập & Dashboard](/ux/login-dashboard/).
+
+## Thư viện UI (admin)
+
+shadcn/ui primitives (20): `accordion · alert · avatar · badge · button · card · dialog · dropdown-menu · form · input · label · progress · select · separator · sheet · sonner · switch · table · tabs · textarea`. Biểu đồ: **Recharts** (admin-only, animation 300ms). **KHÔNG** Magic UI / Framer Motion trong admin (ESLint chặn).
+
+## 6 mẫu tương tác chung (toàn bộ module)
+
+```mermaid
+sequenceDiagram
+    actor U as Nhân viên
+    participant T as Client table/form
+    participant SA as Server Action
+    participant DB as DB
+    U->>T: bấm hành động (đổi status / lưu / xoá)
+    T->>T: startTransition → nút disabled + Loader2
+    T->>SA: gọi action (auth + assertCan)
+    SA->>DB: mutation (transaction nếu cần)
+    SA-->>T: { ok } / { error }
+    T-->>U: toast.success / toast.error (sonner)
+    Note over T: revalidatePath → list tự cập nhật
+```
+
+| # | Mẫu | Hiện thực |
+|---|---|---|
+| 1 | **List → action** | Server Component fetch → truyền plain data → Client table; row action gọi Server Action |
+| 2 | **useTransition** (138 file) | nút `disabled` + `Loader2 animate-spin` khi pending — chặn double-submit |
+| 3 | **Toast** (sonner, 101 file) | `toast.success/error` với message tiếng Việt thật (vd "Đã chuyển sang …", "Chưa đủ điều kiện…PAYMENT_REQUIRED") |
+| 4 | **Xác nhận xoá 2-click** | bấm 1 đổi nhãn "Xác nhận xoá?" + nền đỏ; bấm 2 mới xoá; `onBlur` reset |
+| 5 | **Dialog modal** | thao tác có input (lý do bắt buộc, ngày…) mở `Dialog`; chặn đóng khi đang lưu |
+| 6 | **Form** | native + `useFormStatus`/`useTransition` (admin KHÔNG dùng React Hook Form — RHF chỉ ở form auth) |
+
+## Trạng thái màn hình
+
+- **Loading**: spinner `Loader2` + nút disabled; một số trang dùng banner inline thay toast (vd điểm danh).
+- **Empty**: thông báo "chưa có dữ liệu" / hướng dẫn.
+- **Error**: `toast.error` (đa số) hoặc lỗi inline dưới field (Zod message).
+- **Success**: `toast.success` + `revalidatePath` cập nhật danh sách.
+
+## 4 luồng chi tiết
+
+| Luồng | Trang |
+|---|---|
+| Đăng nhập + Dashboard theo vai trò | [→](/ux/login-dashboard/) |
+| CRM: leads (table/kanban) → chi tiết → đổi status → convert | [→](/ux/crm-flow/) |
+| LMS: lớp → buổi → **điểm danh** → học bù → học bạ | [→](/ux/lms-flow/) |
+| CMS: mẫu **bảng / form / modal** (vd Học viên) | [→](/ux/cms-flow/) |

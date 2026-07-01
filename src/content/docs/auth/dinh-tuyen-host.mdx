@@ -1,0 +1,356 @@
+---
+title: "Auth chi tiết — Định tuyến host × role"
+description: Ma trận đầy đủ host × role → quyết định allow/redirect, đọc thẳng từ decideRoute() trong lib/auth/route-policy.ts.
+sidebar:
+  order: 3
+---
+
+> Tài liệu này đào sâu **Tầng 1** của auth: quyết định routing theo host và role. Tầng 2 (ai xem lương, ai xoá lead...) nằm ở `lib/auth/permissions.ts` và được ghi riêng tại [RBAC v2](/auth/rbac-v2/).
+
+## Vị trí code
+
+| File | Vai trò |
+|---|---|
+| `proxy.ts` (183 dòng) | Middleware Next.js — đọc host/pathname/session, gọi `decideRoute()`, thực thi `RouteDecision` |
+| `lib/auth/route-policy.ts` (332 dòng) | **Nguồn sự thật duy nhất** — `decideRoute()` thuần tuý (không phụ thuộc `NextRequest`) |
+| `lib/auth/route-policy.test.ts` | Bảng tổ hợp host × role × sessionValid — CI chặn regression |
+
+**Nguyên tắc bất di bất dịch:** muốn thay đổi rule host × role, **chỉ sửa `decideRoute()` trong `route-policy.ts` và cập nhật test**. Không sửa `proxy.ts` cho mục đích này — `proxy.ts` chỉ là lớp thực thi cơ học.
+
+---
+
+## proxy.ts — Mapping host → HostKind
+
+`proxy.ts` dùng hàm `detectHost()` để phân loại host header thành `HostKind`:
+
+```ts
+const PUBLIC_HOST = "satarobo.vn";
+const ADMIN_HOST  = "admin.satarobo.vn";
+const PORTAL_HOST = "hocvien.satarobo.vn";
+
+function detectHost(host: string): HostKind {
+  if (host === PUBLIC_HOST || host === `www.${PUBLIC_HOST}`) return "public";
+  if (host === ADMIN_HOST)   return "admin";
+  if (host === PORTAL_HOST)  return "portal";
+  if (host.endsWith(".vercel.app")) return "vercel";
+  return "unknown"; // localhost, preview deployments
+}
+```
+
+### Bảng mapping host → route group
+
+| Host | HostKind | Route group (app/) | Ghi chú |
+|---|---|---|---|
+| `satarobo.vn` hoặc `www.satarobo.vn` | `public` | `(public)/` | Ai cũng vào |
+| `admin.satarobo.vn` | `admin` | `(admin)/admin/` | Chỉ staff; thêm `X-Robots-Tag: noindex` |
+| `hocvien.satarobo.vn` | `portal` | `(portal)/portal/` | Chỉ PARENT |
+| `*.vercel.app` (production) | `vercel` | Canonicalize → đúng host | Redirect 308 |
+| Khác (`localhost`, preview) | `unknown` | Dev passthrough | Gate tối thiểu PARENT ↛ /admin |
+
+### Domain legacy redirect
+
+Hai domain cũ được xử lý ở BRANCH 1 của `proxy.ts` (canonicalize vercel) và ở `middleware.ts` riêng (nếu có). Theo code trong `route-policy.ts`, domain legacy không đi qua `decideRoute()` — chúng được xử lý ở tầng middleware Vercel/Next.js bên ngoài:
+
+| Domain legacy | Redirect đến |
+|---|---|
+| `laptrinhrobot.vn` | `/khoa-hoc/laptrinhrobot` (public) |
+| `luyenthirobosim.vn` | `/khoa-hoc/luyenthirobosim` (public) |
+
+### Sau khi detectHost — proxy.ts gọi decideRoute()
+
+```ts
+if (kind === "public" || kind === "admin" || kind === "portal") {
+  const decision = decideRoute({
+    hostKind: kind,
+    pathname,
+    role: (session?.user?.role as Role | undefined) ?? null,
+    roles: (session?.user?.roles as Role[] | undefined) ?? undefined,
+    sessionValid: Boolean(session?.user),
+  });
+  const response = execute(req, decision);
+  return kind === "admin" ? withAdminHeaders(response) : response;
+}
+```
+
+`execute()` chuyển `RouteDecision` thành `NextResponse`: `next` → `NextResponse.next()`, `rewrite` → `rewriteTo()`, `redirectPath` → `redirectTo()`, `redirectHost` → `redirectToHost()`.
+
+---
+
+## decideRoute() — Ma trận host × role
+
+### Định nghĩa role
+
+8 role (enum Prisma): `SUPER_ADMIN`, `CENTER_MANAGER`, `HR`, `SALES_CSM`, `TEACHER`, `MARKETING`, `ACCOUNTANT`, `PARENT`.
+
+- **Staff** = mọi role trừ `PARENT` (7 role). Phép union — user có ≥ 1 role staff → coi là staff.
+- **PARENT** = chỉ gồm `PARENT`, không kiêm nhân viên. Nếu lỡ trộn `[CENTER_MANAGER, PARENT]` → coi là STAFF (phòng vệ).
+- **`authed`** = `hasAnyRole && sessionValid`. Token hết hạn / bị deactivate → `!authed`.
+
+```ts
+const isStaff  = authed && effectiveRoles.some((r) => r !== null && r !== "PARENT");
+const isParent = authed && !isStaff && effectiveRoles.includes("PARENT");
+```
+
+---
+
+### Host = `public` (satarobo.vn)
+
+**Quy tắc:** ai cũng vào. Route lọt sai host → đá về đúng chủ.
+
+| Pathname | Mọi role / ẩn danh | Kết quả |
+|---|---|---|
+| `/portal/...` hoặc `/portal` | bất kỳ | `redirectHost portal /` (308) |
+| `/admin/X` (legacy prefix) | bất kỳ | `redirectHost admin /X` (308, strip prefix) |
+| `/login` hoặc route admin (vd `/leads`) | bất kỳ | `redirectHost admin /leads` (308) |
+| Mọi path public khác | bất kỳ | `next` |
+
+```ts
+if (hostKind === "public") {
+  if (isPortalPath(pathname))
+    return { type: "redirectHost", host: "portal", path: "/", status: 308 };
+  if (isLegacyAdminPrefixed(pathname)) {
+    const cleanPath = pathname.replace(/^\/admin/, "") || STAFF_HOME;
+    return { type: "redirectHost", host: "admin", path: cleanPath, status: 308 };
+  }
+  if (pathname === "/login" || isAdminRoute(pathname))
+    return { type: "redirectHost", host: "admin", path: pathname, status: 308 };
+  return { type: "next" };
+}
+```
+
+---
+
+### Host = `portal` (hocvien.satarobo.vn)
+
+**Quy tắc:** chỉ PARENT. Staff lạc vào → đá về admin.
+
+| Pathname | Session | Kết quả |
+|---|---|---|
+| Infra (`/api/`, `/_next/`, `favicon.ico`...) | bất kỳ | `next` |
+| `/login` | PARENT đã login | `redirectPath /` (portal home) |
+| `/login` | Staff đã login | `redirectHost admin /dashboard` (307) |
+| `/login` | Chưa login | `next` (hiện form login) |
+| `/kich-hoat` | PARENT đã login | `redirectPath /` |
+| `/kich-hoat` | Chưa login | `next` (công khai, nhập OTP) |
+| Mọi route bảo vệ | Chưa authed | `redirectPath /login?callbackUrl=<path>` + `reason=session-invalidated` nếu token cũ |
+| Mọi route bảo vệ | Staff | `redirectHost admin /dashboard` (307) |
+| Route dạng admin (`/dashboard`, `/leads`...) | PARENT | `redirectPath /` (portal home) |
+| `/portal/...` | PARENT | `next` |
+| `/` | PARENT | `rewrite /portal` |
+| `/lich-hoc`, `/bai-tap`... (clean URL) | PARENT | `rewrite /portal/lich-hoc`, `rewrite /portal/bai-tap`... |
+
+```ts
+if (hostKind === "portal") {
+  // ... infra + /login + /kich-hoat đã xử lý trên ...
+
+  if (!authed) {
+    return { type: "redirectPath", path: "/login",
+      callbackUrl: sanitizeCallbackUrl(pathname), reason: invalidReason };
+  }
+  if (isStaff)
+    return { type: "redirectHost", host: "admin", path: STAFF_HOME, status: 307 };
+  if (isAdminRoute(pathname))
+    return { type: "redirectPath", path: PORTAL_HOME };
+  if (isPortalPath(pathname)) return { type: "next" };
+  if (pathname === "/") return { type: "rewrite", path: "/portal" };
+  return { type: "rewrite", path: "/portal" + pathname };
+}
+```
+
+---
+
+### Host = `admin` (admin.satarobo.vn)
+
+**Quy tắc:** clean URL — không prefix `/admin` trên URL bar. Internal rewrite gắn `/admin` trước khi Next.js phục vụ.
+
+| Pathname | Session | Kết quả |
+|---|---|---|
+| Infra (`/api/`, `/_next/`...) | bất kỳ | `next` |
+| `/portal/...` | bất kỳ | `redirectHost portal /` (308) |
+| `/admin/X` (legacy bookmark) | bất kỳ | `redirectPath /X` (strip prefix, giữ host admin) |
+| `/` | Staff | `redirectPath /dashboard` |
+| `/` | PARENT | `redirectHost portal /` (307) |
+| `/` | Chưa authed | `redirectPath /login` |
+| `/login` | Staff | `redirectPath /dashboard` |
+| `/login` | PARENT | `redirectHost portal /` (307) |
+| `/login` | Chưa login | `next` (hiện form login) |
+| `/kich-hoat` | Staff | `redirectPath /dashboard` |
+| `/kich-hoat` | PARENT | `redirectHost portal /` (307) |
+| `/kich-hoat` | Chưa login | `next` (công khai) |
+| Route admin (`/leads`, `/students`...) | Chưa authed | `redirectPath /login?callbackUrl=<path>` |
+| Route admin | PARENT | `redirectHost portal /` (307) — **lỗ hổng đã bịt** |
+| Route admin | Staff | `rewrite /admin/<path>` |
+| Path không phải admin (vd `/khoa-hoc`) | bất kỳ | `redirectHost public /khoa-hoc` (308) |
+
+```ts
+if (hostKind === "admin") {
+  // ... infra + /portal/* + legacy /admin/X + / + /login + /kich-hoat ...
+
+  if (isAdminRoute(pathname)) {
+    if (!authed) {
+      return { type: "redirectPath", path: "/login",
+        callbackUrl: sanitizeCallbackUrl(pathname), reason: invalidReason };
+    }
+    if (isParent)
+      return { type: "redirectHost", host: "portal", path: "/", status: 307 };
+    return { type: "rewrite", path: "/admin" + pathname };
+  }
+
+  // Non-admin path trên admin host → bounce về public
+  return { type: "redirectHost", host: "public", path: pathname, status: 308 };
+}
+```
+
+---
+
+### Tóm tắt bảng ma trận host × role (3 host chính)
+
+| Host | Role | Route | Kết quả |
+|---|---|---|---|
+| public | Bất kỳ | `/khoa-hoc` | next (pass-through) |
+| public | Bất kỳ | `/admin/leads` | redirectHost admin `/leads` (308) |
+| public | Bất kỳ | `/portal/lich-hoc` | redirectHost portal `/` (308) |
+| admin | Staff (7 role) | `/leads` | rewrite `/admin/leads` |
+| admin | PARENT | `/dashboard` | redirectHost portal `/` (307) |
+| admin | Chưa login | `/leads` | redirectPath `/login?callbackUrl=/leads` |
+| admin | Staff | `/login` | redirectPath `/dashboard` |
+| admin | PARENT | `/login` | redirectHost portal `/` (307) |
+| admin | Bất kỳ | `/khoa-hoc` | redirectHost public `/khoa-hoc` (308) |
+| portal | PARENT | `/lich-hoc` | rewrite `/portal/lich-hoc` |
+| portal | PARENT | `/` | rewrite `/portal` |
+| portal | PARENT | `/dashboard` | redirectPath `/` (portal home) |
+| portal | Staff (7 role) | `/lich-hoc` | redirectHost admin `/dashboard` (307) |
+| portal | Chưa login | `/lich-hoc` | redirectPath `/login?callbackUrl=/lich-hoc` |
+| portal | PARENT (đã login) | `/login` | redirectPath `/` |
+| portal | Staff | `/login` | redirectHost admin `/dashboard` (307) |
+
+---
+
+## Flowchart quyết định
+
+```mermaid
+flowchart TD
+    REQ([HTTP Request]) --> DH[detectHost host-header]
+    DH --> |vercel + production| CV[Canonicalize → đúng host 308]
+    DH --> |unknown localhost| DEV[Dev passthrough\ngate tối thiểu PARENT ↛ /admin]
+    DH --> |public / admin / portal| DR[decideRoute\nhostKind × pathname × role × sessionValid]
+
+    DR --> PUB{host = public?}
+    PUB --> |/portal/*| RP308[redirectHost portal / 308]
+    PUB --> |/admin/* hoặc admin route| RA308[redirectHost admin /path 308]
+    PUB --> |khác| NEXT1[next ✅]
+
+    DR --> ADM{host = admin?}
+    ADM --> |infra path| NEXT2[next ✅]
+    ADM --> |/portal/*| RP308b[redirectHost portal / 308]
+    ADM --> |legacy /admin/X| STRIP[redirectPath /X giữ host admin]
+    ADM --> |isAdminRoute?| ADMR{isAdminRoute}
+    ADMR --> |không authed| LOGIN1[redirectPath /login?callbackUrl=\nreason=session-invalidated nếu token cũ]
+    ADMR --> |PARENT| RP307[redirectHost portal / 307]
+    ADMR --> |Staff| RW[rewrite /admin/path ✅]
+    ADM --> |non-admin path| RP_PUB[redirectHost public /path 308]
+
+    DR --> PRT{host = portal?}
+    PRT --> |infra path| NEXT3[next ✅]
+    PRT --> |/login chưa login| NEXT4[next hiện form ✅]
+    PRT --> |/login PARENT| PH1[redirectPath / portal home]
+    PRT --> |/login Staff| ADM_307[redirectHost admin /dashboard 307]
+    PRT --> |/kich-hoat chưa login| NEXT5[next ✅]
+    PRT --> |không authed| LOGIN2[redirectPath /login?callbackUrl=]
+    PRT --> |Staff| ADM_307b[redirectHost admin /dashboard 307]
+    PRT --> |PARENT isAdminRoute| PH2[redirectPath / portal home]
+    PRT --> |PARENT /portal/*| NEXT6[next ✅]
+    PRT --> |PARENT / | RW2[rewrite /portal]
+    PRT --> |PARENT /clean-path| RW3[rewrite /portal/clean-path ✅]
+```
+
+---
+
+## Edge case & lỗ hổng đã bịt
+
+### 1. PARENT vào admin route → LỌT (đã sửa)
+
+Trước khi fix, `proxy.ts` cũ không kiểm tra role khi `isAdminRoute(pathname)` trên admin host — PARENT có JWT hợp lệ vẫn nhận `rewrite /admin/*`.
+
+**Sau fix** trong `decideRoute()`: PARENT + admin route → `redirectHost portal / (307)`. Test regression:
+
+```ts
+it("PARENT vào admin route → redirectHost portal (lỗ hổng đã bịt)", () => {
+  expect(
+    decideRoute({ hostKind: "admin", pathname: "/dashboard", ...authed("PARENT") }),
+  ).toEqual({ type: "redirectHost", host: "portal", path: "/", status: 307 });
+});
+```
+
+### 2. PARENT vào admin/login khi đã login → /dashboard (đã sửa)
+
+Trước fix: PARENT đã login vào `admin.satarobo.vn/login` → redirect `/dashboard` (admin). Sau fix: → `redirectHost portal / (307)`.
+
+### 3. Session bị vô hiệu (deactivated / tokenVersion mismatch)
+
+`sessionValid = false` nhưng JWT vẫn còn `role` → `authed = false`, `invalidReason = "session-invalidated"`. Mọi route bảo vệ → `/login?reason=session-invalidated&callbackUrl=<path>`. UI login đọc `reason` để hiển thị thông báo "Phiên làm việc đã hết hiệu lực".
+
+```ts
+// route-policy.ts
+const invalidReason: string | undefined =
+  hasAnyRole && !sessionValid ? "session-invalidated" : undefined;
+```
+
+### 4. Trộn role [CENTER_MANAGER, PARENT] — phòng vệ
+
+`isStaff = effectiveRoles.some(r => r !== null && r !== "PARENT")`. Nếu có ≥ 1 role nhân viên → `isStaff = true`, coi là staff dù có thêm `PARENT`. Phòng tránh leo quyền qua việc tự gán PARENT.
+
+### 5. Open-redirect qua callbackUrl
+
+`sanitizeCallbackUrl()` loại bỏ: `//host`, `http(s)://`, backslash trick, path không bắt đầu `/`. Chỉ path nội bộ thuần mới được giữ.
+
+```ts
+export function sanitizeCallbackUrl(p: string): string {
+  if (!p.startsWith("/")) return "/";
+  if (p.startsWith("//") || p.startsWith("/\\")) return "/";
+  if (p.includes("\\")) return "/";
+  const lower = p.toLowerCase();
+  if (lower.includes("http://") || lower.includes("https://")) return "/";
+  return p;
+}
+```
+
+### 6. Thêm admin route mới phải khai báo vào ADMIN_ROUTE_SEGMENTS
+
+`isAdminRoute(path)` kiểm tra first segment trong `ADMIN_ROUTE_SEGMENTS` (set tĩnh, ~60 entry). Thêm folder `app/(admin)/admin/new-feature/` mà **không** thêm `"new-feature"` vào set → admin host bounce sang public host → 404 hoặc trang lạ. Test regression đã bắt các case: `payments`, `cong-no`, `report-cards`, `cau-hinh-van-hanh`.
+
+### 7. Infra path không bị auth
+
+`/api/...`, `/_next/...`, `/favicon.ico`, `/robots.txt`, `/sitemap.xml`, `/manifest.json` → `next` ngay, không qua logic auth. Đảm bảo API routes và static assets không bị redirect vòng lặp.
+
+---
+
+## Invariants bảo mật (test CI bắt)
+
+Hai invariant bất biến được assert trong test:
+
+```ts
+it("PARENT KHÔNG bao giờ nhận rewrite vào /admin/*", () => {
+  for (const p of ["/leads", "/dashboard", "/users", "/nhan-su", "/settings"]) {
+    const d = decideRoute({ hostKind: "admin", pathname: p, ...authed("PARENT") });
+    expect(d.type === "rewrite" && d.path.startsWith("/admin")).toBe(false);
+  }
+});
+
+it("staff KHÔNG bao giờ nhận rewrite vào /portal/*", () => {
+  for (const role of STAFF_ROLES) {
+    for (const p of ["/lich-hoc", "/bai-tap", "/ho-so"]) {
+      const d = decideRoute({ hostKind: "portal", pathname: p, ...authed(role) });
+      expect(d.type === "rewrite" && d.path.startsWith("/portal")).toBe(false);
+    }
+  }
+});
+```
+
+---
+
+## Xem thêm
+
+- [Xác thực phiên (Auth.js)](/auth/xac-thuc-phien/) — JWT callback, tokenVersion, session lifecycle.
+- [Luồng tổng quát](/tong-quan/luong-tong-quat/) — sơ đồ request từ browser → middleware → RSC → Server Action.
+- [RBAC v2](/auth/rbac-v2/) — Tầng 2: phân quyền feature (ai xem lương, ai xoá lead).

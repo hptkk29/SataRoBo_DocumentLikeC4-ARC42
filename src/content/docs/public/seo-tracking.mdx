@@ -1,0 +1,291 @@
+---
+title: "Website công khai — SEO & Tracking"
+description: Metadata export, JSON-LD schema types, consent gate GA4/Meta Pixel, Meta CAPI server-side và performance budget của public site satarobo.vn.
+sidebar:
+  order: 2
+---
+
+> Tài liệu này tập trung vào **SEO** và **tracking theo consent** của `satarobo.vn`. Nguồn: `lib/seo/jsonld.ts`, `lib/cookie-consent.ts`, `components/public/ga4.tsx`, `components/public/meta-pixel.tsx`, `lib/tracking/meta-capi.ts`.
+
+## 1. Metadata export (Next.js Metadata API)
+
+Mỗi trang public tuân thủ pattern `export const metadata: Metadata` (trang tĩnh) hoặc `generateMetadata()` (trang dynamic).
+
+**Các field bắt buộc theo `.claude/rules/client-site.md`:**
+
+```ts
+// Ví dụ: app/(public)/tin-tuc/[slug]/page.tsx
+export async function generateMetadata({ params }: Params): Promise<Metadata> {
+  const { slug } = await params;
+  const post = await db.news.findUnique({
+    where: { slug },
+    select: { title: true, seoTitle: true, excerpt: true, seoDescription: true, coverImage: true },
+  }).catch(() => null);
+
+  const title = post?.seoTitle ?? post?.title ?? "";
+  const description = post?.seoDescription ?? post?.excerpt ?? "";
+
+  return {
+    title,                                          // <title>
+    description,                                    // <meta name="description">
+    alternates: { canonical: `https://satarobo.vn/tin-tuc/${slug}` },  // canonical
+    openGraph: {
+      title,
+      description,
+      url: `https://satarobo.vn/tin-tuc/${slug}`,
+      siteName: "Sata Robo",
+      type: "article",                              // "website" cho list, "article" cho post/job
+      locale: "vi_VN",
+      images: [{ url: image, width: 1200, height: 630, alt: title }],
+    },
+    twitter: { card: "summary_large_image", title, description },
+  };
+}
+```
+
+**Mapping trang → `og:type`:**
+
+| Trang | `og:type` |
+|---|---|
+| `/`, `/khoa-hoc`, `/lien-he`, `/ve-chung-toi`, `/tin-tuc` | `website` |
+| `/tin-tuc/[slug]` | `article` |
+| `/tuyen-dung/[slug]` | `article` |
+| `/vinh-danh/[slug]` (person) | `website` (default) |
+
+## 2. JSON-LD Schema Types
+
+Toàn bộ hàm JSON-LD nằm trong `lib/seo/jsonld.ts`. Base URL cứng: `https://satarobo.vn`.
+
+### 2.1 Danh sách schema types
+
+| Hàm | Schema type | Trang sử dụng |
+|---|---|---|
+| `organizationJsonLd()` | `EducationalOrganization` | `/` (trang chủ) |
+| `websiteJsonLd()` | `WebSite` + `SearchAction` | `/` (trang chủ) |
+| `aboutPageJsonLd()` | `AboutPage` | `/ve-chung-toi` |
+| `contactPageJsonLd()` | `ContactPage` | `/lien-he` |
+| `localBusinessJsonLd(center)` | `LocalBusiness` | `/lien-he` (1 block per cơ sở operational) |
+| `breadcrumbJsonLd(items)` | `BreadcrumbList` | Hầu hết trang có breadcrumb visual |
+| `itemListJsonLd(items)` | `ItemList` | `/khoa-hoc` (danh sách 2 khóa) |
+| `productJsonLd(product)` | `Product` + `Offer` | `/hoc-cu` (học cụ ZMROBO) |
+| `blogPostingJsonLd(post)` | `BlogPosting` | `/tin-tuc/[slug]` |
+| `jobPostingJsonLd(job)` | `JobPosting` | `/tuyen-dung/[slug]` |
+| `PersonSchema` (component) | `Person` | `/vinh-danh/[slug]` (person page) |
+
+### 2.2 Ví dụ: BreadcrumbList
+
+`breadcrumbJsonLd` được dùng nhất quán, đặt inline trong page component:
+
+```ts
+// lib/seo/jsonld.ts
+export function breadcrumbJsonLd(items: Array<{ name: string; url: string }>) {
+  return {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: items.map((item, index) => ({
+      "@type": "ListItem",
+      position: index + 1,
+      name: item.name,
+      item: `https://satarobo.vn${item.url}`,
+    })),
+  };
+}
+```
+
+Cách dùng trong page (ví dụ `/tuyen-dung/[slug]`):
+
+```tsx
+<script
+  type="application/ld+json"
+  dangerouslySetInnerHTML={{
+    __html: JSON.stringify(
+      breadcrumbJsonLd([
+        { name: "Trang chủ", url: "/" },
+        { name: "Tuyển dụng", url: "/tuyen-dung" },
+        { name: job.title, url: `/tuyen-dung/${slug}` },
+      ]),
+    ),
+  }}
+/>
+```
+
+Breadcrumb visual (`<nav aria-label="Breadcrumb">`) được render ngay bên dưới script tag — cả 2 (JSON-LD + visible nav) luôn đi kèm nhau.
+
+### 2.3 Ví dụ: OrganizationJsonLd
+
+`organizationJsonLd()` tự động map `SATA_ROBO_LOCATIONS` (chỉ `status === 'operational'`):
+- `contactPoint[]` — 1 entry per cơ sở + 1 entry HR.
+- `address[]` — postal address per cơ sở.
+- `sameAs[]` — Facebook, TikTok, YouTube, Zalo per cơ sở.
+- `taxID`, `name`, `alternateName` từ `SATA_ROBO_CONTACT`.
+
+Khi thêm CS3/CS4 → chỉ cần thêm vào `lib/locations.ts`, JSON-LD cập nhật tự động.
+
+### 2.4 JobPosting đặc biệt
+
+`jobPostingJsonLd` convert Markdown (`description`, `requirements`, `benefits`) sang HTML qua `marked` trước khi nhúng vào `description` field — đáp ứng yêu cầu Google Job Search (plain text hoặc HTML).
+
+Nếu `closesAt` là null → tự sinh `validThrough = createdAt + 90 ngày`.
+
+## 3. Tracking theo Consent
+
+### 3.1 Cơ chế Consent (`lib/cookie-consent.ts`)
+
+```ts
+// lib/cookie-consent.ts
+export const CONSENT_VERSION = "2026-05-17";
+export const CONSENT_STORAGE_KEY = "satarobo:consent:v1";
+
+export type ConsentCategory = "necessary" | "analytics" | "marketing";
+
+export function writeConsent(categories: ConsentState["categories"]): ConsentState {
+  // 1. Lưu vào localStorage (key: CONSENT_STORAGE_KEY)
+  // 2. Set cookie "satarobo-consent" max-age 1 năm (server có thể đọc)
+  // 3. Dispatch CustomEvent "consent-change" → GA4 / MetaPixel lắng nghe
+  window.dispatchEvent(new CustomEvent("consent-change", { detail: state }));
+}
+
+export function hasConsent(category: ConsentCategory): boolean {
+  const c = readConsent();
+  if (!c) return false;               // chưa consent → false
+  if (c.version !== CONSENT_VERSION) return false;  // version cũ → re-prompt
+  return c.categories[category] === true;
+}
+```
+
+**Luồng consent:**
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CookieConsent (UI)
+    participant localStorage
+    participant GA4 Component
+    participant MetaPixel Component
+
+    User->>CookieConsent (UI): Chọn "Chấp nhận tất cả" / "Tuỳ chỉnh"
+    CookieConsent (UI)->>localStorage: writeConsent({ analytics: true, marketing: true })
+    CookieConsent (UI)->>CookieConsent (UI): window.dispatchEvent("consent-change")
+    GA4 Component->>GA4 Component: handler() → hasConsent("analytics") = true
+    GA4 Component->>GA4 Component: setGranted(true) → render <Script gtag>
+    MetaPixel Component->>MetaPixel Component: handler() → hasConsent("marketing") = true
+    MetaPixel Component->>MetaPixel Component: setGranted(true) → render <Script fbq>
+```
+
+### 3.2 GA4 (`components/public/ga4.tsx`)
+
+```tsx
+// components/public/ga4.tsx
+'use client'
+const GA4_ID = process.env.NEXT_PUBLIC_GA4_ID
+
+export function GA4() {
+  const [granted, setGranted] = useState(false)
+
+  useEffect(() => {
+    setGranted(hasConsent('analytics'))                          // check on mount
+    const handler = () => setGranted(hasConsent('analytics'))   // re-check on change
+    window.addEventListener('consent-change', handler)
+    return () => window.removeEventListener('consent-change', handler)
+  }, [])
+
+  if (!GA4_ID || !granted) return null   // chưa consent → không load script
+
+  return (
+    <>
+      <Script src={`https://www.googletagmanager.com/gtag/js?id=${GA4_ID}`} strategy="afterInteractive" />
+      <Script id="ga4-init" strategy="afterInteractive" dangerouslySetInnerHTML={{
+        __html: `window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}
+                 gtag('js',new Date());gtag('config','${GA4_ID}',{send_page_view:true,anonymize_ip:true});`
+      }} />
+    </>
+  )
+}
+```
+
+Điểm quan trọng: `anonymize_ip: true` luôn bật.
+
+### 3.3 Meta Pixel (`components/public/meta-pixel.tsx`)
+
+```tsx
+// components/public/meta-pixel.tsx
+'use client'
+const PIXEL_ID = process.env.NEXT_PUBLIC_META_PIXEL_ID
+
+export function MetaPixel() {
+  const [granted, setGranted] = useState(false)
+
+  useEffect(() => {
+    setGranted(hasConsent('marketing'))
+    const handler = () => setGranted(hasConsent('marketing'))
+    window.addEventListener('consent-change', handler)
+    return () => window.removeEventListener('consent-change', handler)
+  }, [])
+
+  if (!PIXEL_ID || !granted) return null   // chưa consent marketing → không load
+
+  return (
+    <Script id="meta-pixel-init" strategy="afterInteractive"
+      dangerouslySetInnerHTML={{ __html: `/* fbq init snippet */` }}
+    />
+  )
+}
+```
+
+### 3.4 Meta CAPI — server-side (`lib/tracking/meta-capi.ts`)
+
+Browser Pixel chỉ load khi có consent `marketing`. Tuy nhiên, **Meta Conversion API (CAPI) vẫn gửi event từ server** cho mục đích đo lường lead (không phụ thuộc consent browser):
+
+```ts
+// lib/tracking/meta-capi.ts
+export async function sendMetaCapi(input: MetaCapiInput): Promise<{ ok: boolean }> {
+  // Env: NEXT_PUBLIC_META_PIXEL_ID + META_CAPI_TOKEN (server-only)
+  const res = await fetch(
+    `https://graph.facebook.com/v18.0/${PIXEL_ID}/events?access_token=${CAPI_TOKEN}`,
+    { method: 'POST', body: JSON.stringify({ data: [event] }) }
+  )
+}
+```
+
+- Event types: `Lead`, `Purchase`, `Contact`.
+- PII (phone, email) được **hash SHA-256** trước khi gửi (`userData.ph`, `userData.em`).
+- IP + UserAgent từ request headers — không yêu cầu consent browser.
+- Gọi từ Server Actions / API routes (ví dụ submit form tư vấn) — **không gọi từ Client Component**.
+- Cross-link: xem [CRM Commission & Marketing ROAS](/crm/commission-roas/) để hiểu ROAS tracking.
+
+**Tóm tắt bảng tracking:**
+
+| Loại | Khi nào fire | Consent cần | Nơi gọi |
+|---|---|---|---|
+| GA4 (browser) | Sau khi user accept `analytics` | `analytics` = true | `<GA4>` trong layout |
+| Meta Pixel (browser) | Sau khi user accept `marketing` | `marketing` = true | `<MetaPixel>` trong layout |
+| Meta CAPI (server) | Khi submit lead/form — mọi lúc | Không cần consent browser | Server Action / API route |
+
+> **GA4 và MetaPixel không được mount trong `app/(public)/layout.tsx` hiện tại** (layout chỉ có `<CookieConsent />`). Hai component này được include ở root layout hoặc layout cấp cao hơn — cần verify khi cần thêm tracking point mới.
+
+## 4. Performance Budget
+
+Theo `CLAUDE.md` và `.claude/rules/client-site.md`:
+
+| Chỉ số | Ngưỡng bắt buộc |
+|---|---|
+| Lighthouse Mobile | ≥ 85 |
+| LCP (Largest Contentful Paint) | < 2.5 s |
+| CLS (Cumulative Layout Shift) | < 0.1 |
+| Animation max duration | 600 ms |
+
+**Các biện pháp giữ budget:**
+
+- Tất cả ảnh dùng `next/image` với `sizes` prop — tự tạo srcset responsive, tự lazy load.
+- `<Image priority>` chỉ đặt cho ảnh above-the-fold (hero, avatar vinh danh, ảnh bài viết đầu tiên).
+- `<RevealOnScroll viewport={{ once: true }}>` — animate 1 lần, không lặp.
+- Magic UI `<Particles>` giảm `quantity` trên mobile — không block main thread.
+- Trang Liên hệ, Tuyển dụng, Legal: **không animation** (user cần thông tin nhanh, animation làm chậm LCP).
+- Font: system font stack (Tailwind default) — không tải Google Fonts riêng.
+- ISR: response được cache ở Vercel Edge, DB chỉ hit khi cache expire — giảm TTFB.
+
+**Cấu trúc CSS:**
+
+- Tailwind v4 utility-first — không CSS-in-JS (zero runtime overhead).
+- CSS Modules chỉ dùng cho animation phức tạp (hiện chưa có trang nào cần).
+- Brand colors: cam `#F97316` (orange-500) · tím `#7C3AED` (purple-600) — dùng trực tiếp class Tailwind, không custom property runtime.

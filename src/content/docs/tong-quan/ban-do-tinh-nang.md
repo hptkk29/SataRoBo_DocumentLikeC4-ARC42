@@ -1,0 +1,31 @@
+---
+title: Bản đồ tính năng
+description: Liệt kê các tính năng theo phân hệ, mỗi tính năng trỏ tới trang chi tiết.
+sidebar:
+  order: 3
+---
+
+Bảng điều hướng nhanh tới từng tính năng. Ô **🚧** = trang skeleton, sẽ bổ sung chi tiết.
+
+## Theo phân hệ
+
+| Phân hệ | Tính năng | Trạng thái |
+|---|---|---|
+| **Auth** | Login chung + định tuyến host × role | [🚧 trang](/auth/login-routing/) |
+| **Auth** | 8 Roles & ma trận quyền | [🚧 trang](/auth/roles/) |
+| **Auth** | RBAC động (OrgUnit + scopedDb) | [🚧 trang](/auth/rbac-v2/) |
+| **Admin** | Dashboard, leads, honors, nhân sự… | [🚧 trang](/admin/tong-quan/) |
+| **CRM** | Phễu lead SR.QD.217 | [🚧 trang](/crm/phieu-lead/) |
+| **LMS** | Lớp offline, điểm danh, học bù, SCORM | [🚧 trang](/lms/luong-hoc/) |
+| **Portal** | Hồ sơ, bài thi, yêu cầu, lịch học | [🚧 trang](/portal/tong-quan/) |
+| **SIS/Finance** | Enrollment, invoice, payment | [🚧 trang](/sis-finance/tong-quan/) |
+
+## Kiến trúc tham chiếu
+
+| Chủ đề | Trang |
+|---|---|
+| C4 Model (Context → Code) | [/kien-truc/c4/](/kien-truc/c4/) |
+| arc42 (12 chương) | [/kien-truc/arc42/](/kien-truc/arc42/) |
+| Quyết định kiến trúc (ADR) | [/kien-truc/adr/](/kien-truc/adr/) |
+| Deployment (Vercel) | [/trien-khai/deployment/](/trien-khai/deployment/) |
+| Docker & Container | [/trien-khai/docker/](/trien-khai/docker/) |

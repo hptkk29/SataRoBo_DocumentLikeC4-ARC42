@@ -1,0 +1,718 @@
+---
+title: "ERD — LMS (Đào tạo)"
+description: Sơ đồ quan hệ chi tiết cho toàn bộ domain đào tạo của Sata Robo, bao gồm chương trình học, lớp/buổi, điểm danh, bài tập, bài thi, SCORM, đánh giá giáo viên và học bạ.
+sidebar:
+  order: 5
+---
+
+> Cross-link: [Tổng quan LMS](/lms/tong-quan/)
+
+## Bảng model và vai trò
+
+| Model | Vai trò |
+|---|---|
+| **Curriculum** | Giáo trình của một khóa học, có phiên bản (version). Mỗi khóa có nhiều curriculum. |
+| **Lesson** | Bài học (buổi) trong giáo trình; chứa giáo án, mục tiêu, tiêu chí đánh giá. |
+| **LessonChangeRequest** | Đề xuất chỉnh sửa lesson của giáo viên — Đào tạo duyệt/từ chối. |
+| **Course** | Khóa học (metadata, giá, loại). Nguồn gốc của Class và Curriculum. |
+| **CourseCategoryDef** | Danh mục khóa học dạng model (thay enum cứng). |
+| **CoursePackage** | Gói khóa học marketing (Sata1–Sata8, Combo); liên kết OrderItem. |
+| **CoursePrerequisite** | Quan hệ nhiều–nhiều tự tham chiếu: khóa A yêu cầu hoàn thành khóa B trước. |
+| **Class** | Lớp học cụ thể: gắn khóa, giáo viên, phòng, lịch, pin curriculum version. |
+| **ClassGroup** | Nhóm lớp cố định (cohort): học sinh đi cùng nhau qua nhiều khóa/năm. |
+| **ClassSession** | Buổi học thực tế của một lớp; gắn với Lesson hoặc ClassSessionPlan. |
+| **ClassSessionPlan** | Kế hoạch từng buổi của lớp (snapshot từ Lesson khi pin curriculum). |
+| **ClassSessionMedia** | Ảnh lớp học upload bởi GV, chờ duyệt, phụ huynh xem ảnh APPROVED. |
+| **ClassAuditLog** | Lịch sử thay đổi lớp học (CREATE/UPDATE/DELETE). |
+| **Attendance** | Điểm danh học sinh theo buổi; unique (sessionId, studentId). |
+| **MakeupNeed** | Nhu cầu học bù phát sinh khi học sinh vắng có lý do. |
+| **Holiday** | Ngày nghỉ/bảo trì cơ sở; ảnh hưởng lịch phát sinh buổi. |
+| **Room** | Phòng học tại một cơ sở; gắn với Class và ClassSession. |
+| **HomeworkAssignment** | Tự động giao bài thi về nhà khi "Hoàn tất buổi"; idempotent (sessionId × examId × studentId). |
+| **Assignment** | Bài tập do giáo viên tạo thủ công (classwork hoặc homework). |
+| **AssignmentDocument** | Tài liệu đính kèm bài tập (n-n Assignment × Document). |
+| **AssignmentSubmission** | Bài nộp của học sinh theo bài tập; có điểm và rubric. |
+| **SubmissionRubricScore** | Điểm rubric 6 tiêu chí robotics per bài nộp. |
+| **Exam** | Đề thi; gắn lớp hoặc lesson, cấu hình thời gian/điểm/số lần thi. |
+| **ExamQuestion** | Câu hỏi trong đề thi (join Exam × Question, có điểm riêng). |
+| **ExamAnswer** | Câu trả lời của một lần thi theo từng câu hỏi. |
+| **ExamAttempt** | Một lần làm bài thi của học sinh; nhiều attempt/student/exam. |
+| **Question** | Ngân hàng câu hỏi (5 loại); thuộc lesson hoặc bài tập. |
+| **Choice** | Đáp án lựa chọn của câu hỏi MULTIPLE_CHOICE/TRUE_FALSE. |
+| **AssignmentTemplate** | Bài tập MẪU tái dùng; gắn Lesson hoặc Curriculum; khi generate lớp CLONE thành Assignment. |
+| **AssignmentTemplateQuestion** | Nối template ↔ Question (ngân hàng): mỗi link được clone sang Question đích khi sinh bài. |
+| **ScormPackage** | Gói SCORM upload lên R2; giải nén qua job outbox; gắn lesson. |
+| **ScormAttempt** | Kết quả học SCORM (điểm, trạng thái hoàn thành) per (package, user). |
+| **ScormAccessLog** | Log mỗi lần mở SCORM player (ai mở, buổi nào). |
+| **EvalForm** | Form đánh giá GV hoặc khảo sát trung tâm (4 loại câu hỏi). |
+| **EvalQuestion** | Câu hỏi trong EvalForm. |
+| **EvalAnswer** | Câu trả lời trong một lần phản hồi. |
+| **EvalResponse** | Một lần phụ huynh/học sinh điền form trong một đợt đánh giá. |
+| **EvaluationRound** | Đợt đánh giá (mở–đóng, gắn form, trung tâm, khóa). |
+| **ReportCard** | Học bạ của một enrollment; quy trình DRAFT→PENDING_REVIEW→PUBLISHED. |
+| **ReportCardCriterion** | Tiêu chí năng lực cấu hình theo khóa (Đào tạo tự thêm). |
+| **ReportCardScore** | Điểm theo từng tiêu chí trong một học bạ (thang 1–4). |
+| **StudentSkillAssessment** | Đánh giá kỹ năng robotics của học sinh (9 kỹ năng, 4 mức). |
+| **StudentSessionFeedback** | Nhận xét riêng từng học sinh mỗi buổi (GV viết, PH xem). |
+| **Document** | Tài liệu đính kèm lesson (PDF, ảnh, video, slide). |
+| **MediaStudentTag** | Gắn thẻ học sinh vào ảnh lớp học (phụ huynh xem ảnh có con mình). |
+
+---
+
+## Diagram 1 — Chương trình & Lớp/Buổi
+
+```mermaid
+erDiagram
+    Course {
+        String id PK
+        String slug UK
+        String name
+        CourseType type
+        Boolean isTeachable
+        Int totalSessions
+        String categoryId FK
+    }
+    CourseCategoryDef {
+        String id PK
+        String code UK
+        String name
+        String slug UK
+    }
+    CoursePrerequisite {
+        String id PK
+        String courseId FK
+        String requiredCourseId FK
+    }
+    Curriculum {
+        String id PK
+        String courseId FK
+        Int version
+        String name
+        CurriculumStatus status
+        Boolean isActive
+    }
+    Lesson {
+        String id PK
+        String curriculumId FK
+        Int order
+        String title
+        LessonStatus status
+        Int duration
+        Boolean lockedAt
+    }
+    LessonChangeRequest {
+        String id PK
+        String lessonId FK
+        String requestedById
+        LessonChangeStatus status
+    }
+    "Class" {
+        String id PK
+        String classCode UK
+        String courseId FK
+        String centerId FK
+        String classGroupId FK
+        String teacherId FK
+        String curriculumId FK
+        Int curriculumVersion
+        ClassStatus status
+    }
+    ClassGroup {
+        String id PK
+        String code UK
+        String centerId FK
+        ClassGroupStatus status
+    }
+    ClassSessionPlan {
+        String id PK
+        String classId FK
+        Int seq
+        String lessonId
+        Int order
+    }
+    ClassSession {
+        String id PK
+        String classId FK
+        String lessonId FK
+        String planId FK
+        DateTime date
+        SessionStatus status
+        String actualTeacherId
+    }
+
+    CourseCategoryDef ||--o{ Course : "phân loại"
+    Course ||--o{ CoursePrerequisite : "yêu cầu"
+    Course ||--o{ Curriculum : "có"
+    Curriculum ||--o{ Lesson : "chứa"
+    Lesson ||--o{ LessonChangeRequest : "đề xuất sửa"
+    Course ||--o{ "Class" : "mở lớp"
+    ClassGroup ||--o{ "Class" : "nhóm"
+    "Class" ||--o{ ClassSessionPlan : "kế hoạch buổi"
+    "Class" ||--o{ ClassSession : "thực hiện"
+    ClassSessionPlan ||--o{ ClassSession : "gắn kế hoạch"
+    Lesson ||--o{ ClassSession : "dạy"
+```
+
+---
+
+## Diagram 2 — Điểm danh & Học bù
+
+```mermaid
+erDiagram
+    ClassSession {
+        String id PK
+        String classId FK
+        DateTime date
+        SessionStatus status
+    }
+    Attendance {
+        String id PK
+        String sessionId FK
+        String studentId FK
+        AttendanceStatus status
+        MakeupStatus makeupStatus
+        String makeupSessionId
+        String absenceReason
+    }
+    MakeupNeed {
+        String id PK
+        String studentId FK
+        String classId FK
+        String missedSessionId
+        String missedLessonId
+        MakeupNeedStatus status
+        String makeupSessionId
+    }
+    StudentSessionFeedback {
+        String id PK
+        String classSessionId FK
+        String studentId FK
+        String comment
+        Int rating
+        String createdById
+    }
+    ClassSessionMedia {
+        String id PK
+        String classId
+        String classSessionId
+        MediaStatus status
+        Boolean isClassWide
+        String fileUrl
+    }
+    MediaStudentTag {
+        String id PK
+        String mediaId FK
+        String studentId
+    }
+    Holiday {
+        String id PK
+        String name
+        DateTime date
+        String centerId FK
+        HolidayType type
+    }
+    Room {
+        String id PK
+        String name
+        String code
+        String centerId FK
+        RoomStatus status
+        Int capacity
+    }
+    StudentSkillAssessment {
+        String id PK
+        String studentId FK
+        RoboticsSkill skill
+        SkillLevel level
+        String classSessionId
+    }
+
+    ClassSession ||--o{ Attendance : "điểm danh"
+    ClassSession ||--o{ StudentSessionFeedback : "nhận xét buổi"
+    ClassSession }o--o{ ClassSessionMedia : "ảnh buổi"
+    ClassSessionMedia ||--o{ MediaStudentTag : "tag HS"
+    Attendance }o--|| MakeupNeed : "phát sinh"
+    ClassSession ||--o{ StudentSkillAssessment : "gắn đánh giá"
+```
+
+---
+
+## Diagram 3 — Bài tập & Bài thi
+
+```mermaid
+erDiagram
+    Assignment {
+        String id PK
+        String classId FK
+        String lessonId FK
+        String title
+        AssignmentKind kind
+        AssignmentStatus status
+        DateTime dueAt
+        Float totalPoints
+    }
+    AssignmentDocument {
+        String id PK
+        String assignmentId FK
+        String documentId FK
+    }
+    Document {
+        String id PK
+        String documentCode UK
+        String title
+        DocumentType type
+        String fileUrl
+        String lessonId FK
+    }
+    AssignmentSubmission {
+        String id PK
+        String assignmentId FK
+        String studentId FK
+        SubmissionStatus status
+        Float score
+        DateTime submittedAt
+    }
+    SubmissionRubricScore {
+        String id PK
+        String submissionId FK
+        RubricCriterion criterion
+        RubricLevel level
+    }
+    Question {
+        String id PK
+        String questionCode UK
+        QuestionType type
+        String text
+        QuestionDifficulty difficulty
+        String lessonId FK
+        String assignmentId FK
+    }
+    Choice {
+        String id PK
+        String questionId FK
+        Int order
+        String text
+        Boolean isCorrect
+    }
+    Exam {
+        String id PK
+        String examCode UK
+        String classId FK
+        String lessonId FK
+        ExamStatus status
+        Float totalPoints
+        Float passingScore
+        Int durationMinutes
+    }
+    ExamQuestion {
+        String id PK
+        String examId FK
+        String questionId FK
+        Int order
+        Float points
+    }
+    ExamAttempt {
+        String id PK
+        String examId FK
+        String studentId FK
+        Int attemptNo
+        AttemptStatus status
+        Float totalScore
+        Boolean passed
+    }
+    ExamAnswer {
+        String id PK
+        String attemptId FK
+        String examQuestionId FK
+        String textAnswer
+        Float score
+    }
+    HomeworkAssignment {
+        String id PK
+        String classSessionId
+        String examId
+        String studentId
+        HomeworkAssignmentStatus status
+        DateTime dueAt
+    }
+    AssignmentTemplate {
+        String id PK
+        String title
+        String description
+        String instructions
+        AssignmentKind kind
+        String lessonId FK
+        String curriculumId FK
+        Float totalPoints
+        Boolean allowText
+    }
+    AssignmentTemplateQuestion {
+        String id PK
+        String templateId FK
+        String questionId FK
+        Int order
+    }
+
+    Assignment ||--o{ AssignmentDocument : "đính kèm"
+    Document ||--o{ AssignmentDocument : "tài liệu"
+    Assignment ||--o{ AssignmentSubmission : "nộp"
+    AssignmentSubmission ||--o{ SubmissionRubricScore : "rubric"
+    Assignment ||--o{ Question : "câu hỏi tự do"
+    Question ||--o{ Choice : "đáp án"
+    Question ||--o{ ExamQuestion : "trong đề"
+    Exam ||--o{ ExamQuestion : "cấu thành"
+    Exam ||--o{ ExamAttempt : "lần thi"
+    ExamAttempt ||--o{ ExamAnswer : "câu trả lời"
+    ExamQuestion ||--o{ ExamAnswer : "theo câu"
+    Lesson ||--o{ AssignmentTemplate : "mẫu bài tập"
+    Curriculum ||--o{ AssignmentTemplate : "mẫu bài tập"
+    AssignmentTemplate ||--o{ AssignmentTemplateQuestion : "câu hỏi mẫu"
+    AssignmentTemplateQuestion }o--|| Question : "ngân hàng"
+```
+
+---
+
+## Diagram 4 — SCORM
+
+```mermaid
+erDiagram
+    Lesson {
+        String id PK
+        String curriculumId FK
+        Int order
+        String title
+        LessonStatus status
+    }
+    ScormPackage {
+        String id PK
+        String lessonId FK
+        String name
+        ScormVersion scormVersion
+        ScormPackageStatus status
+        String storagePrefix
+        String launchUrl
+        Boolean isActiveForLesson
+        Int version
+        Int entryCursor
+    }
+    ScormAttempt {
+        String id PK
+        String packageId FK
+        String userId
+        String classSessionId
+        Int scoreRaw
+        Int scoreMax
+        String lessonStatus
+        String completion
+        Json rawCmi
+    }
+    ScormAccessLog {
+        String id PK
+        String packageId FK
+        String classSessionId
+        String userId
+        DateTime openedAt
+        String ip
+    }
+    ClassSession {
+        String id PK
+        String classId FK
+        DateTime date
+        SessionStatus status
+    }
+
+    Lesson ||--o{ ScormPackage : "gói SCORM"
+    ScormPackage ||--o{ ScormAttempt : "kết quả học"
+    ScormPackage ||--o{ ScormAccessLog : "log mở player"
+    ClassSession }o--o{ ScormAttempt : "buổi dạy SCORM"
+    ClassSession }o--o{ ScormAccessLog : "mở trong buổi"
+```
+
+---
+
+## Diagram 5 — Đánh giá GV & Học bạ
+
+```mermaid
+erDiagram
+    EvalForm {
+        String id PK
+        String title
+        EvalScope scope
+        EvalFormStatus status
+    }
+    EvalQuestion {
+        String id PK
+        String formId FK
+        EvalQuestionType type
+        String label
+        Json options
+        Int order
+    }
+    EvaluationRound {
+        String id PK
+        String formId FK
+        EvalScope scope
+        String name
+        String centerId
+        String courseId
+        EvaluationRoundStatus status
+        DateTime opensAt
+        DateTime closesAt
+    }
+    EvalResponse {
+        String id PK
+        String roundId FK
+        String enrollmentId
+        String teacherId
+        String parentUserId
+        DateTime submittedAt
+    }
+    EvalAnswer {
+        String id PK
+        String responseId FK
+        String questionId
+        Int valueNumber
+        Json valueOptions
+        String valueText
+    }
+    ReportCard {
+        String id PK
+        String enrollmentId UK
+        ReportCardStatus status
+        String teacherId
+        String reviewedById
+        DateTime publishedAt
+        Json publishedSnapshot
+    }
+    ReportCardCriterion {
+        String id PK
+        String courseId
+        String name
+        Int order
+        Boolean active
+    }
+    ReportCardScore {
+        String id PK
+        String reportCardId FK
+        String criterionId
+        Int level
+        String note
+    }
+
+    EvalForm ||--o{ EvalQuestion : "câu hỏi"
+    EvalForm ||--o{ EvaluationRound : "đợt đánh giá"
+    EvaluationRound ||--o{ EvalResponse : "phản hồi"
+    EvalResponse ||--o{ EvalAnswer : "câu trả lời"
+    ReportCard ||--o{ ReportCardScore : "điểm tiêu chí"
+    ReportCardCriterion }o--|| ReportCardScore : "tiêu chí"
+```
+
+---
+
+## Enum domain LMS
+
+### CurriculumStatus — Trạng thái giáo trình
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `DRAFT` | Đang soạn thảo |
+| `ACTIVE` | Đang sử dụng |
+| `ARCHIVED` | Đã lưu trữ (bản cũ) |
+| `UNPUBLISHED` | Tạm ẩn |
+
+### LessonStatus — Trạng thái bài học
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `INCOMPLETE` | Chưa hoàn thiện |
+| `COMPLETE` | Đã hoàn thiện |
+| `IN_USE` | Đang được dạy |
+| `NEEDS_UPDATE` | Cần cập nhật |
+| `LOCKED` | Khóa sửa (SUPER_ADMIN/Đào tạo mở) |
+
+### ClassStatus — Trạng thái lớp học
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `PLANNED` | Đã lên kế hoạch |
+| `RECRUITING` | Đang tuyển sinh |
+| `PENDING_APPROVAL` | Chờ quản lý duyệt |
+| `ACTIVE` | Đang hoạt động |
+| `COMPLETED` | Đã kết thúc |
+| `CANCELLED` | Đã hủy |
+
+### ClassGroupStatus — Trạng thái nhóm lớp cố định
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `ACTIVE` | Nhóm đang hoạt động |
+| `GRADUATED` | Nhóm đã tốt nghiệp |
+| `DISBANDED` | Nhóm đã giải tán |
+
+### SessionStatus — Trạng thái buổi học
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `SCHEDULED` | Đã lên lịch |
+| `IN_PROGRESS` | Đang diễn ra |
+| `COMPLETED` | Đã hoàn thành |
+| `CANCELLED` | Đã hủy (không xóa; buổi bù sinh cuối lịch) |
+
+### AttendanceStatus — Trạng thái điểm danh
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `PRESENT` | Có mặt |
+| `ABSENT` | Vắng (legacy) |
+| `LATE` | Đi muộn |
+| `EXCUSED` | Vắng có phép (legacy) |
+| `ABSENT_EXCUSED` | Vắng có phép (mới) |
+| `ABSENT_UNEXCUSED` | Vắng không phép (mới) |
+
+### MakeupStatus — Trạng thái học bù trên Attendance
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `NONE` | Không cần bù (mặc định) |
+| `NEEDS_MAKEUP` | Cần xếp buổi bù |
+| `MADE_UP` | Đã học bù xong |
+
+### MakeupNeedStatus — Trạng thái nhu cầu học bù
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `PENDING` | Chờ xếp buổi bù |
+| `SCHEDULED` | Đã gắn buổi bù |
+| `COMPLETED` | Đã học bù xong |
+| `CANCELLED` | Đã hủy |
+
+### HolidayType — Loại ngày nghỉ
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `HOLIDAY` | Ngày lễ/nghỉ chính thức |
+| `MAINTENANCE` | Bảo trì cơ sở |
+| `EVENT` | Sự kiện đặc biệt |
+| `OTHER` | Khác |
+
+### RoomStatus — Trạng thái phòng học
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `ACTIVE` | Đang sử dụng |
+| `MAINTENANCE` | Đang bảo trì |
+| `INACTIVE` | Ngừng sử dụng |
+
+### HomeworkAssignmentStatus — Trạng thái bài về nhà tự động
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `ASSIGNED` | Đã giao |
+| `SUBMITTED` | Đã nộp |
+| `GRADED` | Đã chấm |
+| `MISSED` | Bỏ qua / quá hạn |
+
+### SubmissionStatus — Trạng thái bài nộp thủ công
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `NOT_SUBMITTED` | Chưa nộp |
+| `SUBMITTED` | Đã nộp đúng hạn |
+| `LATE` | Nộp trễ |
+| `GRADED` | Đã chấm |
+
+### AttemptStatus — Trạng thái lần thi
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `IN_PROGRESS` | Đang làm |
+| `SUBMITTED` | Đã nộp, chờ chấm |
+| `GRADED` | Đã chấm |
+| `REVIEWED` | Dự trữ — học sinh đã xem lại |
+
+### ExamStatus — Trạng thái đề thi
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `DRAFT` | Soạn nháp |
+| `PUBLISHED` | Đã phát hành |
+| `CLOSED` | Đã đóng |
+| `ARCHIVED` | Lưu trữ |
+
+### QuestionType — Loại câu hỏi
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `MULTIPLE_CHOICE` | Trắc nghiệm nhiều lựa chọn |
+| `TRUE_FALSE` | Đúng/Sai |
+| `SHORT_ANSWER` | Trả lời ngắn |
+| `ESSAY` | Tự luận |
+| `CODE` | Lập trình |
+
+### EvalFormStatus — Trạng thái form đánh giá
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `DRAFT` | Soạn nháp |
+| `ACTIVE` | Đang sử dụng |
+| `ARCHIVED` | Lưu trữ |
+
+### EvaluationRoundStatus — Trạng thái đợt đánh giá
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `DRAFT` | Soạn nháp |
+| `OPEN` | Đang mở nhận phản hồi |
+| `CLOSED` | Đã đóng |
+
+### EvalQuestionType — Loại câu hỏi form đánh giá
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `STAR_RATING` | Đánh giá sao (1–5) |
+| `RADIO` | Chọn một đáp án |
+| `CHECKBOX` | Chọn nhiều đáp án |
+| `TEXTBOX` | Nhập văn bản tự do |
+
+### EvalScope — Phạm vi đánh giá
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `TEACHER_EVAL` | Đánh giá giáo viên (phụ huynh điền) |
+| `CENTER_SURVEY` | Khảo sát trung tâm (phụ huynh điền) |
+
+### ReportCardStatus — Trạng thái học bạ
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `DRAFT` | Giáo viên đang nhập |
+| `PENDING_REVIEW` | Chờ quản lý duyệt |
+| `PUBLISHED` | Đã phát hành (phụ huynh xem được) |
+| `RECALLED` | Đã thu hồi (cần chỉnh) |
+
+### ScormCompletion — Trạng thái hoàn thành SCORM (LMS-14)
+
+> Dùng cho `ScormAttempt.completion`; map từ `cmi.core.lesson_status` (SCORM 1.2). Learner = GV/staff — KHÔNG phải học viên.
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `NOT_ATTEMPTED` | Chưa mở SCORM lần nào |
+| `INCOMPLETE` | Đã mở nhưng chưa hoàn thành |
+| `COMPLETED` | Đã hoàn thành (không có điểm) |
+| `PASSED` | Hoàn thành và đạt điểm |
+| `FAILED` | Hoàn thành nhưng không đạt điểm |
+| `BROWSED` | Đã xem nhanh (SCORM 1.2 legacy) |
+
+---
+
+## Quy ước quan trọng
+
+| Quy ước | Chi tiết |
+|---|---|
+| **Pin curriculum version** | `Class.curriculumId + curriculumVersion` lưu snapshot phiên bản giáo trình lúc tạo lớp; `ClassSessionPlan` sao chép nội dung Lesson để tái cấu trúc độc lập. |
+| **Unique điểm danh** | `Attendance` có `@@unique([sessionId, studentId])` — 1 bản ghi duy nhất/học sinh/buổi. |
+| **Published snapshot học bạ** | `ReportCard.publishedSnapshot` đóng băng số liệu lúc phát hành; mọi thay đổi sau không ảnh hưởng bản đã phát. |
+| **SCORM active per lesson** | Chỉ 1 `ScormPackage` có `isActiveForLesson = true` mỗi lesson; partial unique index trong migration (Prisma không khai báo được). |
+| **HomeworkAssignment idempotent** | `@@unique([classSessionId, examId, studentId])` — replay DomainEvent session.taught không sinh bài trùng. |
+| **StudentSessionFeedback unique** | `@@unique([classSessionId, studentId])` — 1 nhận xét/GV/học sinh/buổi. |
+| **ReportCard 1-1 Enrollment** | `ReportCard.enrollmentId @unique` — 1 học bạ per enrollment. |

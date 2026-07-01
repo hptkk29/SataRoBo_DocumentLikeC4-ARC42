@@ -1,0 +1,89 @@
+---
+title: Docker & Container
+description: Phân biệt C4 Container vs Docker container; chi tiết từng container và compose test thật.
+sidebar:
+  order: 2
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> **Quan trọng:** prod Sata Robo **không** chạy Docker (serverless Vercel — xem [Deployment](/trien-khai/deployment/)). Docker thật trong repo **chỉ** dùng cho **Postgres test local**. Trang này phân biệt rõ 2 khái niệm "container".
+
+## C4 Container ≠ Docker container
+
+- **C4 Container** = đơn vị triển khai/chạy trong kiến trúc (app, data store, scheduler) — khái niệm logic, không nhất thiết là Docker.
+- **Docker container** = tiến trình đóng gói chạy bởi Docker engine.
+
+Ở Sata Robo, các **C4 Container** chạy trên dịch vụ quản lý (Vercel/Supabase/Upstash/Cloudflare), **không** đóng Docker.
+
+<C4View view="containers" height={420} />
+
+## Chi tiết từng C4 Container (prod)
+
+| C4 Container | Công nghệ | Chạy ở đâu | Mở rộng / Ghi chú |
+|---|---|---|---|
+| **Next.js App** | Next.js 16 · React 19 | Vercel Serverless (hnd1) | auto-scale theo request; 4 route group (public/admin/portal/auth) + `app/api` |
+| **PostgreSQL** | Supabase · Prisma 5 | Supabase (managed) | truy cập qua **pooler** (6543/5432); cách ly cơ sở bằng [scopedDb](/auth/scoped-db/) |
+| **Redis** | Upstash (REST) | Upstash (managed) | rate limit / cache |
+| **Object Storage** | Cloudflare R2 | Cloudflare (managed) | ảnh, file, chứng chỉ PDF, media (signed URL) |
+| **Cron Scheduler** | Vercel Cron | Vercel | 12 job (xem [Deployment](/trien-khai/deployment/#cron-jobs-verceljson-12-job)) |
+
+→ Để xem mỗi container chứa component gì, mở [C4 L3 — Components](/kien-truc/c4/#c4-l3--component-nextjs-app).
+
+## Docker thật trong repo — Postgres test (`docker-compose.test.yml`)
+
+DB test local cho Vitest/Playwright (A0-00), **không bao giờ** trỏ Supabase prod (`resetDb()` xoá sạch DB).
+
+```yaml
+services:
+  test-db:
+    image: postgres:16
+    container_name: satarobo-test-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: satarobo_test
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d satarobo_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # ephemeral — KHÔNG mount volume để mỗi lần up là sạch
+```
+
+| Thành phần | Giá trị | Lý do |
+|---|---|---|
+| image | `postgres:16` | khớp Postgres service của CI job `e2e-a0` |
+| DB | `satarobo_test` | DB riêng cho test |
+| port | `5432:5432` | trùng `.env.test` |
+| healthcheck | `pg_isready` | chờ DB sẵn sàng trước khi test |
+| volume | (không) | ephemeral — mỗi `up` là DB sạch |
+
+**Lệnh** (`package.json`): `pnpm db:test:up` (dựng `--wait`) · `pnpm db:test:deploy` (apply migration) · `pnpm db:test:down` (`-v` xoá volume) · `pnpm test:e2e:a0`.
+
+### Không có Docker (Windows) — fallback Postgres portable (scoop)
+
+Docker Desktop cần admin (WSL2/Hyper-V). Không có quyền → dùng Postgres portable qua **scoop** (user-scope, đã verify):
+
+```powershell
+irm get.scoop.sh | iex
+scoop install postgresql
+$bin="$env:USERPROFILE\scoop\apps\postgresql\current"
+& "$bin\bin\pg_ctl" -D "$bin\data" -l "$bin\pg.log" -o "-p 5432" start
+& "$bin\bin\createdb" -U postgres -h 127.0.0.1 -p 5432 satarobo_test
+```
+
+`.env.test` (đã gitignore): `DATABASE_URL`/`DIRECT_URL` = `postgresql://postgres:postgres@127.0.0.1:5432/satarobo_test`.
+
+## (Đề xuất) Docker cho dev — KHÔNG bắt buộc
+
+Hiện **chưa có** Dockerfile cho app. Nếu muốn môi trường dev đồng nhất (tránh lệch máy), có thể thêm:
+
+- `docker-compose.dev.yml`: service `db` (postgres:16) + `redis` (redis:7) cho dev local thay Supabase/Upstash.
+- `Dockerfile` multi-stage cho app (chỉ cần nếu rời Vercel sang self-host — hiện không trong scope).
+
+:::note
+Đây là **đề xuất**, không phải hiện trạng. Prod vẫn Vercel serverless; chỉ thêm khi có nhu cầu self-host rõ ràng (cần hỏi trước khi thêm UI/infra mới theo CLAUDE.md).
+:::

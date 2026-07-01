@@ -1,0 +1,502 @@
+---
+title: "CMS chi tiết — LMS / Học liệu"
+description: Module LMS/Học liệu trong Admin — cấu trúc Curriculum/Lesson, quan hệ Course/Package, graph khoá tiên quyết, pipeline SCORM và runtime ghi điểm — đọc thẳng từ code.
+sidebar:
+  order: 5
+---
+
+> Đào sâu nhóm **LMS / Học liệu** (`app/(admin)/admin/`) — 7 module con. Mọi mô tả lấy từ `_actions.ts`, `_components/` và `prisma/schema.prisma` thật.
+
+## 1. Vị trí code
+
+| Module | Route admin | Thư mục |
+|---|---|---|
+| Chương trình học (Giáo trình) | `/admin/curriculums` | `app/(admin)/admin/curriculums/` |
+| Khoá học | `/admin/courses` | `app/(admin)/admin/courses/` |
+| Gói học (CoursePackage) | `/admin/course-packages` | `app/(admin)/admin/course-packages/` |
+| Khoá tiên quyết | `/admin/course-prerequisites` | `app/(admin)/admin/course-prerequisites/` |
+| Tài liệu giảng dạy | `/admin/documents` | `app/(admin)/admin/documents/` |
+| Bài tập về nhà | `/admin/assignments` | `app/(admin)/admin/assignments/` |
+| **Mẫu bài tập (AssignmentTemplate)** | `/admin/assignments/templates` | `app/(admin)/admin/assignments/templates/` |
+| **Học liệu giảng dạy (xem của GV)** | `/admin/teaching-materials` | `app/(admin)/admin/teaching-materials/` |
+| SCORM | `/admin/scorm` + `/admin/scorm/play/[id]` | `app/(admin)/admin/scorm/` |
+
+Tất cả `page.tsx` trong nhóm này đều là **Server Component** (`async`). Mutation duy nhất qua **Server Actions** (`"use server"` trong `_actions.ts` mỗi thư mục).
+
+---
+
+## 2. Action surface
+
+### 2.1 Giáo trình — `curriculums/_actions.ts`
+
+Hai gate quyền riêng: `requireRole()` (gate sửa nội dung) và `requireTraining()` (gate quản lý đào tạo).
+
+| Server Action | Gate quyền | Tác dụng |
+|---|---|---|
+| `createCurriculum(input)` | `curriculum:edit` | Tạo giáo trình mới; chặn trùng `(courseId, version)` |
+| `createCurriculumAndRedirect(input)` | `curriculum:edit` | Tạo rồi `redirect` tới trang edit |
+| `updateCurriculum(id, input)` | `curriculum:edit` | Sửa giáo trình; kiểm tra unique version |
+| `deleteCurriculum(id)` | `curriculum:edit` | Xoá (chặn nếu còn lesson con) |
+| `createLesson(input)` | `curriculum:edit` | Thêm buổi; chặn trùng `(curriculumId, order)` |
+| `updateLesson(id, input)` | `curriculum:edit` | Sửa buổi; chặn nếu `LOCKED` hoặc `archivedAt` đã set; tăng `version` |
+| `deleteLesson(id)` | `curriculum:edit` | Xoá buổi |
+| `reorderLessons({ curriculumId, lessonIds })` | `curriculum:edit` | Đổi thứ tự buổi (2-pass trong transaction tránh vi phạm unique) |
+| `previewResizeCurriculum(curriculumId, targetN)` | `curriculum:edit` | Xem trước kế hoạch resize N buổi (đọc-only) |
+| `applyResizeCurriculum({ curriculumId, targetN, confirm?, expectedVersions? })` | `curriculum:edit` | Áp dụng resize + ghi AuditLog |
+| `setLessonStatusAction({ lessonId, status })` | `curriculum:edit` (mở khóa `LOCKED` → `training:manage`) | Đổi trạng thái buổi (`LessonStatus`) |
+| `archiveLessonAction(lessonId)` | `curriculum:edit` | Soft-archive buổi + AuditLog |
+| `unarchiveLessonAction(lessonId)` | `curriculum:edit` | Khôi phục buổi + AuditLog |
+| `submitLessonChangeRequest({ lessonId, content })` | `questions:author` | GV gửi đề xuất chỉnh sửa buổi |
+| `handleLessonChangeRequest({ requestId, decision, response? })` | `training:manage` | Đào tạo xử lý đề xuất (`ACCEPTED` \| `REJECTED`) |
+
+### 2.2 Gói học — `course-packages/_actions.ts`
+
+| Server Action | Gate quyền | Tác dụng |
+|---|---|---|
+| `createPackage(formData)` | `hasAnyRole(['SUPER_ADMIN', 'CENTER_MANAGER'])` | Tạo `CoursePackage` + đồng bộ `Course.totalSessions` theo `slug`/`code` |
+| `updatePackage(id, formData)` | `hasAnyRole(['SUPER_ADMIN', 'CENTER_MANAGER'])` | Sửa package + audit giá nếu đổi + đồng bộ `totalSessions` |
+| `deletePackage(id)` | `hasAnyRole(['SUPER_ADMIN', 'CENTER_MANAGER'])` | Xoá package |
+
+### 2.3 Khoá học — `courses/[id]/_actions.ts`
+
+| Server Action | Gate quyền | Tác dụng |
+|---|---|---|
+| `updateCourseBasics(id, input)` | `courses:edit` | Sửa `name`, `ageRange`, `level`, `price`, `isActive` + AuditLog |
+| `createCourseDiscount(input)` | `courses:edit` | Tạo ưu đãi `CourseDiscount` + AuditLog |
+| `updateCourseDiscount(id, input)` | `courses:edit` | Sửa ưu đãi + AuditLog |
+| `deleteCourseDiscount(id)` | `courses:edit` | Xoá ưu đãi + AuditLog |
+
+### 2.4 Khoá tiên quyết — `course-prerequisites/_actions.ts`
+
+| Server Action | Gate quyền | Tác dụng |
+|---|---|---|
+| `setCoursePrerequisites(input)` | `courses:create` | Đặt toàn bộ tiên quyết cho 1 khoá (diff upsert); phát hiện vòng lặp DAG |
+| `clearCoursePrerequisites(courseId)` | `courses:create` | Xoá toàn bộ tiên quyết của 1 khoá |
+| `removeOnePrerequisite(courseId, requiredCourseId)` | `courses:create` | Xoá 1 cặp tiên quyết cụ thể |
+
+### 2.5 Tài liệu giảng dạy — `documents/_actions.ts`
+
+| Server Action | Gate quyền | Tác dụng |
+|---|---|---|
+| `createDocument(input)` | `documents:upload` | Tạo bản ghi `Document`; tự `detectDocumentType(mimeType)` |
+| `createDocumentAndRedirect(input)` | `documents:upload` | Tạo rồi redirect trang edit |
+| `updateDocument(id, input)` | `documents:upload` | Sửa metadata tài liệu |
+| `deleteDocument(id)` | `documents:upload` | Xoá DB record (file R2 không xoá ngay — cleanup job) |
+
+### 2.6 Bài tập về nhà — `assignments/_actions.ts`
+
+| Server Action | Gate quyền | Tác dụng |
+|---|---|---|
+| `createAssignment(input)` | `assignments:create` | Tạo `Assignment` trạng thái `DRAFT` |
+| `updateAssignment(id, input)` | `assignments:create` | Sửa bài tập |
+| `deleteAssignment(id)` | `assignments:create` | Xoá (chặn nếu đã có submission `SUBMITTED`/`LATE`/`GRADED`) |
+| `attachDocument(input)` | `assignments:create` | Đính tài liệu vào bài tập (`AssignmentDocument`) |
+| `detachDocument(assignmentDocumentId)` | `assignments:create` | Gỡ tài liệu |
+| `publishAssignment(assignmentId)` | `assignments:create` | `DRAFT → PUBLISHED` + tạo `AssignmentSubmission` cho mọi HS đang active trong lớp |
+| `changeAssignmentStatus(input)` | `assignments:create` | Đổi sang `CLOSED` hoặc `ARCHIVED` |
+| `recordSubmission(input)` | `assignments:create` | Admin nhập bài nộp thay HS (offline/Zalo); tự gán `SUBMITTED`/`LATE` theo `dueAt` |
+| `gradeSubmission(input)` | `assignments:create` + owner-scope `canManageClass` | Chấm bài điểm số; kiểm tra `score <= totalPoints` |
+| `gradeSubmissionRubric(input)` | `assignments:create` + `canManageClass` | Chấm bài theo rubric robotics (6 tiêu chí, nhận xét bắt buộc ≥5 ký tự); enqueue email phụ huynh tuỳ chọn |
+| `addAssignmentQuestion(input)` | `assignments:edit` | Thêm câu hỏi vào bài tập (`MULTIPLE_CHOICE`/`TRUE_FALSE`/`SHORT_ANSWER`/`CODE`/`ESSAY`) |
+| `updateAssignmentQuestion(id, input)` | `assignments:edit` | Sửa câu hỏi (replace choices trong transaction) |
+| `deleteAssignmentQuestion(id)` | `assignments:edit` | Xoá câu hỏi (Choice cascade) |
+
+### 2.7 SCORM — `scorm/_actions.ts`
+
+**Gate kép**: `isScormEnabled()` (env `SCORM_ENABLED=true`) **và** `training:manage`.
+
+| Server Action | Tác dụng |
+|---|---|
+| `createScormPackage(input)` | Tạo `ScormPackage` trạng thái `UPLOADING` + presign PUT URL lên R2 (TTL 1h); version tăng dần theo buổi |
+| `confirmUpload(packageId)` | `UPLOADING → PROCESSING` + phát `scorm.uploaded` (DomainEvent outbox) cho job giải nén |
+| `publishScorm(packageId)` | `TESTING → PUBLISHED` + AuditLog |
+| `activateForLesson(packageId, reason?)` | Đặt bản active duy nhất của buổi trong transaction; bắt buộc `reason` nếu đổi bản đang dùng + AuditLog |
+| `archiveScorm(packageId)` | `→ ARCHIVED` + tắt `isActiveForLesson` + AuditLog; không xoá vật lý |
+
+---
+
+## 3. Cấu trúc học liệu — quan hệ model
+
+```mermaid
+erDiagram
+    Course {
+        string id PK
+        string name
+        string slug UK
+        string ageRange
+        string level
+        int totalSessions
+        bool isTeachable
+    }
+    CoursePackage {
+        string id PK
+        string slug UK
+        string code
+        string name
+        int lessons
+        int priceOriginal
+        int priceEarlyBird
+        int priceMember
+        bool isPublished
+        bool isFeatured
+    }
+    Curriculum {
+        string id PK
+        string courseId FK
+        int version
+        string name
+        CurriculumStatus status
+        bool isActive
+    }
+    Lesson {
+        string id PK
+        string curriculumId FK
+        int order
+        string title
+        int duration
+        LessonStatus status
+        int version
+        bool archivedAt
+    }
+    CoursePrerequisite {
+        string courseId FK
+        string requiredCourseId FK
+    }
+    Document {
+        string id PK
+        string documentCode UK
+        DocumentType type
+        string lessonId FK
+        bool isPublic
+    }
+    Assignment {
+        string id PK
+        string classId FK
+        string lessonId FK
+        AssignmentKind kind
+        AssignmentStatus status
+        float totalPoints
+    }
+    ScormPackage {
+        string id PK
+        string lessonId FK
+        ScormPackageStatus status
+        int version
+        bool isActiveForLesson
+        ScormVersion scormVersion
+    }
+    LessonChangeRequest {
+        string id PK
+        string lessonId FK
+        LessonChangeStatus status
+    }
+
+    Course ||--o{ Curriculum : "có nhiều giáo trình (version)"
+    Course ||--o{ CoursePrerequisite : "yêu cầu"
+    Course }o--|| CoursePrerequisite : "được yêu cầu bởi"
+    Curriculum ||--o{ Lesson : "chứa buổi học"
+    Lesson ||--o{ Document : "tài liệu đính kèm"
+    Lesson ||--o{ Assignment : "bài tập"
+    Lesson ||--o{ ScormPackage : "gói SCORM"
+    Lesson ||--o{ LessonChangeRequest : "đề xuất chỉnh sửa"
+    Assignment ||--o{ AssignmentDocument : "đính kèm tài liệu"
+```
+
+**Lưu ý quan trọng:**
+- `CoursePackage` là entity **độc lập** dùng cho trang marketing (`/khoa-hoc/[slug]`) — không FK trực tiếp vào `Course`. Liên kết qua `parentCourseSlug` + đồng bộ `Course.totalSessions` bằng `slug`/`code` khi save.
+- `Curriculum` có unique constraint `(courseId, version)` — 1 khoá học có thể có nhiều phiên bản giáo trình.
+- `Lesson` có unique constraint `(curriculumId, order)` — thứ tự buổi bắt buộc duy nhất trong giáo trình.
+
+---
+
+## 4. Chuỗi trạng thái
+
+### 4.1 Trạng thái buổi học (`LessonStatus`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> INCOMPLETE: createLesson
+    INCOMPLETE --> COMPLETE: setLessonStatusAction
+    INCOMPLETE --> IN_USE: setLessonStatusAction
+    COMPLETE --> IN_USE: setLessonStatusAction
+    IN_USE --> NEEDS_UPDATE: setLessonStatusAction
+    NEEDS_UPDATE --> COMPLETE: setLessonStatusAction
+    INCOMPLETE --> LOCKED: setLessonStatusAction (curriculum:edit)
+    COMPLETE --> LOCKED: setLessonStatusAction (curriculum:edit)
+    IN_USE --> LOCKED: setLessonStatusAction (curriculum:edit)
+    LOCKED --> INCOMPLETE: training:manage (mở khóa)
+    LOCKED --> COMPLETE: training:manage (mở khóa)
+    COMPLETE --> ARCHIVED: archiveLessonAction (archivedAt set)
+    ARCHIVED --> INCOMPLETE: unarchiveLessonAction
+```
+
+Buổi `LOCKED` chặn `updateLesson` — trả lỗi `"Buổi đang KHÓA — yêu cầu Đào tạo mở khóa trước khi sửa"`. Buổi `archivedAt != null` là đọc-only.
+
+### 4.2 Vòng đời bài tập (`AssignmentStatus`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT: createAssignment
+    DRAFT --> PUBLISHED: publishAssignment (tạo submission cho mọi HS active)
+    PUBLISHED --> CLOSED: changeAssignmentStatus
+    CLOSED --> ARCHIVED: changeAssignmentStatus
+    DRAFT --> ARCHIVED: changeAssignmentStatus
+```
+
+### 4.3 Pipeline SCORM (`ScormPackageStatus`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> UPLOADING: createScormPackage
+    UPLOADING --> PROCESSING: confirmUpload (phát scorm.uploaded event)
+    PROCESSING --> TESTING: job giải nén xong
+    PROCESSING --> FAILED: job lỗi (resume được)
+    FAILED --> PROCESSING: confirmUpload (retry)
+    TESTING --> PUBLISHED: publishScorm
+    PUBLISHED --> ARCHIVED: archiveScorm
+    TESTING --> ARCHIVED: archiveScorm
+```
+
+---
+
+## 5. Khoá tiên quyết — đồ thị DAG
+
+Module `course-prerequisites` cho phép cấu hình đồ thị có hướng không chu trình (DAG) giữa các khoá học. Không có chu trình (`A cần B → B cần A`) → action từ chối.
+
+**Phát hiện chu trình** (`_actions.ts` — `wouldCreateCycle`): DFS trên toàn bộ `CoursePrerequisite` sau khi thay thế cạnh của `courseId` bằng `requiredIds` đề xuất. Nếu `courseId` reachable từ chính nó → trả lỗi.
+
+```mermaid
+flowchart LR
+    A[Lập trình Robot Cơ bản] --> B[Lập trình Robot Nâng cao]
+    A --> C[Luyện thi RoboSim L1]
+    B --> D[Luyện thi RoboSim L2]
+    C --> D
+```
+
+Ví dụ trên: khoá D yêu cầu cả B và C. `setCoursePrerequisites` xoá toàn bộ cạnh cũ của D rồi insert lại trong 1 transaction (`deleteMany` + `createMany` với `skipDuplicates`).
+
+---
+
+## 6. SCORM runtime — ghi điểm / hoàn thành (LMS-14)
+
+### Luồng tổng thể
+
+```mermaid
+sequenceDiagram
+    participant GV as Giáo viên (Browser)
+    participant Server as ScormPlayPage (RSC)
+    participant Player as ScormPlayer (Client)
+    participant Iframe as SCORM Content
+    participant API as /api/scorm/runtime
+
+    GV->>Server: GET /admin/scorm/play/[id]?sessionId=...
+    Server->>Server: canOpenScorm(actor, classSession)
+    Server->>Server: Ghi ScormAccessLog (IP, userId, sessionId)
+    Server->>Server: signScormTicket (HMAC, TTL 10 phút)
+    Server->>Player: Render ScormPlayer {launchTicket, launchUrl, watermark}
+    Player->>Player: Gắn window.API (SCORM 1.2) + window.API_1484_11 (SCORM 2004)
+    Player->>Iframe: src = /api/scorm/asset/...?t={ticket}
+    Iframe->>Player: LMSSetValue / SetValue (cmi.core.score.raw, ...)
+    Player-->>Player: Buffer cmi trong bộ nhớ
+    Iframe->>Player: LMSCommit / LMSFinish
+    Player->>API: POST /api/scorm/runtime { ticket, scoreRaw, scoreMax, lessonStatus, ... }
+    API->>API: verifyScormTicket → packageId + userId
+    API->>API: upsert ScormAttempt
+    API-->>Player: { ok: true }
+```
+
+### API runtime (`app/api/scorm/runtime/route.ts`)
+
+Auth không dùng session cookie — dùng **launch ticket HMAC** (`verifyScormTicket`). Ticket được `signScormTicket` trong RSC, truyền xuống `ScormPlayer` qua props, sau đó gửi kèm mọi request runtime từ iframe.
+
+```ts
+// POST /api/scorm/runtime — xác thực ticket, upsert ScormAttempt
+const v = verifyScormTicket(body.ticket ?? "");
+if (!v.ok) return NextResponse.json({ ok: false, error: "INVALID_TICKET" }, { status: 401 });
+
+const { packageId, userId, sessionId } = v.payload;
+// upsert (packageId, userId) unique
+if (existing) {
+  await db.scormAttempt.update({ where: { id: existing.id }, data });
+} else {
+  await db.scormAttempt.create({ data: { packageId, userId, ...data } });
+}
+```
+
+### Player runtime (`components/admin/scorm-player.tsx`)
+
+`ScormPlayer` triển khai cả hai phiên bản SCORM trong cùng `useEffect`:
+
+```ts
+const api12 = {               // SCORM 1.2
+  LMSInitialize: () => "true",
+  LMSFinish:     () => (commit(), "true"),
+  LMSGetValue:   get,
+  LMSSetValue:   set,
+  LMSCommit:     () => (commit(), "true"),
+  // ...
+};
+const api2004 = {             // SCORM 2004
+  Initialize: () => "true",
+  Terminate:  () => (commit(), "true"),
+  GetValue:   get,
+  SetValue:   set,
+  Commit:     () => (commit(), "true"),
+  // ...
+};
+window.API          = api12;
+window.API_1484_11  = api2004;
+```
+
+Hàm `commit()` gom các trường từ buffer `cmi`:
+
+| Trường SCORM | CMI key (1.2) | CMI key (2004) | Cột `ScormAttempt` |
+|---|---|---|---|
+| Điểm | `cmi.core.score.raw` | `cmi.score.raw` | `scoreRaw` (Int) |
+| Điểm tối đa | `cmi.core.score.max` | `cmi.score.max` | `scoreMax` (Int) |
+| Trạng thái bài | `cmi.core.lesson_status` | `cmi.success_status` | `lessonStatus` (String) |
+| Hoàn thành | — | `cmi.completion_status` | `completion` (String) |
+| Dữ liệu treo | `cmi.suspend_data` | `cmi.suspend_data` | `suspendData` (Text, max 64K) |
+| Toàn bộ CMI | (tất cả key) | (tất cả key) | `rawCmi` (Json) |
+
+Commit được gọi tại: `LMSFinish` / `Terminate` / `LMSCommit` / `Commit` / `pagehide` event. Tất cả **fail-open**: lỗi ghi điểm không chặn dạy học.
+
+### Bảo vệ nội dung (best-effort)
+
+- **Blur overlay** khi `document.hidden` / mất focus / nhấn `PrintScreen`.
+- **Watermark canvas** `{employeeCode} · {name} · HH:mm:ss` đổi vị trí mỗi 15–30s + `MutationObserver` tự khôi phục nếu bị xoá qua DevTools.
+- **Iframe sandbox**: assets phục vụ qua `/api/scorm/asset/[...path]?t={ticket}` — resolver xác thực ticket mỗi request, không có nút tải.
+
+---
+
+## 7. Tài liệu giảng dạy (`Document`)
+
+Mỗi `Document` có thể gắn tự do vào 1 `Lesson` (`lessonId` nullable) hoặc vào nhiều `Assignment` qua bảng nối `AssignmentDocument`.
+
+**`DocumentType`** (enum) tự phát hiện từ `mimeType` qua `detectDocumentType()`:
+
+| Enum | Mô tả |
+|---|---|
+| `PDF` | Tài liệu PDF |
+| `IMAGE` | Hình ảnh |
+| `VIDEO` | Video |
+| `SLIDE` | Bản trình bày (slide) |
+| `WORKSHEET` | Phiếu bài tập |
+
+Xoá `Document` chỉ xoá DB record; file R2 giữ nguyên và sẽ được cleanup job quét orphan theo lịch (tránh xoá nhầm khi user revert).
+
+---
+
+## 8. Bài tập về nhà (`Assignment`)
+
+### Phân loại bài tập
+
+`AssignmentKind` là nhãn hiển thị thuần, không điều khiển logic:
+
+| Kind | Ý nghĩa |
+|---|---|
+| `CLASSWORK` | Bài trên lớp |
+| `HOMEWORK` | Bài về nhà |
+
+### Vòng đời submission
+
+`SubmissionStatus`: `NOT_SUBMITTED` → `SUBMITTED` / `LATE` → `GRADED`.
+
+Khi publish bài tập, hệ thống tự tạo `AssignmentSubmission` cho toàn bộ HS có enrollment `CONFIRMED`/`STUDYING`/`ACTIVE` trong lớp (batch trong transaction).
+
+Chấm bài có **2 mode**:
+1. **Điểm số thông thường** (`gradeSubmission`): nhập `score` ≤ `totalPoints`.
+2. **Rubric robotics** (`gradeSubmissionRubric`): chấm đủ 6 tiêu chí (`RUBRIC_CRITERION_KEYS`), mỗi tiêu chí 1 mức (`RUBRIC_LEVEL_KEYS`), nhận xét bắt buộc ≥5 ký tự. Điểm tổng hợp tự tính qua `rubricToScore()`. Tuỳ chọn enqueue email cho phụ huynh.
+
+**Owner-scope** (`canManageClass`): chỉ GV phụ trách lớp hoặc quản lý cùng cơ sở mới chấm được — kiểm tra qua `resolveActor(userId)`.
+
+---
+
+## 9. Mẫu bài tập — `AssignmentTemplate` (`/assignments/templates`)
+
+Kho **đề bài mẫu** gắn với khung chương trình (`Curriculum`) và buổi học (`Lesson`) — **không gắn lớp cụ thể**. Từ một mẫu, sinh ra bài giao thực tế cho từng lớp (giữ truy vết `templateId` về nguồn gốc).
+
+**Mục đích:** Đào tạo soạn đề một lần, các GV tái dùng khi giao bài lớp mình, đảm bảo đồng nhất nội dung toàn hệ thống.
+
+Quyền xem/tạo: `assignments:create`. Học viên và GV không có quyền này → bị redirect về `/assignments`.
+
+**Cấu trúc thư mục:**
+```
+assignments/templates/
+├── page.tsx               # Danh sách mẫu + nút tạo mới
+├── new/page.tsx           # Form tạo mẫu
+├── [id]/edit/page.tsx     # Sửa mẫu
+├── _actions.ts            # Server Actions
+└── _components/
+    ├── template-form.tsx               # Form tạo/sửa mẫu
+    ├── template-question-picker.tsx    # Chọn câu hỏi cho mẫu
+    └── generate-to-class.tsx           # Sinh bài giao từ mẫu cho lớp
+```
+
+Trường trên bảng danh sách: Tiêu đề · Khung CT (tên + version) · Loại (`CLASSWORK`/`HOMEWORK`) · Điểm · Đã sinh (số lần tạo instance cho lớp).
+
+`AssignmentTemplate` **không thuộc `SCOPED_MODELS`** — không auto-scope theo cơ sở (template toàn hệ thống, dùng chung). Truy cập vẫn qua `scopedDb` theo chuẩn (không import `@/lib/db` trần).
+
+---
+
+## 10. Học liệu giảng dạy — xem của GV (`/teaching-materials`)
+
+Trang **read-only** cho giáo viên: chọn lớp mình dạy → xem khung chương trình (`Curriculum`) → danh sách buổi (`Lesson`). Mỗi buổi hiển thị: tài liệu SCORM (nếu flag bật + được phân công), bài tập đã giao, thống kê học viên đã nộp bài.
+
+**Quyền:** `teaching-materials:view-own-class`. KHÔNG cho phép chỉnh sửa bất kỳ nội dung LMS nào.
+
+**Logic chọn lớp:**
+- `TEACHER` thuần: chỉ thấy lớp được giao (`actor.assignedClassIds`).
+- Vai trò rộng hơn (CENTER\_MANAGER / training:manage): thấy tất cả lớp trong phạm vi cơ sở.
+
+**Mở SCORM (canPresent):** gói SCORM PHẢI là `PUBLISHED + isActiveForLesson=true` VÀ:
+- GV được phân công lớp + có buổi gắn lessonId, HOẶC
+- Có quyền `training:manage`.
+
+**Chống IDOR:** lớp đã chọn (`classId` từ query param) được re-fetch qua cùng `ownerWhere` filter — GV không thể xem lớp ngoài phạm vi bằng cách truyền classId tùy ý.
+
+**Thống kê nộp bài:** `summarizeSubmissions(statuses, enrolledCount)` (`lib/teachers/materials`) trả `{ submitted, graded, notSubmitted, late, total }`.
+
+---
+
+## 11. UI Components thật
+
+| File | Vai trò |
+|---|---|
+| `curriculums/_components/curriculum-form.tsx` | Form tạo / sửa giáo trình |
+| `curriculums/_components/curriculum-sessions-form.tsx` | Resize N buổi (preview + confirm) |
+| `curriculums/_components/lesson-form-dialog.tsx` | Dialog tạo / sửa buổi học |
+| `curriculums/_components/lesson-list.tsx` | Danh sách buổi drag-reorder |
+| `curriculums/_components/lesson-change-request-dialog.tsx` | Dialog GV gửi đề xuất chỉnh sửa |
+| `curriculums/_components/lesson-change-requests.tsx` | Danh sách đề xuất + nút Đào tạo xử lý |
+| `course-packages/_components/package-form.tsx` | Form gói học (bao gồm TD-1 detail content) |
+| `course-packages/_components/faq-editor.tsx` | Editor FAQ dạng JSON array |
+| `course-packages/_components/json-array-editor.tsx` | Editor generic JSON array (features/highlights/...) |
+| `course-packages/_components/package-list-row.tsx` | Hàng trong bảng danh sách package |
+| `courses/[id]/_components/course-basics-form.tsx` | Form thông tin cơ bản khoá học |
+| `courses/[id]/_components/discount-section.tsx` | Quản lý ưu đãi `CourseDiscount` |
+| `course-prerequisites/_components/prerequisites-manager.tsx` | Giao diện chọn tiên quyết + phát hiện vòng lặp |
+| `documents/_components/document-form.tsx` | Form upload / sửa tài liệu |
+| `assignments/_components/assignment-form.tsx` | Form tạo / sửa bài tập |
+| `assignments/_components/document-picker.tsx` | Picker đính tài liệu vào bài tập |
+| `assignments/_components/question-bank.tsx` | Giao diện tạo / sửa / xoá câu hỏi trong bài tập |
+| `assignments/_components/submission-row.tsx` | Hàng submission (nộp bài + chấm điểm inline) |
+| `scorm/_components/scorm-manager.tsx` | Quản lý upload / publish / activate gói SCORM |
+| `components/admin/scorm-player.tsx` | Player SCORM (iframe + blur + watermark + runtime) |
+
+---
+
+## 12. Feature flag SCORM
+
+```ts
+// lib/flags.ts
+export function isScormEnabled(): boolean {
+  return process.env.SCORM_ENABLED === "true"; // mặc định OFF
+}
+```
+
+Khi `SCORM_ENABLED` không phải `"true"`:
+- Mục **SCORM** bị ẩn hoàn toàn khỏi sidebar (`admin/layout.tsx` truyền flag xuống `<Sidebar>`).
+- Route `/admin/scorm` và `/admin/scorm/play/[id]` trả `notFound()`.
+- Mọi Server Action trong `scorm/_actions.ts` trả `{ ok: false, error: "Tính năng SCORM đang tắt" }`.
+- Các module khác (curriculum, course, assignment…) **không bị ảnh hưởng**.

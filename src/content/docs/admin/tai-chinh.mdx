@@ -1,0 +1,467 @@
+---
+title: "CMS chi tiết — Tài chính"
+description: Module Tài chính trong Admin — state machine Order/Payment, action surface thật, nguyên tắc atomic transaction và idempotency đọc thẳng từ code.
+sidebar:
+  order: 9
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> Đào sâu nhóm **Tài chính** (`app/(admin)/admin/orders/`, `payments/`, `cong-no/`, `vouchers/`, `payment-methods/`) và `lib/finance/`. Mọi mô tả lấy từ code thật — enum, Server Action, `$transaction`.
+
+## Vị trí code
+
+```
+app/(admin)/admin/
+├── orders/            # Đơn hàng — danh sách, tạo mới, chi tiết
+│   ├── page.tsx
+│   ├── new/page.tsx
+│   ├── [id]/page.tsx
+│   ├── _actions.ts    # 8 Server Action
+│   └── _components/
+├── payments/          # Thanh toán — ghi nhận, xác nhận, điều chỉnh
+│   ├── page.tsx
+│   ├── _actions.ts    # 6 Server Action
+│   └── _components/
+├── cong-no/           # Công nợ — aging bucket, nhắc nợ
+│   ├── page.tsx
+│   └── _components/
+├── vouchers/          # Mã khuyến mãi — CRUD, toggle active
+│   ├── page.tsx
+│   ├── new/page.tsx
+│   ├── [id]/{edit,page}.tsx
+│   ├── _actions.ts    # 3 Server Action
+│   └── _components/
+└── payment-methods/   # Phương thức thanh toán — CRUD, thứ tự hiển thị
+    ├── page.tsx
+    ├── _actions.ts    # 3 Server Action
+    └── _components/
+
+lib/
+├── finance/
+│   ├── payment.ts     # recordPayment · confirmPayment · rejectPayment · adjustPayment · refundPayment
+│   ├── debt.ts        # computeDebt · getDebtRows · getOverdueOrders · remindOverdueSingleOrders
+│   ├── refund.ts      # computeRefund (PRORATE_SESSION/FULL/NONE) · suggestEnrollmentRefund
+│   ├── pricing.ts     # computeEnrollmentPrice (AMOUNT/PERCENT discount)
+│   └── receipt.ts     # issueReceipt (phát biên lai RCP-CC-YY-SEQ, gọi trong tx)
+├── orders/
+│   ├── status.ts      # canTransition() · ORDER_STATUS_LABEL · ORDER_TYPE_LABEL
+│   ├── code.ts        # generateOrderCode() → ORD-YYMMDD-NNNNNN
+│   └── installments.ts # recordInstallmentPlan · markInstallmentPaid
+└── vouchers/
+    └── compute.ts     # validateAndComputeDiscount() (read-only, caller write trong tx)
+```
+
+## 1. State machine — `OrderStatus` và `PaymentAccountantStatus`
+
+### 1a. Đơn hàng (`Order.status`)
+
+Enum thật (`schema.prisma`): `DRAFT` · `PENDING_PAYMENT` · `CONFIRMED` · `COMPLETED` · `CANCELLED` · `REFUNDED`.
+
+Luật chuyển trạng thái định nghĩa trong `lib/orders/status.ts` → `canTransition(from, to)`:
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT: createOrderManualAction
+    DRAFT --> PENDING_PAYMENT: changeOrderStatusAction
+    DRAFT --> CANCELLED: changeOrderStatusAction
+    PENDING_PAYMENT --> CONFIRMED: changeOrderStatusAction
+    PENDING_PAYMENT --> CANCELLED: changeOrderStatusAction
+    CONFIRMED --> COMPLETED: changeOrderStatusAction
+    CONFIRMED --> CANCELLED: changeOrderStatusAction
+    COMPLETED --> REFUNDED: changeOrderStatusAction
+    CANCELLED --> [*]
+    REFUNDED --> [*]
+```
+
+`CANCELLED` và `REFUNDED` là **trạng thái cuối** (terminal) — không chuyển tiếp.
+
+### 1b. Thanh toán (`Payment.accountantStatus`)
+
+Mỗi `Order` có thể gắn nhiều `Payment` (theo đợt). Enum thật:
+- `PaymentSaleStatus`: `RECORDED` · `COLLECT_CONFIRMED`
+- `PaymentAccountantStatus`: `PENDING` · `CONFIRMED` · `REJECTED` · `REFUNDED` · `ADJUSTED`
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: recordPayment (Sales ghi nhận)
+    PENDING --> CONFIRMED: confirmPayment (Kế toán xác nhận)
+    PENDING --> REJECTED: rejectPayment (Kế toán từ chối)
+    CONFIRMED --> ADJUSTED: adjustPayment (tạo bản ghi điều chỉnh mới)
+    CONFIRMED --> REFUNDED: refundPayment (tạo Payment âm)
+    REJECTED --> [*]
+```
+
+:::caution[Phân tách vai trò (AC5)]
+`recordedById === confirmedById` → **bị chặn** — Sales không được tự xác nhận khoản tiền mình ghi. Hàm `confirmPayment` trong `lib/finance/payment.ts` kiểm tra điều này.
+:::
+
+### 1c. Quan hệ tổng thể
+
+```mermaid
+stateDiagram-v2
+    state "Enrollment" as E
+    state "Order" as O
+    state "Payment[]" as P
+    state "Receipt[]" as R
+    state "OrderInstallment[]" as I
+
+    [*] --> E: createStudentAndEnrollment
+    E --> O: createOrderManualAction (OrderItem.enrollmentId)
+    O --> P: recordPayment (Sales)
+    P --> R: issueReceipt (trong confirmPayment tx)
+    O --> I: recordInstallmentPlan (2 đợt)
+    I --> P: markInstallmentPaid
+```
+
+Mỗi `Order` chứa `OrderItem[]` — polymorphic liên kết `enrollmentId` / `packageId` / `examAttemptId` / `productId`. Một đơn có thể gắn 1 `VoucherRedemption` (unique per order).
+
+## 2. Action surface
+
+### 2a. Đơn hàng (`orders/_actions.ts`) — 8 Server Action
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createOrderManualAction` | `orders:manage` | Tạo đơn + item + giảm tồn kho + voucher redemption — 1 `$transaction` |
+| `changeOrderStatusAction` | `orders:manage` | Chuyển trạng thái (validate `canTransition`) + ghi `OrderStatusHistory` — optimistic lock FIX-H9 |
+| `updateOrderNoteAction` | `orders:manage` | Cập nhật `customerNote` / `internalNote` |
+| `sendOrderEmailAction` | `orders:manage` | Gửi email đơn hàng qua `lib/email/trigger` |
+| `recordInstallmentPlanAction` | `orders:manage` | Lưu kế hoạch 2 đợt (`OrderInstallment`) — xoá cũ, tạo mới trong tx |
+| `markInstallmentPaidAction` | `orders:manage` | Đánh dấu đợt thanh toán đã thu — tính lại `paidAt`/`status` đơn |
+| `loadCreateOrderFormData` | `orders:view` | Lấy danh sách học viên/sản phẩm/phương thức để điền form (read-only) |
+| `getOrderQrCode` | `orders:view` | Lấy QR code theo `paymentMethodId` từ `gatewayConfig` |
+
+### 2b. Thanh toán (`payments/_actions.ts` + `lib/finance/payment.ts`) — 6 Server Action
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `recordPaymentAction` | `payments:record` | Gọi `recordPayment()` — tạo Payment `saleStatus=RECORDED, accountantStatus=PENDING` trong tx |
+| `confirmPaymentAction` | `payments:confirm` | Gọi `confirmPayment()` — idempotent (IdempotencyKey), AC5 anti-self-confirm, phát biên lai, publish event |
+| `rejectPaymentAction` | `payments:confirm` | Gọi `rejectPayment()` — optimistic lock, void biên lai, bắt buộc `rejectReason` |
+| `adjustPaymentAction` | `payments:confirm` | Gọi `adjustPayment()` — tạo Payment mới `ADJUSTED`, không sửa bản gốc |
+| `refundPaymentAction` | `payments:confirm` | Gọi `refundPayment()` — tạo Payment âm `REFUNDED` |
+| `getPaymentsAction` | `payments:manage` | Lấy danh sách payment có filter |
+
+Phân quyền xác nhận chi tiết (từ `payments/page.tsx`):
+- **Ghi nhận** (`recordPaymentAction`): `SALES_CSM` + nhân viên có `payments:record`.
+- **Xác nhận / từ chối / điều chỉnh** (`canConfirm`): `ACCOUNTANT` \| `SUPER_ADMIN` \| `CENTER_MANAGER`.
+
+### 2c. Mã khuyến mãi (`vouchers/_actions.ts`) — 3 Server Action
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createVoucherAction` | `vouchers:manage` | Tạo voucher mới; `code`, `type`, `discountKind` **bất biến** sau khi tạo |
+| `updateVoucherAction` | `vouchers:manage` | Sửa tên, ngày hiệu lực, số lượng, điều kiện (không sửa `code`/`type`/`discountKind`) |
+| `toggleVoucherActiveAction` | `vouchers:manage` | Bật/tắt `isActive` — chạy trong `db.$transaction` kèm audit |
+
+### 2d. Phương thức thanh toán (`payment-methods/_actions.ts`) — 3 Server Action
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createPaymentMethodAction` | `payments:manage` | Tạo phương thức mới (loại, thông tin ngân hàng, `gatewayConfig`) |
+| `updatePaymentMethodAction` | `payments:manage` | Sửa phương thức; `displayOrder` điều khiển thứ tự hiển thị |
+| `togglePaymentMethodActiveAction` | `payments:manage` | Bật/tắt `isActive` |
+
+Enum `PaymentMethodType` thật: `CASH` · `BANK_TRANSFER` · `VNPAY` · `TINGEE` · `COD` · `WALLET`.
+
+## 3. Nguyên tắc atomic và idempotency
+
+### 3a. Transaction bắt buộc cho mọi thao tác tiền
+
+Mọi hàm ghi tiền trong `lib/finance/payment.ts` đều bọc `db.$transaction`. Ví dụ `recordPayment`:
+
+```ts
+// lib/finance/payment.ts
+export async function recordPayment(input: RecordPaymentInput) {
+  return db.$transaction(async (tx) => {
+    const payment = await tx.payment.create({
+      data: {
+        orderId: input.orderId,
+        enrollmentId: input.enrollmentId,
+        amount: input.amount,
+        method: input.method,
+        paidDate: input.paidDate,
+        evidenceUrl: input.evidenceUrl,
+        note: input.note,
+        saleStatus: "RECORDED",
+        accountantStatus: "PENDING",
+        recordedById: input.actorId,
+        centerId: input.centerId,
+      },
+    });
+
+    await writeAuditLog(tx, {
+      action: "PAYMENT_RECORDED",
+      entityType: "Payment",
+      entityId: payment.id,
+      actorId: input.actorId,
+    });
+
+    return payment;
+  });
+}
+```
+
+`createOrderManualAction` gộp vào **1 transaction duy nhất**: tạo Order + OrderItem + giảm tồn kho sản phẩm + ghi `ProductMovement` + `VoucherRedemption.create` + tăng `Voucher.usedCount` + phát sinh `Counter` cho mã đơn.
+
+### 3b. Idempotency xác nhận thanh toán (FIX-H8)
+
+`confirmPayment` dùng bảng `IdempotencyKey` để chặn double-confirm khi người dùng click nhanh:
+
+```ts
+// lib/finance/payment.ts — confirmPayment (trích)
+export async function confirmPayment(params: ConfirmPaymentParams) {
+  return db.$transaction(async (tx) => {
+    // FIX-H8: idempotency key do client gửi (crypto.randomUUID() mỗi lần bấm nút)
+    const existing = await tx.idempotencyKey.findUnique({
+      where: { key: params.idempotencyKey },
+    });
+    if (existing) return { alreadyConfirmed: true };
+
+    // AC8: race guard — updateMany chỉ thành công khi status vẫn PENDING
+    const updated = await tx.payment.updateMany({
+      where: { id: params.paymentId, accountantStatus: "PENDING" },
+      data: {
+        accountantStatus: "CONFIRMED",
+        confirmedById: params.actorId,
+        confirmedAt: new Date(),
+      },
+    });
+    if (updated.count === 0) throw new Error("ALREADY_PROCESSED");
+
+    // Phát biên lai trong cùng transaction
+    await issueReceipt({
+      tx,
+      paymentId: params.paymentId,
+      enrollmentId: params.enrollmentId,
+      actorId: params.actorId,
+      centerId: params.centerId,
+    });
+
+    // Đánh dấu idempotency key đã dùng
+    await tx.idempotencyKey.create({ data: { key: params.idempotencyKey } });
+
+    // Audit + publish domain event (ngoài tx không block)
+    await writeAuditLog(tx, { action: "PAYMENT_CONFIRMED", ... });
+  });
+
+  // Publish event sau khi tx commit (side-effect không-atomic)
+  await publishEvent({ type: "payment.confirmed", paymentId: params.paymentId });
+}
+```
+
+**Hai lớp bảo vệ song song:**
+- **FIX-H8 (idempotency key):** client gửi `crypto.randomUUID()` kèm mỗi request — nếu key đã tồn tại, trả về `alreadyConfirmed` ngay, không chạy gì thêm.
+- **AC8 (race guard):** `updateMany where accountantStatus=PENDING` — nếu có 2 request chạy song song, chỉ 1 cái thấy `count > 0`; cái còn lại throw `ALREADY_PROCESSED`.
+
+### 3c. Optimistic lock (FIX-H9)
+
+`rejectPayment`, `adjustPayment`, `refundPayment` dùng `updatedAt` làm optimistic lock:
+
+```ts
+// lib/finance/payment.ts — rejectPayment (trích)
+const result = await tx.payment.updateMany({
+  where: {
+    id: params.paymentId,
+    updatedAt: params.expectedUpdatedAt,   // timestamp client đọc lúc load trang
+  },
+  data: { accountantStatus: "REJECTED", rejectReason: params.reason },
+});
+if (result.count === 0) return { error: "STALE_WRITE" };
+```
+
+Client nhận `STALE_WRITE` → reload trang, không cho ghi đè thay đổi của người khác.
+
+### 3d. Biên lai (`Receipt`) phát trong transaction
+
+`issueReceipt` (`lib/finance/receipt.ts`) **luôn được gọi bên trong tx** của `confirmPayment`:
+
+```ts
+// lib/finance/receipt.ts
+export async function issueReceipt(params: IssueReceiptParams) {
+  // Mã biên lai atomic: RCP-{CENTER_CODE}-{YY}-{SEQ}
+  const code = await nextReceiptCode(params.tx, params.centerId, year);
+  await params.tx.receipt.create({
+    data: {
+      code,
+      paymentId: params.paymentId,
+      enrollmentId: params.enrollmentId,
+      issuedById: params.actorId,
+      issuedAt: new Date(),
+      status: "ACTIVE",
+    },
+  });
+}
+```
+
+Nếu `confirmPayment` roll back → `Receipt` cũng không tạo. Biên lai và xác nhận là **nguyên tử**.
+
+## 4. Luồng áp mã giảm giá (Voucher)
+
+Hàm `validateAndComputeDiscount` (`lib/vouchers/compute.ts`) là **pure read-only** — chỉ tính toán, không ghi DB. Caller (`createOrderManualAction`) nhúng kết quả vào `$transaction`:
+
+```ts
+// orders/_actions.ts — createOrderManualAction (trích)
+const voucherResult = await validateAndComputeDiscount({
+  code: input.voucherCode,
+  orderType: input.type,           // phải khớp VoucherType
+  subtotal: computedSubtotal,
+  customerPhone: input.customerPhone,
+  productCategory: input.productCategory,
+});
+
+if (!voucherResult.valid) {
+  return { ok: false, error: voucherResult.errorCode };
+  // Các lỗi có thể: NOT_FOUND · INACTIVE · EXPIRED · QUANTITY_EXHAUSTED
+  //                MIN_ORDER_NOT_MET · TYPE_MISMATCH · USER_LIMIT_REACHED
+}
+
+await db.$transaction(async (tx) => {
+  // Tạo Order với discountAmount snapshot
+  const order = await tx.order.create({
+    data: {
+      ...orderData,
+      voucherCode: input.voucherCode,
+      discountAmount: voucherResult.discountAmount,  // VND snapshot
+      totalAmount: subtotal - voucherResult.discountAmount,
+    },
+  });
+
+  // Ghi VoucherRedemption + tăng usedCount trong cùng tx (atomic)
+  await tx.voucherRedemption.create({
+    data: {
+      voucherId: voucherResult.voucherId,
+      orderId: order.id,
+      customerPhone: input.customerPhone,
+      discountApplied: voucherResult.discountAmount,
+    },
+  });
+  await tx.voucher.update({
+    where: { id: voucherResult.voucherId },
+    data: { usedCount: { increment: 1 } },
+  });
+});
+```
+
+`Voucher.usedCount` tăng **trong cùng transaction** với tạo đơn — loại race condition áp cùng mã cùng lúc.
+
+## 5. Công nợ (`cong-no/`)
+
+`cong-no/page.tsx` là RSC thuần — không có Server Action riêng, chỉ đọc qua `lib/finance/debt.ts`:
+
+| Hàm | Mô tả |
+|---|---|
+| `getDebtRows(scopedDbClient, filters?)` | Query enrollments với confirmed payments, trả `DebtRow[]` gộp theo enrollment/student/center |
+| `computeEnrollmentDebt(finalPrice, confirmedPayments)` | Pure: `max(0, finalPrice - sumConfirmed)` |
+| `overdueBucket(dueDate, now)` | Pure: phân loại `"none" \| "1-7" \| "8-30" \| ">30"` ngày quá hạn |
+| `getOverdueOrders(opts)` | Dùng cho cron nhắc nợ — lọc đơn quá hạn `OrderInstallment.dueDate` |
+| `remindOverdueSingleOrders(opts)` | Gửi nhắc tối đa 1 lần/ngày/đơn (anti-spam `lastReminderAt`) |
+
+`OrderInstallment.reminderDays` (null → dùng `SystemSetting` default 14 ngày) kiểm soát khi nào bắt đầu nhắc trước hạn.
+
+## 6. Hoàn tiền chính thức — quy trình duyệt `RefundRequest`
+
+Route `/admin/hoan-tien` — **quy trình hoàn tiền có vòng đời riêng** (khác với bút toán Payment âm §2b `refundPayment`). Model `RefundRequest` lưu snapshot tại thời điểm tạo và chạy qua state machine riêng.
+
+### 6a. State machine — `RefundStatus`
+
+Enum thật (`schema.prisma`): `PENDING` · `APPROVED` · `REJECTED` · `PAID`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: createRefundRequest\n(trigger tự động hoặc thủ công)
+    PENDING --> APPROVED: approveRefundAction\n(quyền payments:confirm)
+    PENDING --> REJECTED: rejectRefundAction\n(note ≥5 ký tự bắt buộc)
+    APPROVED --> PAID: cập nhật thủ công\n(kế toán chi tiền thực tế)
+    REJECTED --> [*]
+```
+
+`APPROVED` → `PAID` là bước xác nhận đã chi tiền thực (manual update sau khi kế toán thực hiện chuyển khoản/tiền mặt).
+
+### 6b. Trigger (`RefundTrigger`) — 5 loại
+
+| Giá trị | Nguyên nhân hoàn tiền |
+|---|---|
+| `WITHDRAW` | Học viên rút khoá |
+| `TRANSFER` | Chuyển lớp/cơ sở |
+| `CLASS_CANCELLED` | Lớp bị hủy |
+| `MANUAL` | Kế toán tạo thủ công |
+| `PENDING` | Tạm thời chờ xác định nguyên nhân |
+
+### 6c. Công thức đề xuất hoàn (`computeRefund`)
+
+```ts
+// lib/finance/refund.ts
+unitPrice      = round(finalPrice / sessionsTotal)    // đơn giá / buổi
+proposedAmount = max(0, paidConfirmed - sessionsLearned × unitPrice)
+```
+
+`createRefundRequest` snapshot: `paidConfirmed` (Σ Payment CONFIRMED), `sessionsTotal` (tổng buổi không bị hủy), `sessionsLearned` (buổi COMPLETED), `unitPrice`, `proposedAmount` — giúp minh bạch khi thẩm định sau.
+
+**Idempotent:** đã có `RefundRequest PENDING` cùng `(enrollmentId, trigger)` → trả lại cái cũ, không tạo trùng.
+
+### 6d. Action surface (`hoan-tien/_actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `approveRefundAction(id, approvedAmount?)` | `payments:confirm` | Chuyển PENDING → APPROVED; `approvedAmount` mặc định = `proposedAmount`; ghi AuditLog |
+| `rejectRefundAction(id, note)` | `payments:confirm` | Chuyển PENDING → REJECTED; `note` bắt buộc ≥5 ký tự; ghi AuditLog |
+
+Xem danh sách yêu cầu: quyền `payments:manage`. Duyệt/từ chối: quyền `payments:confirm` (ACCOUNTANT \| SUPER\_ADMIN \| CENTER\_MANAGER).
+
+### 6e. Khác biệt với `refundPayment` (§2b)
+
+| Điểm | `RefundRequest` (mục 6) | `refundPayment` — Payment âm (mục 2b) |
+|---|---|---|
+| Mục đích | Quy trình duyệt có lifecycle, có người phê duyệt | Ghi sổ cái (bút toán) ngay khi kế toán bấm |
+| Model | `RefundRequest` riêng | `Payment` mới `amount < 0`, `accountantStatus=REFUNDED` |
+| Trạng thái | PENDING → APPROVED → PAID \| REJECTED | Không có — tạo xong là ghi sổ |
+| Ghi AuditLog | Có, qua `writeAudit` | Có, qua `writeAudit` |
+
+Hai cơ chế **độc lập**: `RefundRequest` là luồng phê duyệt; khi APPROVED, kế toán thực hiện bút toán Payment âm (`refundPayment`) bên ngoài để cập nhật sổ cái.
+
+## 7. Gợi ý hoàn phí cũ (`lib/finance/refund.ts` — `suggestEnrollmentRefund`)
+
+Dùng khi rút khoá (`withdrawStudentAction`) — **chỉ gợi ý, không ghi DB**:
+
+| Policy | Công thức |
+|---|---|
+| `PRORATE_SESSION` (mặc định) | `earned = finalPrice × (sessionsUsed / sessionsTotal)`; `refundable = max(0, paid − earned)` |
+| `FULL` | `refundable = paid` |
+| `NONE` | `refundable = 0` |
+
+`suggestEnrollmentRefund(enrollmentId, policy?)` đọc DB (`finalPrice`, confirmed payments, session counts) rồi trả `RefundSuggestion` — kết quả dùng để hiển thị trên UI trước khi admin quyết định có thực sự hoàn hay không.
+
+## 8. UI components thật
+
+### `orders/_components/`
+- `order-create-form.tsx` — form tạo đơn (chọn học viên, sản phẩm, phương thức, voucher)
+- `order-detail-client.tsx` — modal chuyển trạng thái + sửa note; xử lý `STALE_WRITE` (reload)
+- `order-payment-section.tsx` — hiển thị QR + kế hoạch 2 đợt `OrderInstallment`
+- `orders-list-client.tsx` — bảng danh sách đơn hàng
+- `send-email-modal.tsx` — gửi email xác nhận đơn
+
+### `payments/_components/`
+- `payments-client.tsx` — form ghi nhận + bảng với nút per-row Xác nhận/Từ chối/Điều chỉnh
+
+### `cong-no/_components/`
+- `debt-filter-bar.tsx` — lọc theo cơ sở, bucket quá hạn
+
+### `vouchers/_components/`
+- `vouchers-table.tsx` — bảng mã giảm giá + toggle `isActive` (confirm dialog)
+- `voucher-form.tsx` — form tạo/sửa voucher
+
+### `payment-methods/_components/`
+- `payment-methods-table.tsx` — bảng phương thức + `displayOrder`
+- `payment-method-form.tsx` — form tạo/sửa (loại, thông tin ngân hàng, `gatewayConfig` JSON)
+
+## 9. Tổng kết nhanh
+
+| Điểm | Giá trị |
+|---|---|
+| `OrderStatus` enum | `DRAFT → PENDING_PAYMENT → CONFIRMED → COMPLETED → REFUNDED` (hoặc `CANCELLED` terminal) |
+| `PaymentAccountantStatus` enum | `PENDING → CONFIRMED \| REJECTED`; confirmed có thể thành `ADJUSTED \| REFUNDED` |
+| Transaction bắt buộc | Tạo đơn · xác nhận payment · phát biên lai · áp voucher · toggle voucher/method |
+| Idempotency | `IdempotencyKey` bảng DB trong `confirmPayment` (FIX-H8) |
+| Optimistic lock | `updateMany where updatedAt=expectedAt` → `STALE_WRITE` (FIX-H9) |
+| Phân tách Sales/Kế toán | `recordedById ≠ confirmedById` enforce trong `confirmPayment` (AC5) |

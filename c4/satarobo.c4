@@ -1,0 +1,535 @@
+/**
+ * Sata Robo — Mô hình C4 (nguồn sự thật cho mọi sơ đồ).
+ * Phân cấp: System Context → Container → Component → (sub-component).
+ * Engine: LikeC4 (npm, Graphviz-WASM, không cần Java).
+ */
+specification {
+  element actor {
+    style { shape person; color slate }
+  }
+  element system {
+    style { color indigo }
+  }
+  element ext {
+    notation 'Hệ thống ngoài'
+    style { color muted }
+  }
+  element container {
+    style { color blue }
+  }
+  element component {
+    style { color sky }
+  }
+  element db {
+    style { shape cylinder; color blue }
+  }
+  element queue {
+    style { shape queue; color sky }
+  }
+}
+
+model {
+  // ─────────────────────────── Actors ───────────────────────────
+  guest = actor 'Khách' {
+    description 'Khách truy cập site public, để lại lead.'
+  }
+  parent = actor 'Phụ huynh' {
+    description 'Theo dõi tiến độ con qua Portal (role PARENT).'
+  }
+  staff = actor 'Nhân viên' {
+    description '7 role: SUPER_ADMIN · CENTER_MANAGER · HR · SALES_CSM · TEACHER · MARKETING · ACCOUNTANT.'
+  }
+
+  // ─────────────────────── Hệ thống Sata Robo ───────────────────────
+  satarobo = system 'Hệ thống Sata Robo' {
+    description 'Một app Next.js phục vụ 3 site / 3 tên miền (public · admin · portal).'
+
+    // ===================== Container: Next.js App =====================
+    webapp = container 'Next.js App' {
+      technology 'Next.js 16 · React 19 · Vercel'
+      description 'Public + Admin + Portal + Auth (route groups).'
+
+      // ---- Lớp giao diện (route groups) ----
+      publicSite = component 'Public Site' {
+        technology 'app/(public)'
+        description 'Thương hiệu, khóa học, vinh danh, tin tức, tuyển dụng.'
+      }
+      adminCms = component 'Admin CMS' {
+        technology 'app/(admin)/admin · 188 page.tsx'
+        description 'Bảng điều khiển vận hành (13 nhóm menu, lọc động theo quyền).'
+
+        crmAdmin = component 'CRM & Tuyển sinh' {
+          technology 'leads · trials · ban-giao-lead'
+          description 'Lead, chia/bàn giao, học thử, lớp trải nghiệm.'
+        }
+        studentsAdmin = component 'Học viên & Đăng ký' {
+          technology 'students · enrollments · chuyen-lop · report-cards'
+          description 'Hồ sơ HV, vòng đời bảo lưu/rút/kích hoạt, học bạ.'
+        }
+        classAdmin = component 'Lớp & Lịch học' {
+          technology 'classes · sessions · attendance · hoc-bu · rooms'
+          description 'Lớp, buổi, điểm danh, học bù, phòng, lịch nghỉ.'
+        }
+        lmsAdmin = component 'LMS / Học liệu' {
+          technology 'curriculums · course-packages · documents · scorm'
+          description 'Chương trình, gói học, tài liệu, SCORM.'
+        }
+        cskhAdmin = component 'CSKH & Phụ huynh' {
+          technology 'parent-requests · parent-feedback · notifications'
+          description 'Yêu cầu PH, đánh giá/NPS, thông báo, cảnh báo rủi ro.'
+        }
+        hrAdmin = component 'Nhân sự & Giáo viên' {
+          technology 'nhan-su · teachers · cham-cong · jobs · honors'
+          description 'Nhân sự, chấm công, tuyển dụng, vinh danh.'
+        }
+        financeAdmin = component 'Tài chính' {
+          technology 'orders · payments · cong-no · vouchers'
+          description 'Đơn hàng, thanh toán, công nợ, khuyến mãi.'
+        }
+        inventoryAdmin = component 'Sản phẩm & Kho' {
+          technology 'kits · products · inventory'
+          description 'Học cụ, sản phẩm bán/thuê, kho.'
+        }
+        websiteAdmin = component 'Website & Marketing' {
+          technology 'news · site-content · marketing'
+          description 'Tin tức, nội dung web, tracking.'
+        }
+        systemAdmin = component 'Hệ thống & Cấu hình' {
+          technology 'users · email-templates · audit-log · settings'
+          description 'Tài khoản, email, audit, tích hợp, cấu hình.'
+        }
+        reportsAdmin = component 'Báo cáo' {
+          technology 'bao-cao/*'
+          description 'Lead, trải nghiệm, đào tạo, trung tâm.'
+        }
+      }
+      portalApp = component 'Portal phụ huynh' {
+        technology 'app/(portal)/portal · lib/portal'
+        description 'Cổng phụ huynh (PHƯƠNG ÁN A: HS không có account riêng).'
+
+        portalSession = component 'Phiên & Ownership' {
+          technology 'lib/portal/session.ts'
+          description 'activeSite cookie HMAC; assertOwnsStudent verify server-side.'
+        }
+        portalLearning = component 'Học tập' {
+          technology 'bai-giang · bai-tap · bai-thi · ket-qua'
+          description 'Bài giảng, làm bài tập, làm bài thi, xem kết quả.'
+        }
+        portalReportCard = component 'Học bạ & Nhận xét' {
+          technology 'hoc-ba · nhan-xet'
+          description 'Đọc publishedSnapshot học bạ; nhận xét GV.'
+        }
+        portalSchedule = component 'Lịch học' {
+          technology 'lich · lich-hoc'
+          description 'Lịch buổi học của con.'
+        }
+        portalFinance = component 'Học phí & Công nợ' {
+          technology 'hoc-phi · lib/portal/billing.ts'
+          description 'Công nợ, biên lai (chỉ đọc).'
+        }
+        portalRequests = component 'Yêu cầu & Tương tác' {
+          technology 'yeu-cau · danh-gia-gv · khao-sat · thong-bao · tin-nhan'
+          description 'Tạo yêu cầu, đánh giá GV, khảo sát NPS, thông báo.'
+        }
+        portalMedia = component 'Hình ảnh & Consent' {
+          technology 'hinh-anh · lib/lms/media-consent.ts'
+          description 'Ảnh lớp học tôn trọng StudentConsent.'
+        }
+      }
+      apiRoutes = component 'API & Webhooks' {
+        technology 'app/api'
+        description 'REST nội bộ, webhook Meta, endpoint cron.'
+      }
+
+      // ---- Auth & RBAC (đào sâu) ----
+      auth = component 'Auth & RBAC' {
+        technology 'lib/auth'
+        description 'Xác thực + phân quyền + định tuyến host×role.'
+
+        sessionGate = component 'Session Gate' {
+          technology 'Auth.js v5 · lib/auth.ts'
+          description 'Phiên + JWT callback (legacy role shim) + tokenVersion invalidation.'
+        }
+        otp = component 'OTP đăng nhập PH' {
+          technology 'lib/otp/service.ts'
+          description 'Kích hoạt + đăng nhập phụ huynh bằng OTP.'
+        }
+        routePolicy = component 'decideRoute (host × role)' {
+          technology 'proxy.ts · lib/auth/route-policy.ts'
+          description 'Quyết định site đích theo host và role. Sửa rule CHỈ ở đây.'
+        }
+        canCheck = component 'can() / assertCan() — v1' {
+          technology 'lib/auth/permissions.ts (matrix tĩnh)'
+          description 'Kiểm tra quyền; throw trong Server Action.'
+        }
+        grants = component 'UserPermissionGrant' {
+          technology 'ALLOW / DENY per-user'
+          description 'Ghi đè quyền theo từng user.'
+        }
+        rbacV2 = component 'RBAC động v2 (shadow)' {
+          technology 'lib/auth/{can,rbac-service,check-permission}.ts'
+          description 'OrgUnit + RoleDef/RolePermission/UserOrgRole. RBAC_V2_ENABLED OFF.'
+        }
+        ownership = component 'assertOwnsStudent' {
+          technology 'portal ownership'
+          description 'Chặn phụ huynh xem con người khác (IDOR).'
+        }
+      }
+
+      // ---- Data guard ----
+      scopedDb = component 'scopedDb — Data Guard' {
+        technology 'lib/db-scope · Prisma'
+        description 'Ép cách ly cơ sở (CS1 ≠ CS2) trên mọi truy vấn.'
+      }
+
+      // ---- CRM (đào sâu) ----
+      crm = component 'CRM — Tuyển sinh' {
+        technology 'lib/crm · lib/lead · lib/trial'
+        description 'Messenger-first, phễu SR.QD.217.'
+
+        leadIntake = component 'Nguồn lead & Chống trùng' {
+          technology 'lib/lead/{ingest,webhook,import,dedup}.ts'
+          description 'Form, Messenger, Google Form, Zalo, import + dedup.'
+        }
+        messenger = component 'Messenger 2 chiều' {
+          technology 'lib/crm/{messenger-service,meta-webhook,webhook-replay}.ts'
+          description 'Inbox, trả lời, webhook replay.'
+        }
+        funnel = component 'Phễu SR.QD.217' {
+          technology 'lib/leads/status.ts · lib/crm/{lead-qualify,sla}.ts'
+          description 'LeadStatus L1→L2→L3, qualify, SLA, activity/task.'
+        }
+        assignment = component 'Chia & Bàn giao' {
+          technology 'lib/lead/{assign,auto-assign,assign-strategy}.ts'
+          description 'ROUND_ROBIN / CLOSE_RATE / MANUAL + handover liên CS.'
+        }
+        trial = component 'Học thử (Trial)' {
+          technology 'lib/trial/service.ts · lib/trials/status.ts'
+          description 'Lớp trải nghiệm, điểm danh, trial→chốt.'
+        }
+        convert = component 'Convert → Enrollment' {
+          technology 'lib/crm/convert-lead-v2.ts'
+          description 'Idempotency, chặn convert nếu chưa thanh toán.'
+        }
+        commission = component 'Commission & ROAS' {
+          technology 'lib/crm/{commission,marketing-report,funnel-query}.ts'
+          description 'Hoa hồng theo lead chốt; CPL/CPA/ROAS.'
+        }
+      }
+
+      // ---- LMS (đào sâu) ----
+      lms = component 'LMS — Đào tạo' {
+        technology 'modules/lms · lib/{lms,scorm,eval,makeup,completion}'
+        description 'Hệ thống đào tạo offline Sata 1–8 + Combo.'
+
+        curriculum = component 'Chương trình & Bài học' {
+          technology 'lib/lms/curriculum.ts'
+          description 'Curriculum có version; Lesson lifecycle, lock/resize.'
+        }
+        classSession = component 'Lớp & Buổi học' {
+          technology 'lib/lms/{scheduling,session-gen,session-lifecycle}.ts'
+          description 'Sinh buổi từ curriculum, xếp lịch, chống trùng.'
+        }
+        attendance = component 'Điểm danh' {
+          technology 'lib/lms/attendance-record.ts'
+          description 'Điểm danh theo buổi; tính tỉ lệ chuyên cần.'
+        }
+        makeup = component 'Học bù' {
+          technology 'lib/makeup/service.ts'
+          description 'MakeupNeed + gợi ý buổi bù liên cơ sở.'
+        }
+        assignments = component 'Bài tập & Kỹ năng' {
+          technology 'lib/lms/{assignment,skills,skill-access}.ts'
+          description 'Bài tập về nhà, rubric robotics, taxonomy kỹ năng.'
+        }
+        scorm = component 'SCORM Runtime' {
+          technology 'lib/scorm/{ticket,manifest,ingest,access}.ts'
+          description 'API 1.2/2004, launch ticket HMAC, ScormAttempt.'
+        }
+        evaluation = component 'Đánh giá năng lực' {
+          technology 'lib/eval/{rounds,forms,eligibility,aggregate}.ts'
+          description 'Vòng đánh giá, form, điều kiện, tổng hợp.'
+        }
+        reportCard = component 'Học bạ' {
+          technology 'lib/lms/report-card.ts · lib/pdf/report-card.tsx'
+          description 'Học bạ năng lực; xuất PDF.'
+        }
+        completion = component 'Hoàn thành & Chứng chỉ' {
+          technology 'lib/completion/service.ts · lib/pdf/certificate.tsx'
+          description 'Tiêu chí hoàn thành khoá; cấp chứng chỉ/transcript.'
+        }
+        progress = component 'Tiến độ & Báo cáo' {
+          technology 'lib/progress.ts · lib/reports/dao-tao.ts'
+          description 'Tổng hợp tiến độ; báo cáo đào tạo (Recharts).'
+        }
+      }
+
+      // ---- SIS / Finance ----
+      sis = component 'SIS / Finance' {
+        technology 'lib/{codegen,finance,orders,enrollments}'
+        description 'Học viên, enrollment, order, payment — tiền chạy atomic.'
+
+        studentReg = component 'Học viên & Mã HV' {
+          technology 'lib/codegen.ts · Counter'
+          description 'Hồ sơ HV, mã CSx-YY-RANDOM, consent.'
+        }
+        enrollment = component 'Enrollment & Pricing' {
+          technology 'lib/enrollments/status.ts · lib/finance/pricing.ts'
+          description 'Vòng đời ghi danh, xếp lớp, chốt giá.'
+        }
+        order = component 'Đơn hàng & Trả góp' {
+          technology 'lib/orders/{code,installments,status}.ts'
+          description 'Order/OrderItem, mã đơn, kỳ trả góp, voucher.'
+        }
+        payment = component 'Thanh toán & Biên lai' {
+          technology 'lib/finance/{payment,receipt,invoice-code}.ts'
+          description 'Ghi nhận → xác nhận 2 người, idempotency, biên lai.'
+        }
+        refund = component 'Hoàn phí' {
+          technology 'lib/finance/refund.ts'
+          description 'Gợi ý + tính hoàn phí khi rút khoá.'
+        }
+        debt = component 'Công nợ (AR)' {
+          technology 'lib/finance/debt.ts'
+          description 'Tổng hợp phải thu / đã thu / còn nợ.'
+        }
+      }
+
+      // ---- Cross-cutting ----
+      integration = component 'Integration' {
+        technology 'modules/integration'
+        description 'Cổng DUY NHẤT gọi hệ thống ngoài.'
+      }
+      events = queue 'DomainEvent Outbox' {
+        technology 'lib/events'
+        description 'Tách side-effect; handler idempotent.'
+      }
+    }
+
+    // ===================== Container: hạ tầng dữ liệu =====================
+    postgres = db 'PostgreSQL' {
+      technology 'Supabase · Prisma'
+      description 'Dữ liệu nghiệp vụ (qua pooler 6543/5432).'
+    }
+    redis = db 'Redis' {
+      technology 'Upstash'
+      description 'Rate limit / cache.'
+    }
+    r2 = container 'Object Storage' {
+      technology 'Cloudflare R2'
+      description 'Ảnh, file, chứng chỉ PDF.'
+    }
+    cron = container 'Cron Scheduler' {
+      technology 'Vercel Cron'
+      description 'Kích hoạt tác vụ nền định kỳ.'
+    }
+  }
+
+  // ─────────────────────── Hệ thống ngoài ───────────────────────
+  resend = ext 'Resend' { description 'Gửi email giao dịch.' }
+  meta   = ext 'Meta'   { description 'Messenger · Conversions API · Pixel.' }
+  ga4    = ext 'Google Analytics 4' { description 'Tracking hành vi public.' }
+  misa   = ext 'MISA'   { description 'Phần mềm kế toán.' }
+  sentry = ext 'Sentry' { description 'Giám sát lỗi server + edge.' }
+
+  // ═══════════════════════ Quan hệ (granular — LikeC4 tự suy ra tầng trên) ═══════════════════════
+
+  // Người dùng → giao diện
+  guest  -> publicSite 'Xem khóa học, gửi form'
+  parent -> portalApp  'Đăng nhập, xem tiến độ'
+  staff  -> adminCms   'Vận hành'
+
+  // Vào hệ thống từ ngoài
+  cron -> apiRoutes 'Trigger /api/cron/*'
+  meta -> apiRoutes 'Webhook lead Messenger'
+
+  // Giao diện → module nghiệp vụ
+  publicSite -> leadIntake 'Tạo lead từ form'
+  crmAdmin      -> crm 'Quản lý lead, phễu'
+  classAdmin    -> lms 'Lớp, buổi, điểm danh'
+  lmsAdmin      -> lms 'Học liệu, SCORM'
+  studentsAdmin -> sis 'Hồ sơ, enrollment, vòng đời'
+  financeAdmin  -> sis 'Hóa đơn, thanh toán'
+  cskhAdmin     -> events 'Gửi thông báo PH'
+  portalSession -> ownership 'assertOwnsStudent()'
+  portalLearning -> assignments 'làm bài tập/bài thi'
+  portalReportCard -> reportCard 'đọc publishedSnapshot'
+  portalReportCard -> progress 'xem tiến độ'
+  portalSchedule -> classSession 'lịch buổi học'
+  portalFinance -> sis 'công nợ/biên lai'
+  portalMedia -> r2 'đọc ảnh (theo consent)'
+  portalRequests -> events 'tạo ParentRequest / thông báo'
+
+  // Auth nội bộ
+  sessionGate -> canCheck 'nạp role[]'
+  sessionGate -> routePolicy 'host × role'
+  otp -> sessionGate 'xác thực phụ huynh'
+  canCheck -> grants 'áp ALLOW/DENY'
+  canCheck -> rbacV2 'shadow-compare'
+  adminCms  -> canCheck 'assertCan()'
+  apiRoutes -> sessionGate 'auth()'
+  portalApp -> ownership 'assertOwnsStudent()'
+
+  // CRM nội bộ
+  messenger -> leadIntake 'inbox → lead'
+  leadIntake -> funnel 'đưa vào phễu L1'
+  funnel -> assignment 'chia lead cho sale'
+  funnel -> trial 'mời học thử'
+  trial -> convert 'chốt sau trải nghiệm'
+  funnel -> convert 'đủ điều kiện chốt'
+  convert -> sis 'tạo enrollment + invoice'
+  convert -> commission 'tính hoa hồng'
+  crm -> integration 'Gửi Messenger / CAPI'
+
+  // LMS nội bộ
+  curriculum -> classSession 'sinh buổi từ chương trình'
+  classSession -> attendance 'mở buổi → điểm danh'
+  attendance -> makeup 'vắng → tạo MakeupNeed'
+  makeup -> classSession 'gợi ý buổi bù'
+  classSession -> assignments 'giao bài tập'
+  attendance -> reportCard 'chuyên cần → học bạ'
+  assignments -> reportCard 'điểm bài tập → học bạ'
+  evaluation -> reportCard 'kết quả đánh giá → học bạ'
+  scorm -> progress 'ghi điểm/hoàn thành'
+  reportCard -> completion 'đủ tiêu chí → hoàn thành'
+  completion -> progress 'cập nhật tiến độ'
+  attendance -> progress 'cập nhật tiến độ'
+
+  // SIS / Finance nội bộ
+  studentReg -> enrollment 'ghi danh học viên'
+  enrollment -> order 'sinh đơn hàng'
+  order -> payment 'thu tiền'
+  payment -> debt 'cập nhật công nợ'
+  enrollment -> refund 'rút khoá → hoàn phí'
+  payment -> events 'phát PaymentConfirmed'
+
+  // Data access (mọi truy vấn qua scopedDb)
+  crm -> scopedDb 'truy vấn có scope'
+  lms -> scopedDb 'truy vấn có scope'
+  sis -> scopedDb 'truy vấn có scope'
+  scopedDb -> postgres 'Prisma client'
+
+  // Hạ tầng
+  apiRoutes -> redis 'rate limit'
+  adminCms -> r2 'upload ảnh/file'
+  lms -> r2 'chứng chỉ PDF'
+  webapp -> sentry 'báo lỗi'
+  publicSite -> ga4 'sự kiện tracking'
+
+  // Sự kiện & tích hợp
+  convert -> events 'phát LeadConverted'
+  progress -> events 'phát ProgressUpdated'
+  events -> postgres 'outbox table'
+  events -> integration 'handler gọi ngoài'
+  integration -> resend 'email'
+  integration -> meta 'CAPI / Messenger'
+  integration -> misa 'đồng bộ kế toán'
+}
+/**
+ * Views — mỗi view là một "tầng" hoặc một "drill-down" của model.
+ * Thứ tự đọc: landscape → context → containers → components → từng module → runtime.
+ */
+views {
+
+  view index {
+    title 'Sata Robo — Landscape'
+    include *
+    autoLayout LeftRight
+  }
+
+  // ───────────── C4 L1 — System Context ─────────────
+  view context of satarobo {
+    title 'C4 L1 — System Context'
+    description 'Sata Robo giữa người dùng và hệ thống ngoài.'
+    include *
+    autoLayout LeftRight
+  }
+
+  // ───────────── C4 L2 — Container ─────────────
+  view containers of satarobo {
+    title 'C4 L2 — Containers'
+    description 'Các đơn vị triển khai: Next.js App, Postgres, Redis, R2, Cron.'
+    include *
+    autoLayout LeftRight
+  }
+
+  // ───────────── C4 L3 — Component (Next.js App) ─────────────
+  view components of webapp {
+    title 'C4 L3 — Components (Next.js App)'
+    description 'Giao diện, Auth/RBAC, các module nghiệp vụ, integration, events.'
+    include *
+    autoLayout TopBottom
+  }
+
+  // ───────────── L3+ — Drill-down từng tính năng ─────────────
+  view adminDetail of adminCms {
+    title 'Đào sâu — Admin CMS (13 nhóm module)'
+    description '11 khu vực chức năng của Admin và module nghiệp vụ mỗi khu vực điều khiển.'
+    include *
+    autoLayout TopBottom
+  }
+
+  view sisDetail of sis {
+    title 'Đào sâu — SIS / Finance'
+    description 'Học viên → enrollment → order → payment → công nợ; hoàn phí.'
+    include *
+    autoLayout LeftRight
+  }
+
+  view portalDetail of portalApp {
+    title 'Đào sâu — Portal phụ huynh'
+    description '7 khu vực portal + ownership; mỗi khu vực đọc từ module backend nào.'
+    include *
+    autoLayout TopBottom
+  }
+
+  view authDetail of auth {
+    title 'Đào sâu — Auth & RBAC'
+    description 'Session Gate, decideRoute (host×role), can()/assertCan, ownership.'
+    include *
+    autoLayout LeftRight
+  }
+
+  view crmDetail of crm {
+    title 'Đào sâu — CRM Tuyển sinh'
+    description 'Lead Intake → Phễu SR.QD.217 → Convert → Commission.'
+    include *
+    autoLayout LeftRight
+  }
+
+  view lmsDetail of lms {
+    title 'Đào sâu — LMS Đào tạo'
+    description 'Lớp & Buổi → Điểm danh/Học bù → SCORM → Tiến độ.'
+    include *
+    autoLayout LeftRight
+  }
+
+  // ───────────── Dynamic — luồng runtime ─────────────
+  dynamic view loginFlow {
+    title 'Runtime — Login & định tuyến host'
+    parent -> sessionGate 'POST /login (credential)'
+    sessionGate -> canCheck 'nạp role[]'
+    sessionGate -> routePolicy 'host × role'
+    routePolicy -> portalApp 'redirect đúng site'
+  }
+
+  dynamic view leadToEnroll {
+    title 'Runtime — Lead → Enrollment'
+    guest -> leadIntake 'gửi form / Messenger'
+    leadIntake -> funnel 'tạo lead L1'
+    funnel -> convert 'đủ điều kiện chốt'
+    convert -> sis 'enrollment + invoice (transaction)'
+    convert -> events 'phát LeadConverted'
+    events -> integration 'gửi email xác nhận'
+    integration -> resend 'email'
+  }
+
+  dynamic view attendanceScorm {
+    title 'Runtime — Điểm danh & SCORM → Portal'
+    staff -> attendance 'điểm danh buổi'
+    parent -> scorm 'làm bài (học viên)'
+    scorm -> progress 'ghi điểm / hoàn thành'
+    progress -> events 'phát ProgressUpdated'
+    events -> portalApp 'cập nhật hiển thị'
+  }
+}

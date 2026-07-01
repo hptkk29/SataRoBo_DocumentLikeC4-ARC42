@@ -1,0 +1,64 @@
+---
+title: C4 Model (L1 → L4)
+description: Mô hình C4 phân cấp của Sata Robo — sơ đồ tương tác sinh từ một model duy nhất (LikeC4).
+sidebar:
+  order: 1
+---
+
+import C4View from "../../../components/C4View.astro";
+
+Tất cả sơ đồ dưới đây sinh từ **một model duy nhất** (`c4/satarobo.c4`, engine **LikeC4**).
+Sơ đồ **tương tác**: cuộn để zoom, kéo để pan, bấm vào phần tử có dấu mở rộng để **drill-down** sang tầng dưới.
+
+## C4 L1 — System Context
+
+Sata Robo nằm giữa người dùng (Khách, Phụ huynh, 7 role nhân viên) và các hệ thống ngoài
+(Resend, Meta, GA4, MISA, Sentry).
+
+<C4View view="context" height={460} />
+
+## C4 L2 — Container
+
+"Container" theo C4 = đơn vị triển khai/chạy: **Next.js App**, **PostgreSQL**, **Redis**,
+**Object Storage (R2)**, **Cron Scheduler**. (Lưu ý: đây *không* phải Docker container — prod chạy Vercel serverless.
+Xem [Docker & Container](/trien-khai/docker/).)
+
+<C4View view="containers" height={460} />
+
+## C4 L3 — Component (Next.js App)
+
+Bên trong Next.js App: lớp giao diện (Public/Admin/Portal/API), **Auth & RBAC**, các module
+nghiệp vụ (CRM, LMS, SIS), **scopedDb**, **Integration**, **DomainEvent Outbox**.
+
+<C4View view="components" height={620} />
+
+## L3+ — Đào sâu từng tính năng
+
+Mỗi module mở ra thành sơ đồ component riêng — đây là phần "đi sâu" của C4.
+
+### Auth & RBAC
+
+<C4View view="authDetail" height={420} />
+
+### CRM — Tuyển sinh
+
+<C4View view="crmDetail" height={420} />
+
+### LMS — Đào tạo
+
+<C4View view="lmsDetail" height={420} />
+
+## C4 L4 — Code
+
+Tầng Code trỏ thẳng tới file thật trong repo `satarobo-vn`:
+
+| Component | File |
+|---|---|
+| decideRoute (host×role) | `lib/auth/route-policy.ts` |
+| can() / assertCan() | `lib/auth/permissions.ts` |
+| scopedDb | `lib/db-scope.ts` |
+| DomainEvent outbox | `lib/events/` |
+
+:::tip[Nguồn sự thật]
+Sửa sơ đồ = sửa `c4/satarobo.c4` rồi chạy `npm run diagrams`. Không vẽ tay từng hình.
+:::

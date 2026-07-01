@@ -1,0 +1,366 @@
+---
+title: "LMS chi tiết — Điểm danh & Học bù"
+description: Tài liệu kỹ thuật subsystem Điểm danh và Học bù — engine/domain logic đọc thẳng từ code (attendance-record, attendance-rate, makeup/service).
+sidebar:
+  order: 4
+---
+
+> Tài liệu này mô tả **engine & domain logic** của subsystem Điểm danh và Học bù. Mọi mô tả lấy trực tiếp từ `lib/lms/attendance-record.ts`, `lib/lms/attendance-rate.ts`, `lib/lms/makeup.ts`, `lib/lms/makeup-service.ts`, và `lib/makeup/service.ts`. Giao diện admin (form điểm danh, bảng học bù) xem [/admin/lop-lich-hoc/](/admin/lop-lich-hoc/). Cấu trúc chương trình/buổi học xem [/lms/chuong-trinh-buoi-hoc/](/lms/chuong-trinh-buoi-hoc/).
+
+## Vị trí code
+
+| File | Vai trò |
+|---|---|
+| `lib/lms/attendance-record.ts` | Ghi điểm danh — upsert + tạo `MakeupNeed` + audit |
+| `lib/lms/attendance-rate.ts` | Tính tỉ lệ chuyên cần (THUẦN, không DB) |
+| `lib/lms/makeup.ts` | State machine `MakeupNeedStatus` + guard tiến độ (THUẦN) |
+| `lib/lms/makeup-service.ts` | CRUD vòng đời học bù (lớp `MakeupError`, `requestMakeup`, `scheduleMakeup`, `completeMakeup`) |
+| `lib/makeup/service.ts` | **Cụm B1 / R7-08** — gợi ý buổi bù liên cơ sở, xếp lịch có re-check sức chứa trong transaction |
+
+---
+
+## 1. Trạng thái điểm danh — `AttendanceStatus`
+
+Enum trong `prisma/schema.prisma` (dòng 85). Ghi chú: R7-08 thêm hai giá trị `ABSENT_EXCUSED` / `ABSENT_UNEXCUSED` theo 2-phase migration — trong giai đoạn chuyển tiếp vẫn giữ `ABSENT` và `EXCUSED` cũ.
+
+| Giá trị | Ý nghĩa | Ghi chú |
+|---|---|---|
+| `PRESENT` | Có mặt | Tính vào tỉ lệ chuyên cần |
+| `LATE` | Có mặt nhưng đến muộn | Tính vào tỉ lệ chuyên cần (ngang `PRESENT`) |
+| `ABSENT` | Vắng — cần học bù | `needsMakeup()` → `true`; tạo `MakeupNeed` |
+| `EXCUSED` | Vắng có phép — KHÔNG cần bù | `needsMakeup()` → `false` (phép chính thức) |
+| `ABSENT_EXCUSED` | Vắng có phép (giá trị R7-08 mới) | 2-phase migration — đang map dần từ `EXCUSED` |
+| `ABSENT_UNEXCUSED` | Vắng không phép (giá trị R7-08 mới) | 2-phase migration — đang map dần từ `ABSENT` |
+
+Trường `makeupStatus` (kiểu `MakeupStatus`) trên bảng `Attendance` theo dõi vòng đời bù riêng:
+
+| `MakeupStatus` | Ý nghĩa |
+|---|---|
+| `NONE` | Mặc định — buổi không cần bù |
+| `NEEDS_MAKEUP` | Vắng, chờ xếp buổi bù |
+| `MADE_UP` | Đã học bù xong (tính như có mặt khi cần) |
+
+---
+
+## 2. Luồng ghi điểm danh — `recordAttendance`
+
+**File:** `lib/lms/attendance-record.ts`
+
+```mermaid
+flowchart TD
+    A([Gọi recordAttendance]) --> B{Attendance đã tồn tại?<br/>sessionId + studentId}
+    B -- Có --> C[db.attendance.update<br/>status · note · makeupStatus]
+    B -- Không --> D[db.attendance.create<br/>status · note · makeupStatus]
+    C & D --> E{"needsMakeup(status)?"}
+    E -- Không --> G[writeAudit → UPDATE/CREATE]
+    E -- Có --> F{MakeupNeed PENDING/SCHEDULED<br/>đã tồn tại cho buổi này?}
+    F -- Đã có --> G
+    F -- Chưa có --> H[db.makeupNeed.create<br/>studentId · classId · centerId<br/>missedSessionId · missedLessonId]
+    H --> G
+    G --> Z([Trả về Attendance])
+```
+
+**Idempotency:** upsert theo `(sessionId, studentId)` — gọi lại cùng input không tạo bản ghi trùng.
+
+**Guard sinh `MakeupNeed`:** kiểm tra trước có `MakeupNeed` đang `PENDING` hoặc `SCHEDULED` cho cùng `(studentId, missedSessionId)` — nếu có thì bỏ qua (idempotent, C4.3).
+
+**Audit:** mỗi lần ghi điểm danh (dù tạo mới hay cập nhật) đều ghi `AuditLog` với `oldValues: { status }` và `newValues: { status }`.
+
+```ts
+// lib/lms/attendance-record.ts (trích)
+export async function recordAttendance(
+  actor: AuditActor,
+  input: {
+    sessionId: string;
+    studentId: string;
+    classId: string;
+    status: AttendanceStatus;
+    centerId?: string | null;
+    missedLessonId?: string | null;
+    note?: string | null;
+    reason?: string;
+  },
+): Promise<Attendance> {
+  const existing = await db.attendance.findFirst({
+    where: { sessionId: input.sessionId, studentId: input.studentId },
+  });
+  const willMakeup = needsMakeup(input.status);
+
+  const att = existing
+    ? await db.attendance.update({
+        where: { id: existing.id },
+        data: { status: input.status, note: input.note ?? existing.note,
+                makeupStatus: willMakeup ? "NEEDS_MAKEUP" : "NONE" },
+      })
+    : await db.attendance.create({
+        data: { sessionId: input.sessionId, studentId: input.studentId,
+                status: input.status, note: input.note ?? null,
+                makeupStatus: willMakeup ? "NEEDS_MAKEUP" : "NONE" },
+      });
+
+  if (willMakeup) {
+    const open = await db.makeupNeed.findFirst({
+      where: { studentId: input.studentId, missedSessionId: input.sessionId,
+               status: { in: ["PENDING", "SCHEDULED"] } },
+    });
+    if (!open) {
+      await db.makeupNeed.create({ data: { ... } });
+    }
+  }
+
+  await writeAudit({ actor, module: "attendance", ... });
+  return att;
+}
+```
+
+---
+
+## 3. Tính tỉ lệ chuyên cần — `attendance-rate.ts`
+
+**File:** `lib/lms/attendance-rate.ts` — các hàm THUẦN (không truy cập DB), testable độc lập.
+
+### Công thức
+
+```
+attendanceRate = (số buổi PRESENT + số buổi LATE) / tổng buổi đã hoàn thành (COMPLETED)
+```
+
+- Chia-0 an toàn: `totalCompleted <= 0` → trả về `0`.
+- `LATE` tính **ngang bằng** `PRESENT` — có mặt dù muộn vẫn được ghi nhận chuyên cần.
+- `EXCUSED` (vắng có phép) **không** cộng vào tử số, nhưng vẫn nằm trong mẫu số `totalCompleted`.
+
+```ts
+// lib/lms/attendance-rate.ts
+export function computeAttendanceRate(counts: {
+  present: number;
+  late: number;
+  totalCompleted: number;
+}): number {
+  if (counts.totalCompleted <= 0) return 0;
+  return (counts.present + counts.late) / counts.totalCompleted;
+}
+
+export function rateFromStatuses(statuses: AttendanceStatus[]): number {
+  const present = statuses.filter((s) => s === "PRESENT").length;
+  const late    = statuses.filter((s) => s === "LATE").length;
+  return computeAttendanceRate({ present, late, totalCompleted: statuses.length });
+}
+```
+
+### Điều kiện sinh học bù
+
+```ts
+// C4.3 — chỉ ABSENT cần học bù; EXCUSED (vắng có phép) thì không.
+export function needsMakeup(status: AttendanceStatus): boolean {
+  return status === "ABSENT";
+}
+```
+
+> Lưu ý R7-08: khi `ABSENT_UNEXCUSED` được dùng đầy đủ, `needsMakeup` sẽ cần map thêm giá trị mới này. Hiện tại (2-phase migration bước A) logic cũ vẫn giữ nguyên.
+
+---
+
+## 4. State machine `MakeupNeed`
+
+**File:** `lib/lms/makeup.ts` — THUẦN, định nghĩa chuyển trạng thái hợp lệ.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : recordAttendance (ABSENT)<br/>hoặc requestMakeup (PH/staff)
+    PENDING --> SCHEDULED : scheduleMakeup (xếp buổi bù)
+    PENDING --> CANCELLED : cancelMakeup
+    SCHEDULED --> COMPLETED : completeMakeup (đã học bù)
+    SCHEDULED --> CANCELLED : cancelMakeup
+    COMPLETED --> [*]
+    CANCELLED --> [*]
+```
+
+Map chuyển trạng thái trong code:
+
+```ts
+// lib/lms/makeup.ts
+const MAKEUP_NEXT: Record<MakeupNeedStatus, MakeupNeedStatus[]> = {
+  PENDING:   ["SCHEDULED", "CANCELLED"],
+  SCHEDULED: ["COMPLETED", "CANCELLED"],
+  COMPLETED: [],
+  CANCELLED: [],
+};
+
+export function canTransitionMakeup(from: MakeupNeedStatus, to: MakeupNeedStatus): boolean {
+  return MAKEUP_NEXT[from]?.includes(to) ?? false;
+}
+```
+
+### Guard tiến độ — `canMakeupForLesson`
+
+Học viên **không được học bù bài vượt tiến độ** của lớp đang theo:
+
+```ts
+// C7.2 — makeupLessonOrder ≤ classProgressOrder mới cho học bù.
+export function canMakeupForLesson(
+  makeupLessonOrder: number,
+  classProgressOrder: number,
+): boolean {
+  return makeupLessonOrder <= classProgressOrder;
+}
+```
+
+---
+
+## 5. Học bù liên cơ sở — `lib/makeup/service.ts`
+
+**File:** `lib/makeup/service.ts` — Cụm B1 / R7-08. Đây là engine chính cho tính năng **gợi ý buổi bù xuyên cơ sở** (cross-center makeup suggestion).
+
+### 5.1 Tạo `MakeupNeed` — `createMakeupNeed`
+
+Idempotent theo unique constraint `(studentId, missedSessionId)`:
+
+```ts
+const need = await db.makeupNeed.upsert({
+  where: { studentId_missedSessionId: { studentId, missedSessionId } },
+  update: { note: params.note ?? undefined },
+  create: { studentId, classId, centerId, missedSessionId, missedLessonId, ... },
+});
+```
+
+Sau khi tạo, phát `DomainEvent` `"makeup.requested"` qua outbox (side-effect tách biệt — rollback nghiệp vụ không ảnh hưởng thông báo đang enqueue).
+
+### 5.2 Gợi ý buổi bù — `suggestMakeupSessions`
+
+Thuật toán 6 tiêu chí, đọc chéo cơ sở qua `withMakeupException(actor)` (exception whitelist hẹp trong `scopedDb`):
+
+```mermaid
+flowchart TD
+    S([suggestMakeupSessions]) --> A[Đọc MakeupNeed<br/>courseId · centerId · missedLessonId]
+    A --> B[getSetting makeup.crossCenterEnabled]
+    B --> C[Truy vấn ClassSession<br/>date ≥ hôm nay<br/>cùng courseId<br/>crossEnabled? → tất cả CS : chỉ CS nhà]
+    C --> D[groupBy classId → đếm sĩ số active<br/>Enrollment active status]
+    D --> E[Tìm lịch HV đang học<br/>→ tập ngày bận busyDays]
+    E --> F{Lọc từng session}
+    F -- lesson.order > missedOrder --> X1([Loại: vượt tiến độ])
+    F -- capacityLeft ≤ 0 --> X2([Loại: đầy chỗ])
+    F -- dayKey ∈ busyDays --> X3([Loại: trùng lịch HV])
+    F -- Qua hết --> G[Map → MakeupSuggestion<br/>sessionId · className · date<br/>centerId · isHomeCenter · capacityLeft]
+    G --> H[Sort: isHomeCenter DESC,<br/>date ASC]
+    H --> Z([Trả danh sách gợi ý])
+```
+
+**6 tiêu chí lọc chi tiết:**
+
+| Tiêu chí | Điều kiện | Nguồn dữ liệu |
+|---|---|---|
+| (1) Cùng khoá học | `class.courseId = need.class.courseId` | Query `where` |
+| (2) Không vượt tiến độ | `lesson.order ≤ missedOrder` | Filter sau query |
+| (3) Chưa diễn ra | `date ≥ startOfDay(today)` | Query `where` |
+| (4) Còn sức chứa | `maxStudents - enrollCount > 0` | `groupBy` enrollment |
+| (5) Không trùng lịch HV | `dayKey(session.date) ∉ busyDays` | Tập ngày bận HV |
+| (6) Liên cơ sở | `crossEnabled` → KHÔNG filter `centerId` | Setting DB |
+
+**Ưu tiên cơ sở nhà:** sau khi lọc, sort `isHomeCenter DESC → date ASC` — buổi bù tại CS của HV hiện lên trước, dù cross-center đã bật.
+
+**Tắt cross-center:** khi `makeup.crossCenterEnabled = false`, query thêm `centerId: homeCenterId` — chỉ lấy buổi trong CS nhà (revert 1 điều kiện, QĐ-O2 §7).
+
+```ts
+// lib/makeup/service.ts (trích tiêu chí lọc)
+return sessions
+  .filter((s) => {
+    // (2) không vượt tiến độ
+    if (missedOrder != null && (s.lesson?.order ?? 0) > missedOrder) return false;
+    // (4) còn chỗ
+    const left = (s.class.maxStudents ?? 0) - (enrollCounts.get(s.classId) ?? 0);
+    if (left <= 0) return false;
+    // (5) không trùng lịch HV
+    if (busyDays.has(dayKey(s.date))) return false;
+    return true;
+  })
+  .map((s) => ({
+    sessionId: s.id,
+    classId: s.classId,
+    className: s.class.name,
+    date: s.date.toISOString(),
+    lessonOrder: s.lesson?.order ?? null,
+    lessonTitle: s.lesson?.title ?? null,
+    centerId: s.class.centerId ?? null,
+    isHomeCenter: homeCenterId != null && s.class.centerId === homeCenterId,
+    capacityLeft: (s.class.maxStudents ?? 0) - (enrollCounts.get(s.classId) ?? 0),
+  }))
+  .sort((a, b) => {
+    if (a.isHomeCenter !== b.isHomeCenter) return a.isHomeCenter ? -1 : 1;
+    return new Date(a.date).getTime() - new Date(b.date).getTime();
+  });
+```
+
+### 5.3 Xếp lịch bù — `scheduleMakeup`
+
+**Re-check sức chứa trong transaction** để chống race condition "2 phụ huynh giành chỗ cuối cùng":
+
+```ts
+await db.$transaction(async (tx) => {
+  const [enrolled, scheduled] = await Promise.all([
+    tx.enrollment.count({ where: { classId, status: { in: ENROLLMENT_ACTIVE_STATUS_LIST } } }),
+    tx.makeupNeed.count({
+      where: { makeupSessionId, status: "SCHEDULED", id: { not: makeupNeedId } },
+    }),
+  ]);
+  if (maxStudents > 0 && enrolled + scheduled >= maxStudents) {
+    throw new Error("FULL"); // → "Buổi bù đã đầy chỗ — vui lòng chọn buổi khác"
+  }
+  await tx.makeupNeed.update({ where: { id: makeupNeedId },
+    data: { status: "SCHEDULED", makeupSessionId, scheduledById } });
+  // Publish event "makeup.confirmed" TRONG cùng tx → rollback thì không có event.
+  await publishEvent("makeup.confirmed", { ... }, { tx, dedupeKey: `...` });
+});
+```
+
+**Sĩ số thực tế = `enrollment active` + `makeupNeed SCHEDULED`** — học viên bù cũng chiếm chỗ.
+
+**Audit cross-center:** nếu `fromCenterId ≠ toCenterId`, ghi `AuditLog` action `MAKEUP_CROSS_CENTER` với đầy đủ `fromCenterId`, `toCenterId`, `sessionId`, `approvedById`.
+
+### 5.4 Hoàn tất bù — `completeMakeup`
+
+Chạy trong `db.$transaction`:
+1. `MakeupNeed.status → COMPLETED`, ghi `completedAt`.
+2. `Attendance.makeupStatus → MADE_UP` + ghi `makeupSessionId` trên bản ghi điểm danh của buổi đã lỡ.
+
+```ts
+await db.$transaction(async (tx) => {
+  await tx.makeupNeed.update({
+    where: { id: makeupNeedId },
+    data: { status: "COMPLETED", completedAt: new Date() },
+  });
+  await tx.attendance.updateMany({
+    where: { studentId: need.studentId, sessionId: need.missedSessionId },
+    data: { makeupStatus: "MADE_UP", makeupSessionId: need.makeupSessionId },
+  });
+});
+```
+
+Hai bảng được cập nhật atomic — không thể có trạng thái `MakeupNeed=COMPLETED` nhưng `Attendance.makeupStatus` vẫn là `NEEDS_MAKEUP`.
+
+---
+
+## 6. Bảng tổng hợp quan hệ trạng thái
+
+```
+Attendance.status        │ needsMakeup() │ Attendance.makeupStatus
+─────────────────────────┼───────────────┼──────────────────────────
+PRESENT / LATE           │ false         │ NONE
+EXCUSED / ABSENT_EXCUSED │ false         │ NONE
+ABSENT / ABSENT_UNEXCUSED│ true          │ NEEDS_MAKEUP → MADE_UP
+```
+
+```
+MakeupNeed.status │ Ý nghĩa
+──────────────────┼──────────────────────────────────────────────
+PENDING           │ Nhu cầu bù đã ghi, chờ xếp lịch
+SCHEDULED         │ Đã gắn makeupSessionId, chờ học
+COMPLETED         │ Đã học bù (Attendance.makeupStatus = MADE_UP)
+CANCELLED         │ Huỷ (PH/admin) — terminal state
+```
+
+---
+
+## 7. Cross-link
+
+- **Giao diện admin điểm danh / học bù:** [Lớp & lịch học](/admin/lop-lich-hoc/)
+- **Cấu trúc Lesson / ClassSession:** [Chương trình & buổi học](/lms/chuong-trinh-buoi-hoc/)

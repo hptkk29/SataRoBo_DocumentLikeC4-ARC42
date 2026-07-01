@@ -1,0 +1,444 @@
+---
+title: "CMS chi tiết — Lớp học & Lịch học"
+description: Module Lớp học & Lịch học trong Admin — workflow phê duyệt, điểm danh, học bù liên cơ sở, chuyển lớp/cơ sở và hạ tầng xếp lịch đọc thẳng từ code.
+sidebar:
+  order: 4
+---
+
+> Đào sâu nhóm module **Lớp học & Lịch học** (`app/(admin)/admin/classes/`, `sessions/`, `attendance/`, `hoc-bu/`, `chuyen-lop/`, `centers/`, `rooms/`, `holidays/`). Mọi mô tả lấy từ các file `_actions.ts`, `prisma/schema.prisma`, và `_components/` thật trong repo.
+
+## 1. Vị trí code
+
+| Khu vực | Route | Thư mục |
+|---|---|---|
+| Lớp học | `/admin/classes` | `app/(admin)/admin/classes/` |
+| Nhóm lớp | `/admin/class-groups` | `app/(admin)/admin/class-groups/` |
+| Buổi học | `/admin/sessions` | `app/(admin)/admin/sessions/` |
+| Điểm danh | `/admin/attendance` | `app/(admin)/admin/attendance/` |
+| Ảnh lớp học | `/admin/media` | `app/(admin)/admin/media/` |
+| Học bù | `/admin/hoc-bu` | `app/(admin)/admin/hoc-bu/` |
+| Chuyển lớp/cơ sở | `/admin/chuyen-lop` | `app/(admin)/admin/chuyen-lop/` |
+| Cơ sở | `/admin/centers` | `app/(admin)/admin/centers/` |
+| Phòng học | `/admin/rooms` | `app/(admin)/admin/rooms/` |
+| Lịch nghỉ | `/admin/holidays` | `app/(admin)/admin/holidays/` |
+
+Mỗi thư mục theo pattern chuẩn: `page.tsx` (RSC fetch) + `_actions.ts` (`"use server"`) + `_components/` (Client table + modal) + `[id]/edit/` + `new/`.
+
+## 2. Mô hình quan hệ (từ `schema.prisma`)
+
+```mermaid
+erDiagram
+    Center ||--o{ Room : "có phòng"
+    Center ||--o{ Holiday : "lịch nghỉ"
+    Center ||--o{ ClassGroup : "sở hữu"
+    Center ||--o{ "Class" : "thuộc về"
+
+    ClassGroup ||--o{ "Class" : "chứa"
+    ClassGroup }o--o{ Student : "ClassGroupStudents"
+
+    "Class" ||--o{ ClassSession : "sinh ra"
+    "Class" ||--o{ ClassSessionPlan : "kế hoạch buổi"
+    "Class" ||--o{ Enrollment : "đăng ký"
+    "Class" ||--o{ MakeupNeed : "nhu cầu học bù"
+
+    ClassSession ||--o{ Attendance : "điểm danh"
+    ClassSession ||--o{ StudentSessionFeedback : "phản hồi"
+    ClassSession }o--|| ClassSessionPlan : "áp kế hoạch"
+
+    Enrollment }o--|| Student : "học viên"
+    Enrollment }o--|| "Class" : "vào lớp"
+
+    Attendance }o--|| Student : "học viên"
+    Attendance }o--o| ClassSession : "buổi học bù (makeupSessionId)"
+
+    MakeupNeed }o--|| Student : "học viên"
+    MakeupNeed }o--|| ClassSession : "missedSession"
+    MakeupNeed }o--o| ClassSession : "makeupSession"
+
+    StudentTransferRequest }o--|| Student : "học viên"
+    StudentTransferRequest }o--o| "Class" : "fromClass"
+    StudentTransferRequest }o--o| "Class" : "toClass"
+    StudentTransferRequest }o--o| Center : "toCenter"
+```
+
+### Enum chính (thật từ `schema.prisma`)
+
+| Enum | Giá trị |
+|---|---|
+| `ClassStatus` | `PLANNED` · `RECRUITING` · `PENDING_APPROVAL` · `ACTIVE` · `COMPLETED` · `CANCELLED` |
+| `ClassGroupStatus` | `ACTIVE` · `GRADUATED` · `DISBANDED` |
+| `SessionStatus` | `SCHEDULED` · `IN_PROGRESS` · `COMPLETED` · `CANCELLED` |
+| `AttendanceStatus` | `PRESENT` · `ABSENT` · `LATE` · `EXCUSED` · `ABSENT_EXCUSED` · `ABSENT_UNEXCUSED` |
+| `MakeupStatus` | `NONE` · `NEEDS_MAKEUP` · `MADE_UP` |
+| `MakeupNeedStatus` | `PENDING` · `SCHEDULED` · `COMPLETED` · `CANCELLED` |
+| `RoomStatus` | `ACTIVE` · `MAINTENANCE` · `INACTIVE` |
+| `HolidayType` | `HOLIDAY` · `MAINTENANCE` · `EVENT` · `OTHER` |
+| `TransferRequestStatus` | `PENDING` · `APPROVED` · `REJECTED` · `WAITLISTED` · `CANCELLED` |
+
+## 3. State machine — Lớp học (`ClassStatus`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PLANNED: createClass
+    PLANNED --> RECRUITING: gán học viên (assignSelectedAction)
+    RECRUITING --> PENDING_APPROVAL: submitClassForApproval\n(SUPER_ADMIN / CENTER_MANAGER / SALES_CSM)
+    PENDING_APPROVAL --> ACTIVE: approveClass\n(SUPER_ADMIN / CENTER_MANAGER)
+    PENDING_APPROVAL --> RECRUITING: rejectClass (kèm reason)
+    ACTIVE --> COMPLETED: hoàn thành khoá
+    PLANNED --> CANCELLED: cancelClassAction (kèm reason)
+    RECRUITING --> CANCELLED: cancelClassAction
+    ACTIVE --> CANCELLED: cancelClassAction\n(cascade enrollment WITHDREW + hủy buổi tương lai)
+    CANCELLED --> [*]
+    COMPLETED --> [*]
+```
+
+**Guard `submitClassForApproval`:** lớp phải ở `PLANNED` hoặc `RECRUITING`, phải có ít nhất 1 enrollment. **Guard `createClass`:** khoá học phải có curriculum `ACTIVE` (`courseHasActiveCurriculum`); ngay lúc tạo lớp, hệ thống chốt (pin) `curriculumId + curriculumVersion` và sinh `ClassSessionPlan` từ giáo trình đó.
+
+## 4. Action surface
+
+### 4.1 Lớp học (`classes/_actions.ts`, `classes/[id]/_actions.ts`, `classes/[id]/_curriculum-actions.ts`)
+
+| Action | Quyền bắt buộc | Tác dụng |
+|---|---|---|
+| `createClass(formData)` | `classes:create` | Tạo lớp; tự sinh `classCode` (`genClassCode`); pin curriculum; sinh `ClassSessionPlan` |
+| `updateClass(id, formData)` | `classes:edit` | Sửa lớp + `logClassAudit` diff |
+| `deleteClass(id)` | `classes:delete` | Soft delete (`deletedAt`) |
+| `cancelClassAction(classId, reason)` | `classes:delete` | Hủy lớp → cascade enrollment `WITHDREW` + hủy buổi `SCHEDULED/IN_PROGRESS` → gợi hoàn tiền + email PH |
+| `submitClassForApproval(classId)` | role `SUPER_ADMIN \| CENTER_MANAGER \| SALES_CSM` | `PLANNED/RECRUITING → PENDING_APPROVAL` |
+| `approveClass(classId)` | role `SUPER_ADMIN \| CENTER_MANAGER` | `PENDING_APPROVAL → ACTIVE` |
+| `rejectClass(classId, reason)` | role `SUPER_ADMIN \| CENTER_MANAGER` | `PENDING_APPROVAL → RECRUITING` + reason |
+| `generateSessionsAction(classId)` | `classes:edit` | Sinh `ClassSession` từ `scheduleDays + startDate + endDate` (bỏ ngày nghỉ) |
+| `previewClassReschedule / applyClassReschedule` | `classes:edit` | Xem trước / áp lại lịch khi thay đổi ngày |
+| `generateClassProgressReports(classId)` | `classes:edit` | Sinh báo cáo tiến độ hàng loạt + gửi email |
+| `updateSessionPlan(planId, input)` | `classes:edit` | Sửa kế hoạch buổi (`customTitle`, `note`, `order`) |
+| `adoptCurriculumVersionAction(classId, version, reason)` | `classes:edit` | Nâng version giáo trình đang áp cho lớp |
+| `cancelSessionAction(sessionId, reason)` | `classes:edit` | Hủy 1 buổi học cụ thể |
+| `adjustSessionAction(sessionId, input)` | `classes:edit` | Điều chỉnh ngày/GV/phòng cho 1 buổi |
+
+### 4.2 Gán học viên vào lớp (`classes/[id]/students/_actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `assignSelectedAction(classId, enrollmentIds, override?)` | `classes:edit` | Gán danh sách enrollment đã chọn vào lớp |
+| `assignAllFilteredAction(classId, override?)` | `classes:edit` | Gán toàn bộ enrollment lọc vào lớp |
+
+### 4.3 Nhóm lớp (`class-groups/_actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createClassGroup(formData)` | `class_group:create` | Tạo nhóm; auto-gen `code` dạng `CSx.LOP.YY.seq` |
+| `updateClassGroup(id, formData)` | `class_group:edit` | Sửa nhóm |
+| `deleteClassGroupAction(id)` | `class_group:delete` | Xóa nhóm |
+| `searchStudentsForGroup(groupId, query)` | `class_group:edit` | Tìm HV để thêm vào nhóm |
+| `addStudentToGroup(input)` | `class_group:edit` | Thêm HV vào nhóm |
+| `removeStudentFromGroup(input)` | `class_group:edit` | Gỡ HV khỏi nhóm |
+| `enrollGroupIntoClass(input)` | `class_group:edit` | Enroll cả nhóm vào lớp (trả về `created + skipped`) |
+
+### 4.4 Buổi học (`sessions/_actions.ts`, `sessions/[id]/_actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createSession(formData)` | `sessions:create` | Tạo buổi thủ công |
+| `updateSession(id, formData)` | `sessions:edit` | Sửa buổi |
+| `deleteSession(id)` | `sessions:edit` | Xóa buổi |
+| `startSession(sessionId)` | `sessions:edit` | `SCHEDULED → IN_PROGRESS` |
+| `completeSession(sessionId)` | `sessions:edit` | `IN_PROGRESS → COMPLETED` |
+| `saveSessionFeedback(input)` | `sessions:edit` | Lưu nhận xét buổi (LMS-2) |
+| `updateSessionChecklist(input)` | `sessions:edit` | Cập nhật checklist 7 hạng mục (LMS-3) |
+| `completeSessionAction(sessionId, input)` | `sessions:edit` | Hoàn tất buổi: điểm danh xong + checklist + giao bài (`assignMode: NOW\|DEFER\|CUSTOM_DUE`) |
+| `assignSessionHomeworkAction(sessionId, input)` | `sessions:edit` | Giao bài tập về nhà cho buổi |
+
+### 4.5 Điểm danh (`attendance/_actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `markAttendance(sessionId, records[])` | TEACHER \| CENTER_MANAGER \| SUPER_ADMIN (+ scope cơ sở) | Upsert điểm danh hàng loạt theo `sessionId_studentId` unique; auto-tạo `MakeupNeed` khi `makeupStatus === NEEDS_MAKEUP`; đánh giá rủi ro vắng (`evaluateAbsenceRisk`); thông báo PH (`notifyAttendanceForSession`) |
+| `deleteAttendance(id)` | TEACHER \| CENTER_MANAGER \| SUPER_ADMIN (+ scope cơ sở) | Xóa 1 bản ghi điểm danh |
+
+### 4.6 Học bù (`hoc-bu/_actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `getMakeupSuggestions(makeupNeedId)` | `parent-requests:manage` | Gợi ý các buổi có thể học bù (gọi `lib/makeup/service.suggestMakeupSessions`) |
+| `scheduleMakeupAction(makeupNeedId, makeupSessionId)` | `parent-requests:manage` | Xếp lịch học bù (`MakeupNeed → SCHEDULED`) |
+| `completeMakeupAction(makeupNeedId)` | `parent-requests:manage` | Đánh dấu học bù hoàn tất (`→ COMPLETED`); revalidate `/hoc-bu`, `/attendance`, `/portal/yeu-cau` |
+| `cancelMakeupAction(makeupNeedId)` | `parent-requests:manage` | Hủy học bù (`→ CANCELLED`) |
+
+### 4.7 Chuyển lớp/cơ sở (`chuyen-lop/_actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `listEligibleClassesAction(input)` | `enrollments:create` | Tìm lớp đủ điều kiện tiếp nhận HV chuyển đến |
+| `createTransferRequestAction(input)` | `enrollments:create` | Tạo yêu cầu chuyển lớp (trả về `waitlisted?`) |
+| `approveTransferAction(requestId, note?)` | `enrollments:transfer` | Duyệt chuyển + `logStudentAudit` field `transfer` |
+| `rejectTransferAction(requestId, note?)` | `enrollments:transfer` | Từ chối chuyển |
+
+:::caution[Tách biệt quyền TẠO và DUYỆT chuyển lớp]
+Tạo yêu cầu dùng `enrollments:create` (gồm cả `SALES_CSM`). Duyệt/từ chối dùng `enrollments:transfer` (chỉ `SUPER_ADMIN` + `CENTER_MANAGER`). Không phải cùng 1 quyền.
+:::
+
+### 4.8 Cơ sở, Phòng học, Lịch nghỉ
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createCenter / updateCenter / deleteCenter` | `centers:edit` (SUPER_ADMIN) | CRUD cơ sở |
+| `toggleCenterActive(id, newValue)` | `centers:edit` | Bật/tắt cơ sở |
+| `createRoom / updateRoom / deleteRoom` | `rooms:edit` (SUPER_ADMIN + CENTER_MANAGER) | CRUD phòng học |
+| `createHoliday / updateHoliday / deleteHoliday` | `holidays:edit` (SUPER_ADMIN + CENTER_MANAGER) | CRUD ngày nghỉ |
+
+## 5. Luồng điểm danh (`markAttendance`)
+
+```mermaid
+sequenceDiagram
+    actor GV as GV / Quản lý
+    participant UI as attendance-grid.tsx
+    participant A as markAttendance (Server Action)
+    participant DB as PostgreSQL
+    participant MU as lib/makeup/service
+    participant Risk as lib/risk/service
+    participant Notify as lib/notify/attendance
+
+    GV->>UI: Chọn trạng thái từng HS (PRESENT/ABSENT/LATE/EXCUSED)
+    GV->>UI: Nhấn "Lưu điểm danh"
+    UI->>A: markAttendance(sessionId, records[])
+    A->>A: requireTeacherOrAdmin() — auth()
+    A->>A: assertCanManageSession() — canManageClass(actor, classId, centerId)
+    A->>DB: $transaction — db.attendance.upsert (mỗi HV)
+    Note over DB: unique key sessionId_studentId<br/>Hiện có → update, chưa có → create
+    DB-->>A: ok
+    A->>MU: createMakeupNeed() — mỗi record có makeupStatus=NEEDS_MAKEUP
+    MU->>DB: MakeupNeed.create {status: PENDING, missedSessionId}
+    A->>Risk: evaluateAbsenceRisk(studentId, classId) — mỗi HV vắng
+    A->>Notify: notifyAttendanceForSession(sessionId) — best-effort (email/Zalo PH)
+    A-->>UI: { saved: N }
+    UI->>UI: revalidate /attendance + /hoc-bu
+```
+
+**Quy tắc `makeupStatus`:**
+- `status = PRESENT | LATE` → `makeupStatus` luôn reset về `NONE`, `absenceReason = null`.
+- `status = ABSENT | EXCUSED` → nhận giá trị `makeupStatus` từ form (default `NONE`); `NEEDS_MAKEUP` tự tạo `MakeupNeed`.
+- Lưu mỗi batch trong 1 `$transaction` (atomicity: lỗi giữa chừng roll back toàn bộ).
+
+**Checklist hoàn tất buổi (LMS-3) — 7 hạng mục trên `ClassSession`:**
+
+| Field | Nghĩa |
+|---|---|
+| `ckClean` | Vệ sinh phòng học |
+| `ckEquipment` | Kiểm tra thiết bị |
+| `ckKit` | Kiểm tra kit/học cụ |
+| `ckLessonConfirmed` | Xác nhận nội dung bài học |
+| `ckMedia` | Ảnh lớp học đã tải |
+| `ckHomework` | Đã giao bài tập |
+| `ckIncident` | Báo cáo sự cố (nếu có `incidentNote`) |
+
+2 hạng mục **tự suy** (không nhập tay): `ckAttendance` (đã lưu điểm danh), `ckFeedback` (đã có phản hồi `StudentSessionFeedback`).
+
+## 6. Đào sâu: Học bù liên cơ sở (`hoc-bu/`)
+
+Học bù cho phép HV học lại một buổi đã vắng tại **bất kỳ cơ sở** nào (không bị giới hạn cơ sở gốc), thực hiện qua `lib/makeup/service`.
+
+**Vòng đời `MakeupNeed.status`:**
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: markAttendance (makeupStatus=NEEDS_MAKEUP)
+    PENDING --> SCHEDULED: scheduleMakeupAction\n(chọn buổi học bù bất kỳ cơ sở)
+    SCHEDULED --> COMPLETED: completeMakeupAction
+    PENDING --> CANCELLED: cancelMakeupAction
+    SCHEDULED --> CANCELLED: cancelMakeupAction
+    COMPLETED --> [*]
+    CANCELLED --> [*]
+```
+
+**Luồng `scheduleMakeupAction` (trích `hoc-bu/_actions.ts`):**
+
+```ts
+export async function scheduleMakeupAction(
+  makeupNeedId: string,
+  makeupSessionId: string,
+): Promise<Result> {
+  const g = await gate(); // gate = parent-requests:manage
+  if (!g.ok) return g;
+  const actor = await resolveActor(g.session.user.id);
+  const { actorName } = getAuditActor(g.session);
+  const res = await scheduleMakeup({
+    makeupNeedId,
+    makeupSessionId,
+    scheduledById: g.session.user.id,
+    scheduledByName: actorName,
+    actor,  // actor truyền sang service để kiểm tra scope + ghi audit
+  });
+  if (res.ok) revalidatePath("/hoc-bu");
+  return res;
+}
+```
+
+Service `lib/makeup/service.suggestMakeupSessions` tìm các `ClassSession` có cùng `lessonId` (cùng nội dung bài), trạng thái `SCHEDULED`, còn chỗ — **không lọc theo centerId** (đây là điểm "liên cơ sở").
+
+## 7. Đào sâu: Chuyển lớp/cơ sở (`chuyen-lop/`)
+
+**Vòng đời `StudentTransferRequest.status`:**
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: createTransferRequestAction\n(enrollments:create — gồm SALES_CSM)
+    PENDING --> APPROVED: approveTransferAction\n(enrollments:transfer — SM/CM)
+    PENDING --> WAITLISTED: createTransferRequestAction\n(lớp đích đã đủ HS)
+    WAITLISTED --> APPROVED: approveTransferAction
+    PENDING --> REJECTED: rejectTransferAction
+    WAITLISTED --> REJECTED: rejectTransferAction
+    PENDING --> CANCELLED: tự hủy
+    APPROVED --> [*]
+    REJECTED --> [*]
+    CANCELLED --> [*]
+```
+
+**Luồng `approveTransferAction` (trích `chuyen-lop/_actions.ts`):**
+
+```ts
+export async function approveTransferAction(
+  requestId: string,
+  note?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const session = await auth();
+  if (!session?.user) return { ok: false, error: "Chưa đăng nhập" };
+  // Chỉ SUPER_ADMIN / CENTER_MANAGER mới được duyệt (enrollments:transfer).
+  if (!can(session.user, "enrollments:transfer")) return { ok: false, error: "Không có quyền" };
+
+  const auditActor = getAuditActor(session);
+  const res = await approveTransfer(requestId, session.user.id, note ?? null, {
+    actor: { id: auditActor.actorId, name: auditActor.actorName },
+    reason: note ?? undefined,
+  });
+  if (!res.ok) return res;
+
+  // Ghi logStudentAudit với changedFields: ["transfer"]
+  await logStudentAudit({
+    studentId: req.studentId,
+    action: "UPDATE",
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    changedFields: ["transfer"],
+    newValues: { toClassId: req.toClassId, toCenterId: req.toCenterId },
+    reason: "Duyệt chuyển lớp/cơ sở",
+  });
+
+  revalidatePath("/admin/chuyen-lop");
+  return { ok: true };
+}
+```
+
+Logic thực tế (`lib/transfer/service.approveTransfer`) chạy trong `db.$transaction`: cập nhật `Enrollment` gốc (`status → TRANSFERRED`, ghi `transferredToId`), tạo `Enrollment` mới tại lớp đích (`status = STUDYING`), đóng `StudentTransferRequest`.
+
+## 8. Phê duyệt lớp — đào sâu `cancelClassAction`
+
+Hủy lớp là transition nguy hiểm nhất, chạy **cascade toàn bộ trong 1 transaction**:
+
+```ts
+export async function cancelClassAction(classId: string, reason: string) {
+  // Gate: classes:delete. reason bắt buộc.
+  await db.$transaction(async (tx) => {
+    // 1. Đổi Class.status → CANCELLED
+    await tx.class.update({ where: { id: classId }, data: { status: "CANCELLED" } });
+
+    // 2. Mỗi enrollment PENDING/CONFIRMED/STUDYING/PAUSED → WITHDREW + EnrollmentAuditLog
+    for (const enr of enrollments) {
+      await tx.enrollment.update({ where: { id: enr.id }, data: { status: "WITHDREW" } });
+      await tx.enrollmentAuditLog.create({ data: { enrollmentId: enr.id,
+        fromStatus: enr.status, toStatus: "WITHDREW", reason: `Hủy lớp: ${r}` } });
+    }
+
+    // 3. Hủy mọi buổi SCHEDULED/IN_PROGRESS (giữ nguyên buổi COMPLETED)
+    await tx.classSession.updateMany({
+      where: { classId, status: { in: ["SCHEDULED", "IN_PROGRESS"] } },
+      data: { status: "CANCELLED" },
+    });
+
+    await logClassAudit({ classId, action: "UPDATE", ... });
+  });
+  // Ngoài transaction (best-effort): gợi ý hoàn tiền + email PH
+  for (const enr of enrollments) {
+    await suggestEnrollmentRefund(enr.id);
+    sendEmailForTrigger({ trigger: "WITHDRAWAL_NOTICE", ... });
+  }
+}
+```
+
+## 9. Hạ tầng xếp lịch: Centers · Rooms · Holidays
+
+Ba module này là **dữ liệu nền** cho bộ sinh buổi học (`lib/classes/schedule.ts`):
+
+**Cơ sở (`Center`):** `code`, `name`, `slug` (unique), `isActive`, `allowedRadiusMeters` (điểm danh GPS trong bán kính này). `orgUnitId` liên kết với OrgUnit tree (A0). `toggleCenterActive` bật/tắt toàn bộ hoạt động tuyển sinh.
+
+**Phòng học (`Room`):** `name`, `code` (unique trong cơ sở — `[centerId, code]`), `capacity`, `equipment: String[]`, `status: RoomStatus`. Được picker chọn lúc tạo lớp và điều chỉnh theo từng buổi (`adjustSessionAction`).
+
+**Lịch nghỉ (`Holiday`):** `date`, `endDate?`, `centerId?` (null = nghỉ toàn hệ thống), `type: HolidayType`. Hàm `expandHolidaySet(centerId)` trong `lib/classes/schedule` load tất cả holiday áp dụng cho cơ sở rồi loại trừ khỏi lịch khi `generateSessionsAction` sinh buổi.
+
+**Luồng sinh buổi:**
+
+```mermaid
+flowchart LR
+    A[createClass] --> B[generateSessionsAction]
+    B --> C[computeSessionDates\nlib/classes/schedule]
+    C --> D{loop qua scheduleDays\ntrong startDate..endDate}
+    D -->|ngày này trong expandHolidaySet?| E[bỏ qua]
+    D -->|ngày hợp lệ| F[tạo ClassSession\nstatus=SCHEDULED]
+    F --> G[revalidatePath /sessions]
+```
+
+## 10. UI Components
+
+### `classes/_components/`
+`class-form.tsx` · `class-delete-button.tsx` (confirm 2-click) · `class-approval-actions.tsx` · `class-curriculum.tsx` · `class-reschedule.tsx` · `class-sessions-manage.tsx` · `generate-reports-button.tsx` · `complete-session.tsx` · `give-homework.tsx` · `assign-students.tsx`
+
+### `class-groups/_components/`
+`class-group-form.tsx` · `delete-group-button.tsx` · `group-enroll-panel.tsx` · `group-members.tsx`
+
+### `sessions/_components/`
+`session-form.tsx` · `session-filters.tsx` · `session-list-row.tsx` · `session-checklist.tsx` · `session-feedback-editor.tsx`
+
+### `attendance/_components/`
+`attendance-grid.tsx` — grid điểm danh toàn lớp, gọi `markAttendance` trong `useTransition`
+
+### `hoc-bu/_components/`
+`makeup-row.tsx` — hiển thị 1 nhu cầu học bù + picker buổi học bù + nút xếp/hoàn tất/hủy
+
+### `chuyen-lop/_components/`
+`transfer-form.tsx` · `request-actions.tsx` — form tạo yêu cầu + nút duyệt/từ chối
+
+### `centers/_components/`
+`center-form.tsx` · `center-list-row.tsx`
+
+### `rooms/_components/`
+`room-form.tsx` · `delete-button.tsx` · `status-badge.tsx`
+
+### `holidays/_components/`
+`holiday-form.tsx` · `delete-button.tsx` · `helpers.tsx`
+
+## 11. Matrix quyền tổng hợp
+
+| Quyền | SUPER\_ADMIN | CENTER\_MANAGER | SALES\_CSM | TEACHER | ACCOUNTANT | HR | MARKETING |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `classes:view-all` | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| `classes:view-own` | — | — | — | ✓ | — | — | — |
+| `classes:create` | ✓ | ✓ | — | — | — | — | — |
+| `classes:edit` | ✓ | ✓ | — | — | — | — | — |
+| `classes:delete` | ✓ | — | — | — | — | — | — |
+| `class_group:view-all` | ✓ | ✓ | — | — | — | — | — |
+| `class_group:create/edit` | ✓ | ✓ | — | — | — | — | — |
+| `sessions:view` | ✓ | ✓ | ✓ | ✓ | — | — | — |
+| `sessions:create/edit` | ✓ | ✓ | — | ✓ | — | — | — |
+| `attendance:view` | ✓ | ✓ | ✓ | ✓ | — | — | — |
+| `attendance:mark` | ✓ | ✓ | — | ✓ | — | — | — |
+| `parent-requests:manage` | ✓ | ✓ | ✓ | — | — | — | — |
+| `enrollments:transfer` | ✓ | ✓ | — | — | — | — | — |
+| `centers:view` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `centers:edit` | ✓ | — | — | — | — | — | — |
+| `rooms:view` | ✓ | ✓ | ✓ | ✓ | — | — | — |
+| `rooms:edit` | ✓ | ✓ | — | — | — | — | — |
+| `holidays:view` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `holidays:edit` | ✓ | ✓ | — | — | — | — | — |
+
+:::note[Scope cơ sở trong điểm danh]
+`markAttendance` và `deleteAttendance` không chỉ kiểm tra role — còn dùng `canManageClass(actor, classId, centerId)` từ `lib/auth/lms-scope` để đảm bảo GV/CM chỉ điểm danh lớp của mình / cơ sở mình (scopedDb pattern).
+:::

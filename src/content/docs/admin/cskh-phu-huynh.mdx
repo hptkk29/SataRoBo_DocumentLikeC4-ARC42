@@ -1,0 +1,396 @@
+---
+title: "CMS chi tiết — CSKH & Phụ huynh"
+description: Toàn bộ vòng đời yêu cầu phụ huynh, thông báo, cảnh báo rủi ro và chăm sóc học viên trong Admin CMS — đọc thẳng từ actions.ts và schema.prisma.
+sidebar:
+  order: 6
+---
+
+> Khu vực **CSKH & Phụ huynh** gồm 6 module: Yêu cầu phụ huynh · Đánh giá PH / Khảo sát NPS · Đánh giá & Khảo sát (form builder, flag `EVAL_V2_ENABLED`) · Thông báo phụ huynh · Cảnh báo rủi ro · Chăm sóc học viên. Phụ huynh tạo yêu cầu từ [Portal phụ huynh](/portal/tong-quan/).
+
+## Vị trí code
+
+| Module | Route admin | Thư mục nguồn |
+|---|---|---|
+| Yêu cầu phụ huynh | `/admin/parent-requests` | `app/(admin)/admin/parent-requests/` |
+| Báo vắng (redirect) | `/admin/parent-requests/bao-vang` | `app/(admin)/admin/parent-requests/bao-vang/` |
+| Đánh giá PH | `/admin/parent-feedback` | `app/(admin)/admin/parent-feedback/` |
+| Khảo sát NPS | `/admin/khao-sat` | `app/(admin)/admin/khao-sat/` |
+| Đánh giá & Khảo sát (v2) | `/admin/evaluations` | `app/(admin)/admin/evaluations/` |
+| Thông báo phụ huynh | `/admin/notifications` | `app/(admin)/admin/notifications/` |
+| Cảnh báo rủi ro | `/admin/canh-bao-rui-ro` | `app/(admin)/admin/canh-bao-rui-ro/` |
+| Chăm sóc học viên | `/admin/cham-soc-hv` | `app/(admin)/admin/cham-soc-hv/` |
+
+---
+
+## 1. Yêu cầu phụ huynh
+
+### 1.1 Enum trạng thái & loại yêu cầu
+
+**`ParentRequestStatus`** (`prisma/schema.prisma` dòng 3568):
+
+```
+PENDING    → Chờ xử lý (mặc định)
+APPROVED   → Đã duyệt
+REJECTED   → Từ chối
+CANCELLED  → Đã huỷ
+```
+
+**`ParentRequestType`** (7 giá trị):
+
+```
+ABSENCE        → Báo vắng
+MAKEUP         → Xin học bù
+TRANSFER_CLASS → Chuyển lớp
+TRANSFER_CENTER→ Chuyển cơ sở
+RESERVE        → Bảo lưu
+CONSENT_CHANGE → Đổi đồng ý dùng ảnh (R7-05 AC5)
+OTHER          → Khác
+```
+
+### 1.2 Vòng đời yêu cầu phụ huynh
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : PH tạo từ portal/yêu-cầu
+    PENDING --> APPROVED : handleParentRequest(APPROVED)\nresolveAbsence(MAKEUP\|ABSENT)
+    PENDING --> REJECTED : handleParentRequest(REJECTED)
+    PENDING --> CANCELLED : PH huỷ từ portal
+    APPROVED --> [*]
+    REJECTED --> [*]
+    CANCELLED --> [*]
+
+    note right of PENDING
+        Badge "GẤP" hiện khi
+        type=ABSENCE + urgency=URGENT
+        (ngưỡng cấu hình qua setting
+        student.absenceUrgentThresholdDays)
+    end note
+```
+
+Yêu cầu `ABSENCE` có thêm luồng riêng qua `resolveAbsence` — xem mục 1.4.
+
+### 1.3 Action surface
+
+Tất cả `"use server"` trong `parent-requests/actions.ts`. `bao-vang/_actions.ts` re-export `resolveAbsence` (không có logic riêng).
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `handleParentRequest(input)` | `parent-requests:manage` | Duyệt (`APPROVED`) hoặc từ chối (`REJECTED`) mọi loại yêu cầu, ghi `handledById/Name/At` |
+| `resolveAbsence(input)` | `parent-requests:manage` | Xử lý chuyên biệt ABSENCE: tạo/cập nhật `Attendance` + tùy chọn `MakeupNeed`, duyệt yêu cầu |
+
+**Vai trò được phép** (`lib/auth/permissions.ts`): `SUPER_ADMIN`, `CENTER_MANAGER`, `SALES_CSM`.
+
+> **Nguyên tắc thiết kế:** Admin **không** tự động thực thi nghiệp vụ phức tạp (chuyển lớp, bảo lưu…) — staff xử lý thủ công ở module tương ứng rồi đánh dấu `APPROVED`. Ngoại lệ duy nhất: `resolveAbsence` tự động ghi `Attendance` + `MakeupNeed`.
+
+### 1.4 Đào sâu: `resolveAbsence` — luồng xử lý báo vắng
+
+```ts
+// parent-requests/actions.ts — rút gọn
+export async function resolveAbsence(input: {
+  requestId: string;
+  action: "MAKEUP" | "ABSENT";
+  excused?: boolean;   // ABSENT có phép (true) hay vắng không phép (false)
+  response?: string | null;
+}): Promise<{ ok: boolean; error?: string }> {
+  // 1. Auth + quyền
+  const session = await auth();
+  if (!can(session.user, "parent-requests:manage"))
+    return { ok: false, error: "Không có quyền" };
+
+  // 2. Guard: phải là ABSENCE + PENDING + có sessionId
+  const req = await db.parentRequest.findUnique({ ... });
+  if (req.type !== "ABSENCE") return { ok: false, error: "Không phải yêu cầu báo vắng" };
+  if (req.status !== "PENDING") return { ok: false, error: "Yêu cầu đã được xử lý" };
+  if (!req.sessionId)
+    return { ok: false, error: "Yêu cầu không gắn buổi học cụ thể — xử lý thủ công" };
+
+  // 3. Tính status + makeupStatus
+  const status      = input.action === "MAKEUP" ? "EXCUSED"
+                    : input.excused ? "EXCUSED" : "ABSENT";
+  const makeupStatus = input.action === "MAKEUP" ? "NEEDS_MAKEUP" : "NONE";
+
+  // 4. Transaction: upsert Attendance + APPROVED ParentRequest
+  await db.$transaction([
+    db.attendance.upsert({
+      where: { sessionId_studentId: { sessionId: req.sessionId, studentId: req.studentId } },
+      create: { sessionId: req.sessionId, studentId: req.studentId, status, makeupStatus, absenceReason },
+      update: { status, makeupStatus, absenceReason },
+    }),
+    db.parentRequest.update({
+      where: { id: req.id },
+      data: { status: "APPROVED", handledById: actorId, handledByName: actorName, handledAt: new Date() },
+    }),
+  ]);
+
+  // 5. Nếu "Xếp học bù" → tạo MakeupNeed ngoài transaction (non-atomic, idempotent)
+  if (input.action === "MAKEUP") {
+    await createMakeupNeed({ studentId: req.studentId, missedSessionId: req.sessionId, ... }).catch(() => {});
+  }
+
+  // 6. Revalidate 5 path
+  revalidatePath("/parent-requests/bao-vang");
+  revalidatePath("/parent-requests");
+  revalidatePath("/attendance");
+  revalidatePath("/hoc-bu");
+  revalidatePath("/portal/yeu-cau");
+  return { ok: true };
+}
+```
+
+**Bảng quyết định trạng thái Attendance:**
+
+| Lựa chọn admin | `Attendance.status` | `makeupStatus` | `MakeupNeed` |
+|---|---|---|---|
+| Xếp học bù | `EXCUSED` | `NEEDS_MAKEUP` | Tạo mới (PENDING) |
+| Đánh vắng có phép | `EXCUSED` | `NONE` | Không tạo |
+| Đánh vắng không phép | `ABSENT` | `NONE` | Không tạo |
+
+### 1.5 UI components
+
+| File | Mô tả |
+|---|---|
+| `_components/request-row.tsx` | Hàng yêu cầu trong danh sách — phân nhánh luồng xử lý chung vs. báo vắng |
+| `bao-vang/_components/absence-row.tsx` | Component hàng báo vắng (trang `/bao-vang` nay redirect về `?type=ABSENCE`) |
+
+---
+
+## 2. Đánh giá PH / Khảo sát NPS
+
+### 2.1 Đánh giá phụ huynh (`parent-feedback`)
+
+Model `ParentFeedback` (`schema.prisma` dòng 3600) — không có enum trạng thái riêng; sử dụng field `adminResponse` + `respondedAt` để biết đã phản hồi hay chưa.
+
+| Field | Kiểu | Ghi chú |
+|---|---|---|
+| `rating` | `Int` | 1–5 sao |
+| `content` | `Text` | Nội dung PH |
+| `adminResponse` | `Text?` | Phản hồi từ admin (tuỳ chọn) |
+| `respondedById` | `String?` | ID người phản hồi |
+| `respondedAt` | `DateTime?` | Thời điểm phản hồi |
+
+**Action:**
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `respondToFeedback(input)` | `parent-feedback:view` | Ghi `adminResponse`, `respondedById`, `respondedAt` vào `parentFeedback` |
+
+**Schema Zod** (`parent-feedback/_actions.ts`):
+- `id`: string min 1
+- `response`: string 1–2000 ký tự (bắt buộc)
+
+**UI component:** `_components/feedback-reply.tsx`
+
+### 2.2 Khảo sát NPS (`khao-sat`)
+
+Model `Survey` + `SurveyQuestion` + `SurveyResponse`.
+
+**Enum `SurveyMilestone`** (6 giá trị):
+
+```
+AFTER_TRIAL        → Sau buổi học thử
+AFTER_3_SESSIONS   → Sau 3 buổi đầu
+MID_COURSE         → Giữa khoá
+END_COURSE         → Cuối khoá
+AFTER_COMPLAINT    → Sau khiếu nại
+GENERAL            → Chung (mặc định)
+```
+
+**Enum `SurveyQuestionType`:**
+```
+NPS    → Thang điểm 0–10
+RATING → Thang điểm 1–5
+TEXT   → Nhập văn bản
+```
+
+Câu hỏi NPS mặc định khi tạo Survey: `"Anh/chị có sẵn sàng giới thiệu Sata Robo cho phụ huynh khác?"`
+
+**Actions** (`khao-sat/_actions.ts`):
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createSurvey(input)` | `parent-feedback:view` | Tạo `Survey` + câu NPS mặc định; gate thêm `isEvalV2Enabled()` |
+| `toggleSurvey(id)` | `parent-feedback:view` | Bật/tắt `isActive` khảo sát |
+
+**UI component:** `_components/survey-admin.tsx`
+
+---
+
+## 3. Đánh giá & Khảo sát — Form Builder (`evaluations`)
+
+:::caution[Feature flag bắt buộc]
+Toàn bộ module này bị kiểm soát bởi `isEvalV2Enabled()` (`lib/flags.ts`): `process.env.EVAL_V2_ENABLED === "true"`. Mặc định **OFF**. Khi OFF: menu ẩn, trang redirect, luồng submit Portal bị chặn.
+:::
+
+### 3.1 Mô hình dữ liệu
+
+**Enum `EvalScope`**: `TEACHER_EVAL` (đánh giá giáo viên) · `CENTER_SURVEY` (khảo sát cơ sở)
+
+**Enum `EvalFormStatus`**: `DRAFT` · `ACTIVE` · `ARCHIVED`
+
+**Enum `EvaluationRoundStatus`**: `DRAFT` · `OPEN` · `CLOSED`
+
+**Enum `EvalQuestionType`**:
+
+```
+STAR_RATING → Chấm sao (1–5)
+RADIO       → Một lựa chọn
+CHECKBOX    → Nhiều lựa chọn
+TEXTBOX     → Nhập văn bản
+```
+
+Quan hệ: `EvalForm` → `EvalQuestion[]` → `EvaluationRound[]` → `EvalResponse[]` → `EvalAnswer[]`.
+
+### 3.2 Action surface
+
+Tất cả `"use server"` trong `evaluations/_actions.ts`. Quyền: `evaluations:manage` (tạo/sửa), `evaluations:view-detail` (xem phản hồi có tên), `evaluations:view-aggregate` (xem tổng hợp).
+
+| Action | Tác dụng |
+|---|---|
+| `createFormAction(input)` | Tạo `EvalForm` (DRAFT), ghi audit |
+| `updateQuestionsAction(formId, questions)` | Thay toàn bộ câu hỏi — **bị chặn** nếu form đã có phản hồi (AC2 edit-lock) |
+| `setFormStatusAction(formId, status)` | Chuyển form sang `DRAFT \| ACTIVE \| ARCHIVED`, ghi audit |
+| `cloneFormAction(formId)` | Nhân bản form (DRAFT mới), ghi audit + reason |
+| `createRoundAction(input)` | Tạo đợt đánh giá (`EvaluationRound`), ghi audit |
+| `setRoundStatusAction(roundId, status)` | Chuyển đợt sang `DRAFT \| OPEN \| CLOSED`, ghi audit |
+
+**Edit-lock (AC2):** khi form đã có phản hồi, `updateQuestionsAction` trả `{ ok: false, error: "..." }`. Phải clone form ra bản DRAFT mới để chỉnh câu hỏi.
+
+### 3.3 UI components
+
+| File | Mô tả |
+|---|---|
+| `_components/forms-manager.tsx` | Quản lý danh sách form |
+| `_components/question-builder.tsx` | Xây dựng câu hỏi (4 loại) |
+| `_components/rounds-manager.tsx` | Quản lý đợt đánh giá |
+| `[id]/_edit.tsx` | Trang sửa form |
+| `results/[roundId]/page.tsx` | Kết quả đợt đánh giá |
+
+---
+
+## 4. Thông báo phụ huynh (`notifications`)
+
+### 4.1 Enum `NotificationAudience`
+
+```
+ALL_PARENTS → Tất cả phụ huynh
+CENTER      → Theo cơ sở (yêu cầu centerId)
+CLASS       → Theo lớp (yêu cầu classId)
+STUDENT     → Theo học viên cụ thể (yêu cầu studentId)
+```
+
+Model `Notification` có `dedupeKey` (unique) dành cho thông báo sinh từ `DomainEvent` — thông báo thủ công để `null`.
+
+### 4.2 Action surface
+
+Tất cả `"use server"` trong `notifications/actions.ts`. Quyền: `notifications:manage`.
+
+| Action | Tác dụng |
+|---|---|
+| `createNotification(input)` | Tạo thông báo; gán `centerId/classId/studentId` tuỳ `audience`; `isPublished` mặc định `true` |
+| `toggleNotificationPublish(id)` | Đảo trạng thái `isPublished`; ghi `publishedAt` khi publish |
+| `deleteNotification(id)` | Xóa cứng (không soft-delete) |
+
+**Validation `createNotification`:**
+- `title`: 3–200 ký tự
+- `body`: 5–5000 ký tự
+- `audience`: enum `NotificationAudience`
+- Nếu `audience === "CENTER"` → `centerId` bắt buộc; `"CLASS"` → `classId` bắt buộc; `"STUDENT"` → `studentId` bắt buộc
+
+**UI component:** `_components/notifications-client.tsx`
+
+**Dữ liệu trang** (`page.tsx`): 100 thông báo mới nhất + danh sách cơ sở (active) + lớp (≤200) + học viên có PH liên kết (≤500).
+
+---
+
+## 5. Cảnh báo rủi ro (`canh-bao-rui-ro`)
+
+### 5.1 Enum và tiêu chí rule-based
+
+**Enum `RiskAlertType`** (6 loại):
+
+| Giá trị | Nhãn hiển thị | Tiêu chí |
+|---|---|---|
+| `CONSECUTIVE_ABSENCE` | Nghỉ 2 buổi liên tiếp | Hệ thống phát hiện 2 buổi ABSENT liên tiếp |
+| `HIGH_ABSENCE` | Nghỉ vượt ngưỡng | Số buổi vắng vượt ngưỡng cấu hình |
+| `MISSED_SUBMISSIONS` | Không nộp bài nhiều lần | Không nộp bài kiểm tra nhiều lần liên tiếp |
+| `NEEDS_SUPPORT` | GV đánh dấu cần hỗ trợ | GV gắn cờ hỗ trợ nhiều lần |
+| `NEARING_END_NO_RENEWAL` | Sắp hết khoá chưa tái đăng ký | N buổi cuối khoá, chưa có Enrollment mới |
+| `OVERDUE_PAYMENT` | Công nợ quá hạn | Invoice quá hạn thanh toán |
+
+**Enum `RiskSeverity`**: `LOW` · `MEDIUM` (mặc định) · `HIGH`
+
+**Enum `RiskStatus`**: `OPEN` (mặc định) · `RESOLVED` · `ESCALATED`
+
+**Ràng buộc idempotent:** 1 alert `OPEN` / (loại, học viên). Tạo lại sau khi resolve cần logic app (không có unique constraint DB).
+
+### 5.2 Action surface
+
+`"use server"` trong `canh-bao-rui-ro/_actions.ts`. Gate chung (`gate()` internal): quyền `students:view-all`.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `resolveRiskAlert(id)` | `students:view-all` | Đánh dấu `RESOLVED`, ghi `resolvedById/At` |
+| `escalateRiskAlert(id)` | `students:view-all` | Chuyển sang `ESCALATED` + ép `severity = HIGH` |
+| `completeCareTask(id)` | `students:view-all` | Hoàn tất `StudentCareTask`; nếu task có `riskAlertId` và alert đang `OPEN` → **tự động RESOLVED** |
+
+**Phân quyền xem trang:**
+- `SUPER_ADMIN`: xem tất cả alert `OPEN + ESCALATED`
+- `CENTER_MANAGER`: chỉ alert thuộc `centerId` của mình
+- Sắp xếp: `severity DESC, createdAt ASC`; giới hạn 200 dòng
+
+**UI component:** `_components/alert-actions.tsx` — `ResolveButtons` (2 nút: "Đã xử lý" / "Chuyển cấp") + `CompleteCareButton` ("Hoàn tất").
+
+---
+
+## 6. Chăm sóc học viên (`cham-soc-hv`)
+
+### 6.1 Mô hình dữ liệu
+
+Model `StudentCareTask` (`schema.prisma`):
+
+| Field | Kiểu | Ghi chú |
+|---|---|---|
+| `assignedToId` | `String?` | FK → User (SALES_CSM phụ trách) |
+| `riskAlertId` | `String?` | FK → StudentRiskAlert (có thể null) |
+| `title` | `String` | Tiêu đề nhiệm vụ |
+| `dueAt` | `DateTime` | Hạn hoàn thành |
+| `status` | `CareTaskStatus` | `OPEN \| DONE \| CANCELLED` |
+| `completedAt` | `DateTime?` | Thời điểm hoàn thành |
+
+**Enum `CareTaskStatus`**: `OPEN` · `DONE` · `CANCELLED`
+
+### 6.2 Phân quyền & hiển thị
+
+Trang `/cham-soc-hv` yêu cầu `students:view-all` **hoặc** role `SALES_CSM`.
+
+| Role | Thấy task nào |
+|---|---|
+| `SUPER_ADMIN` | Tất cả task `OPEN` |
+| `CENTER_MANAGER` | Task `OPEN` thuộc `centerId` của mình |
+| `SALES_CSM` | Chỉ task `OPEN` được gán cho bản thân (`assignedToId`) |
+
+Task có `dueAt < now()` hiển thị cảnh báo "quá hạn". Danh sách sắp xếp `dueAt ASC`, giới hạn 200 dòng.
+
+Action hoàn tất task: `completeCareTask(id)` — xem mục 5.2 (dùng chung `_actions.ts` với cảnh báo rủi ro).
+
+---
+
+## 7. Tóm tắt quyền toàn khu vực
+
+| Module | Quyền yêu cầu | Vai trò |
+|---|---|---|
+| Yêu cầu PH | `parent-requests:manage` | SUPER_ADMIN, CENTER_MANAGER, SALES_CSM |
+| Đánh giá PH + Khảo sát NPS | `parent-feedback:view` | Tất cả admin |
+| Evaluations (form builder) | `evaluations:manage` / `evaluations:view-detail` / `evaluations:view-aggregate` | Theo cấu hình |
+| Thông báo | `notifications:manage` | Theo cấu hình |
+| Cảnh báo rủi ro | `students:view-all` | SUPER_ADMIN, CENTER_MANAGER |
+| Chăm sóc HV | `students:view-all` **hoặc** role SALES_CSM | SUPER_ADMIN, CENTER_MANAGER, SALES_CSM |
+
+---
+
+## 8. Liên kết liên module
+
+- **Portal phụ huynh** tạo yêu cầu tại `/portal/yeu-cau` → hiển thị trong `/admin/parent-requests`. Xem [Tổng quan Portal](/portal/tong-quan/).
+- Giải quyết báo vắng tự động cập nhật bảng `Attendance` và `MakeupNeed` → phản ánh tại `/admin/hoc-bu`.
+- Hoàn tất `StudentCareTask` liên kết tự động đóng `StudentRiskAlert` → dashboard `/admin/canh-bao-rui-ro` cập nhật ngay.
+- Thông báo sinh từ `DomainEvent` (R7-17) dùng `dedupeKey` unique để tránh trùng lặp.

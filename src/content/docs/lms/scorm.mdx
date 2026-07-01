@@ -1,0 +1,421 @@
+---
+title: "LMS chi tiết — SCORM Runtime & Ingest"
+description: Đào sâu subsystem SCORM của LMS Sata Robo — pipeline ingest (upload→giải nén→manifest→publish), cơ chế launch ticket HMAC, runtime API bridge (SCORM 1.2/2004), asset resolver, và kiểm soát truy cập — đọc thẳng từ code.
+sidebar:
+  order: 6
+---
+
+> Subsystem SCORM triển khai theo R7-11 (ingest) + R7-12 (player/runtime). Mọi mô tả lấy từ `lib/scorm/`, `lib/events/handlers/scorm-ingest.ts`, `app/api/scorm/`, `app/(admin)/admin/scorm/play/[id]/page.tsx`, và `components/admin/scorm-player.tsx`.
+
+## 1. Vị trí code
+
+| Nhóm | File / thư mục |
+|---|---|
+| Guard/validate zip (pure) | `lib/scorm/ingest.ts` |
+| Parser imsmanifest.xml (pure) | `lib/scorm/manifest.ts` |
+| Launch ticket HMAC | `lib/scorm/ticket.ts` |
+| Kiểm soát truy cập (pure) | `lib/scorm/access.ts` |
+| Pipeline giải nén (DomainEvent handler) | `lib/events/handlers/scorm-ingest.ts` |
+| API runtime ghi điểm/hoàn thành | `app/api/scorm/runtime/route.ts` |
+| API asset resolver (presigned R2) | `app/api/scorm/asset/[...path]/route.ts` |
+| Trang mở player (Server Component) | `app/(admin)/admin/scorm/play/[id]/page.tsx` |
+| Player client (iframe + watermark + runtime API) | `components/admin/scorm-player.tsx` |
+| Feature flag | `lib/flags.ts` → `isScormEnabled()` |
+| Schema Prisma | `ScormPackage`, `ScormAttempt`, `ScormAccessLog`, `ScormVersion`, `ScormPackageStatus` |
+
+---
+
+## 2. Kiến trúc tổng quan
+
+```mermaid
+flowchart TD
+    A["Admin upload .zip\n(presigned R2 PUT)"] --> B["ScormPackage\nstatus: UPLOADING"]
+    B --> C["DomainEvent\nscorm.uploaded"]
+    C --> D["onScormUploaded()\nlib/events/handlers/scorm-ingest.ts"]
+    D --> E["validateZipEntries()\n(traversal / ext / size)"]
+    E -->|Lỗi nội dung| F["status: FAILED\nerror = lý do VI"]
+    E -->|OK| G["parseManifest()\nimsmanifest.xml"]
+    G -->|Lỗi manifest| F
+    G -->|OK version + launchUrl| H["PutObject từng entry lên R2\nentryCursor flush mỗi 25 tệp"]
+    H --> I["status: TESTING\nscormVersion, launchUrl, fileCount, sizeBytes"]
+    I --> J["Đào tạo xem thử\n→ Publish"]
+    J --> K["status: PUBLISHED"]
+    K --> L["GV mở\n/admin/scorm/play/[id]?sessionId=..."]
+    L --> M["Server: canOpenScorm()\nsignScormTicket TTL 10p\nghi ScormAccessLog"]
+    M --> N["ScormPlayer (client)\niframe src=/api/scorm/asset/...?t=ticket"]
+    N --> O["window.API (1.2)\nwindow.API_1484_11 (2004)"]
+    O -->|LMSCommit / Terminate / pagehide| P["POST /api/scorm/runtime\nupsert ScormAttempt"]
+```
+
+---
+
+## 3. Pipeline ingest
+
+### 3.1 Tổng quan flow
+
+Vercel serverless không giữ tiến trình dài; ingest chạy qua **DomainEvent outbox** (dispatcher cron) và **resume được** nhờ `entryCursor`.
+
+```
+scorm.uploaded { packageId }
+  → onScormUploaded()
+      1. status PROCESSING (lock)
+      2. GetObject(uploadKey) ← R2 (throw → dispatcher retry)
+      3. JSZip.loadAsync → validateZipEntries (fail permanent nếu lỗi nội dung)
+      4. tìm imsmanifest.xml nông nhất
+      5. parseManifest → version + launchUrl
+      6. normalizeRootPrefix → strip thư mục gốc đơn
+      7. PutObject từng entry (skip i < entryCursor; flush mỗi 25)
+      8. update TESTING + scormVersion + launchUrl + fileCount + sizeBytes
+```
+
+### 3.2 `validateZipEntries()` — `lib/scorm/ingest.ts`
+
+Hàm pure kiểm tra danh sách `ZipEntry[]` trước khi giải nén lên R2 (chặn rác ghi lên storage).
+
+```ts
+export function validateZipEntries(
+  entries: ZipEntry[],
+  opts?: ValidateOptions,
+): ValidateResult {
+  const maxBytes = opts?.maxBytes ?? DEFAULT_MAX_BYTES;   // 200 MB
+  const maxEntries = opts?.maxEntries ?? DEFAULT_MAX_ENTRIES; // 2 000
+  const allowed = opts?.allowedExtensions ?? ALLOWED_EXTENSIONS;
+  // Thứ tự lỗi: số lượng → path traversal → extension → size
+  if (count > maxEntries) { return { ok: false, error: `...` } }
+  for (const e of entries) {
+    if (isUnsafePath(e.path)) { return { ok: false, error: `...` } }
+  }
+  for (const e of entries) {
+    const ext = extensionOf(e.path);
+    if (!ext || !allowed.has(ext)) { return { ok: false, error: `...` } }
+  }
+  if (totalBytes > maxBytes) { return { ok: false, error: `...` } }
+  return { ok: true, totalBytes, count };
+}
+```
+
+**`isUnsafePath`** chặn: path tuyệt đối POSIX (`/...`), ổ đĩa Windows (`C:...`), path traversal (`..` bất kỳ segment).
+
+**`ALLOWED_EXTENSIONS`** (whitelist cứng): `html htm js css png jpg jpeg gif svg webp mp3 mp4 webm ogg xml json woff woff2 ttf eot`.
+
+### 3.3 `normalizeRootPrefix()` + `resolveLaunchPath()`
+
+Nhiều tool đóng gói SCORM lồng tất cả vào 1 thư mục gốc (vd `package/index.html`). Hai helper strip prefix đó:
+
+```ts
+// Trả "package/" nếu MỌI path đều bắt đầu bằng "package/"; ngược lại trả "".
+export function normalizeRootPrefix(paths: string[]): string { ... }
+
+// Ghép launchUrl (tương đối) sau khi strip prefix; bỏ "./" và "/" đầu.
+export function resolveLaunchPath(launchUrl: string, rootPrefix: string): string { ... }
+```
+
+### 3.4 Resume qua `entryCursor`
+
+Mỗi lần flush ghi `entryCursor` + `sizeBytes` vào DB. Lần chạy tiếp theo (sau lỗi hạ tầng) bỏ qua `i < cursor` — ghi đè cùng R2 key vô hại. Flush mỗi `CURSOR_FLUSH = 25` entry.
+
+### 3.5 Phân loại lỗi
+
+| Loại lỗi | Xử lý |
+|---|---|
+| Hạ tầng (GetObject/PutObject thất bại) | `throw` → dispatcher retry |
+| Nội dung (zip hỏng / validate / manifest) | `fail()` → `status FAILED`, event DONE (không retry vô ích) |
+
+---
+
+## 4. Parser manifest — `lib/scorm/manifest.ts`
+
+Parser tay tối giản (regex) — không thêm dependency XML. Quy trình 4 bước:
+
+```
+1. <metadata>/<schemaversion> → detectVersion() → SCORM_12 / SCORM_2004
+2. <organizations default="id"> → findOrganizationBlock()
+3. <item identifierref="res1"> (document order đầu tiên) → firstItemRef()
+4. <resource identifier="res1" href="..."> → resourceHref() = launchUrl
+```
+
+```ts
+export function parseManifest(xml: string): ParsedManifest {
+  // 1. schemaversion
+  const schemaVersion = tagContent(xml, "schemaversion");
+  const version = detectVersion(schemaVersion);
+  // 2. organizations block
+  const orgsMatch = /<organizations\b([^>]*)>([\s\S]*?)<\/organizations>/i.exec(xml);
+  const defaultId = parseAttrs(orgsMatch[1]).default ?? null;
+  const orgInner = findOrganizationBlock(orgsMatch[2], defaultId);
+  // 3. item → identifierref
+  const ref = firstItemRef(orgInner);
+  // 4. resource → href
+  const href = resourceHref(xml, ref);
+  return { version, launchUrl: href };
+}
+```
+
+`detectVersion` nhận diện: chuỗi chứa `"1.2"` → `SCORM_12`; chứa `"2004"` hoặc `"cam 1.3"` → `SCORM_2004`.
+
+Namespace prefix tuỳ ý (`<imsmd:schemaversion>`) được xử lý qua regex `<(?:[\w.-]+:)?tag\b`.
+
+---
+
+## 5. Launch ticket HMAC — `lib/scorm/ticket.ts`
+
+### 5.1 Cơ chế
+
+Ticket thay thế session cookie cho asset resolver và runtime API. Lý do: iframe content gọi API mà không mang cookie trình duyệt chính — dùng token ngắn hạn tránh truy vấn DB mỗi request.
+
+```
+ticket = base64url(JSON(payload)) + "." + HMAC-SHA256("scorm:" + body, NEXTAUTH_SECRET)
+```
+
+**Payload:**
+
+```ts
+export type ScormTicketPayload = {
+  packageId: string;    // gói được phép truy cập
+  sessionId: string | null; // buổi GV mở (nếu có) — chỉ để truy vết
+  userId: string;       // user được cấp vé — so khớp session đăng nhập
+  exp: number;          // hết hạn (epoch ms)
+};
+```
+
+### 5.2 Ký vé
+
+```ts
+export function signScormTicket(
+  input: { packageId: string; sessionId: string | null; userId: string },
+  ttlSeconds = 600, // mặc định 10 phút
+): string {
+  const payload: ScormTicketPayload = {
+    ...input,
+    exp: Date.now() + ttlSeconds * 1000,
+  };
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${body}.${sign(body, secret())}`;
+}
+```
+
+### 5.3 Xác minh vé
+
+```ts
+export function verifyScormTicket(
+  token: string,
+  now = Date.now(),
+): { ok: boolean; payload?: ScormTicketPayload } {
+  const [body, sig] = token.split(".");
+  // Timing-safe compare — chống timing attack
+  const a = Buffer.from(sig);
+  const b = Buffer.from(sign(body, secret()));
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return { ok: false };
+  // Kiểm tra exp + trường bắt buộc
+  if (payload.exp < now) return { ok: false };
+  if (!payload.packageId || !payload.userId) return { ok: false };
+  return { ok: true, payload };
+}
+```
+
+### 5.4 Bảo mật
+
+- **Prefix `"scorm:"`** trong HMAC body — tách không gian khoá, tránh tái sử dụng secret giữa các loại token khác nhau trong cùng app.
+- **`timingSafeEqual`** (`node:crypto`) — ngăn timing attack.
+- **TTL 600s (10 phút)** — đủ cho 1 buổi học mở, hết hạn tự loại vé cũ.
+- **Không có JWT dependency** — dùng `node:crypto` thuần (cùng pattern `lib/attendance/qr-token.ts`).
+- Asset resolver (`/api/scorm/asset/`) còn kiểm tra thêm `session.user.id === v.payload.userId` — chặn chia sẻ link.
+
+---
+
+## 6. Runtime API bridge
+
+### 6.1 Kiến trúc sequence
+
+```mermaid
+sequenceDiagram
+    participant Page as ScormPlayPage (Server)
+    participant Player as ScormPlayer (Client)
+    participant IFrame as iframe (nội dung SCORM)
+    participant Runtime as POST /api/scorm/runtime
+    participant DB as ScormAttempt (DB)
+
+    Page->>Player: launchTicket + launchUrl
+    Player->>IFrame: src=/api/scorm/asset/...?t=ticket
+    IFrame->>Player: LMSInitialize("") / Initialize("")
+    Note over Player: window.API (1.2) / window.API_1484_11 (2004) mount
+    IFrame->>Player: LMSSetValue("cmi.core.score.raw", "85")
+    IFrame->>Player: LMSCommit("") / Commit("")
+    Player->>Runtime: POST {ticket, scoreRaw, lessonStatus, rawCmi, ...}
+    Runtime->>DB: upsert ScormAttempt (packageId+userId unique)
+    DB-->>Runtime: ok
+    Runtime-->>Player: {ok: true}
+    Note over Player: pagehide → commit() tự động
+```
+
+### 6.2 `window.API` (SCORM 1.2) và `window.API_1484_11` (SCORM 2004)
+
+`ScormPlayer` mount cả hai object trên `window` trong `useEffect`:
+
+```ts
+const api12 = {
+  LMSInitialize: () => "true",
+  LMSFinish:    () => (commit(), "true"),
+  LMSGetValue:  get,
+  LMSSetValue:  set,
+  LMSCommit:    () => (commit(), "true"),
+  LMSGetLastError:   () => "0",
+  LMSGetErrorString: () => "",
+  LMSGetDiagnostic:  () => "",
+};
+const api2004 = {
+  Initialize:  () => "true",
+  Terminate:   () => (commit(), "true"),
+  GetValue:    get,
+  SetValue:    set,
+  Commit:      () => (commit(), "true"),
+  GetLastError:   () => "0",
+  GetErrorString: () => "",
+  GetDiagnostic:  () => "",
+};
+window.API        = api12;
+window.API_1484_11 = api2004;
+```
+
+`commit()` được gọi tại: `LMSCommit` / `LMSFinish` (1.2) · `Commit` / `Terminate` (2004) · `pagehide` event.
+
+### 6.3 Payload `commit()` → `/api/scorm/runtime`
+
+```ts
+const payload = {
+  ticket: launchTicket,
+  scoreRaw:     numOf("cmi.core.score.raw", "cmi.score.raw"),
+  scoreMax:     numOf("cmi.core.score.max", "cmi.score.max"),
+  lessonStatus: cmi["cmi.core.lesson_status"] ?? cmi["cmi.success_status"] ?? null,
+  completion:   cmi["cmi.completion_status"] ?? null,
+  suspendData:  cmi["cmi.suspend_data"] ?? null,
+  rawCmi:       cmi,
+};
+```
+
+`numOf()` đọc theo thứ tự ưu tiên SCORM 1.2 → 2004 — tự động tương thích hai phiên bản.
+
+### 6.4 Server `POST /api/scorm/runtime`
+
+```ts
+export async function POST(req: NextRequest) {
+  const v = verifyScormTicket(body.ticket ?? "");
+  if (!v.ok) return NextResponse.json({ ok: false, error: "INVALID_TICKET" }, { status: 401 });
+  const { packageId, userId, sessionId } = v.payload;
+
+  // Upsert (unique: packageId + userId) — gọi nhiều lần idempotent
+  const existing = await db.scormAttempt.findUnique({
+    where: { packageId_userId: { packageId, userId } },
+  });
+  if (existing) {
+    await db.scormAttempt.update({ where: { id: existing.id }, data });
+  } else {
+    await db.scormAttempt.create({ data: { packageId, userId, ...data } });
+  }
+  return NextResponse.json({ ok: true });
+}
+```
+
+**Fail-open:** mọi lỗi mạng / DB trong `commit()` bị bắt và bỏ qua — không chặn việc học.
+
+### 6.5 `ScormAttempt` — schema
+
+| Field | Kiểu | Ghi chú |
+|---|---|---|
+| `packageId` | String | FK → ScormPackage |
+| `userId` | String | FK → User |
+| `classSessionId` | String? | Buổi học GV mở (truy vết) |
+| `scoreRaw` | Int? | `cmi.core.score.raw` (làm tròn) |
+| `scoreMax` | Int? | `cmi.core.score.max` |
+| `lessonStatus` | String? | `passed/completed/failed/incomplete/browsed` |
+| `completion` | String? | SCORM 2004 `completion_status` |
+| `suspendData` | String? | Tối đa 64 000 ký tự (`@db.Text`) |
+| `rawCmi` | Json? | Toàn bộ CMI buffer gốc |
+
+Unique constraint: `(packageId, userId)` — 1 attempt/user/gói, upsert ghi đè.
+
+---
+
+## 7. Asset resolver — `GET /api/scorm/asset/[...path]`
+
+Mỗi request tài nguyên của iframe đi qua đây. Bốn lớp bảo vệ:
+
+| Lớp | Check |
+|---|---|
+| Feature flag | `isScormEnabled()` → 404 nếu OFF |
+| Chữ ký vé | `verifyScormTicket(t)` → 403 nếu sai/hết hạn |
+| Khớp user | `session.user.id === v.payload.userId` → 403 (chặn chia sẻ link, chặn PARENT/HV) |
+| Path traversal | `isUnsafeSegments(path)` → 403 |
+
+Sau khi pass: key R2 = `storagePrefix` (lấy theo `packageId` trong vé, KHÔNG theo URL) + `path.join("/")` → ký presigned URL 600s → `302 redirect`.
+
+**Chống IDOR:** key R2 bắt buộc đi qua `packageId` từ vé — không thể thay path URL để truy cập gói khác.
+
+---
+
+## 8. Kiểm soát truy cập — `lib/scorm/access.ts`
+
+```ts
+export function canOpenScorm(
+  actor: ScormActor,
+  classSession: ScormClassSession,
+): boolean {
+  return isAssignedTeacher(actor, classSession) || canManageTraining(actor);
+}
+```
+
+Hai điều kiện OR:
+
+- **`isAssignedTeacher`**: `actor.userId` khớp `classSession.actualTeacherId` (GV thực dạy buổi) HOẶC `class.teacherId` (GV chính) HOẶC `class.assistantId` (GV hỗ trợ).
+- **`canManageTraining`**: `actor.isSuperAdmin` HOẶC có permission `"training:manage"` (đọc qua `getEffectivePermissions`).
+
+Hàm **pure** — caller (`ScormPlayPage`) resolve `Actor` + `ClassSession` từ DB trước, truyền vào.
+
+**Phân quyền xem thử/publish:**
+- GV chỉ mở gói `PUBLISHED`.
+- Người có `training:manage` xem được cả `TESTING` (xem thử trước publish).
+
+**Feature flag `isScormEnabled()`** (`lib/flags.ts`):
+
+```ts
+export function isScormEnabled(): boolean {
+  return process.env.SCORM_ENABLED === "true"; // mặc định OFF
+}
+```
+
+Env var `SCORM_ENABLED=true` bật toàn bộ route admin/scorm + API asset. Tắt → ẩn hoàn toàn, không ảnh hưởng hệ khác.
+
+---
+
+## 9. Bảo vệ chống quay lén (`ScormPlayer`)
+
+Các cơ chế **fail-open** (lỗi JS không được chặn việc dạy học):
+
+| Cơ chế | Mô tả |
+|---|---|
+| **Blur overlay** | Ẩn iframe khi `document.hidden` / mất focus / nhấn `PrintScreen` (1.5s) |
+| **Watermark canvas** | Hiển thị `employeeCode · name · HH:mm:ss` trên overlay; đổi vị trí ngẫu nhiên 15–30s |
+| **MutationObserver** | Khôi phục `display/opacity/visibility` của watermark nếu bị sửa qua DevTools |
+| **iframe sandbox** | `allow-scripts allow-same-origin allow-forms allow-popups` — **không** `allow-downloads` |
+| **referrerPolicy** | `no-referrer` — không leak URL |
+
+---
+
+## 10. `ScormPackageStatus` — vòng đời gói
+
+```mermaid
+stateDiagram-v2
+    [*] --> UPLOADING: Admin tạo + upload zip (presigned PUT)
+    UPLOADING --> PROCESSING: DomainEvent scorm.uploaded → job bắt đầu
+    PROCESSING --> FAILED: Lỗi nội dung (zip hỏng / validate / manifest)
+    FAILED --> PROCESSING: Resume (dispatcher retry)
+    PROCESSING --> TESTING: Giải nén xong — Đào tạo xem thử
+    TESTING --> PUBLISHED: Đào tạo publish
+    PUBLISHED --> ARCHIVED: Bản cũ (không xóa vật lý trong R7)
+```
+
+---
+
+## Xem thêm
+
+- [LMS / Học liệu — tổng quan module](/admin/lms-hoc-lieu/) — action surface, Curriculum/Lesson/SCORM upload flow.

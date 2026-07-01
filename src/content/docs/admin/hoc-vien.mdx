@@ -1,0 +1,105 @@
+---
+title: "CMS chi tiết — Học viên (vòng đời)"
+description: Module Học viên trong Admin — state machine, action surface, và transaction bảo lưu đọc thẳng từ code.
+sidebar:
+  order: 2
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> Đào sâu module **Học viên** (`app/(admin)/admin/students/`) — ví dụ điển hình của một mục CMS. Mọi mô tả lấy từ `students/_actions.ts` + `prisma/schema.prisma`.
+
+## Vị trí trong Admin CMS
+
+Sơ đồ drill-down Admin — 11 khu vực chức năng; "Học viên & Đăng ký" là khu vực đang xét:
+
+<C4View view="adminDetail" height={620} />
+
+## 1. State machine — `Student.status`
+
+Enum thật (`schema.prisma`): `ACTIVE` (đang học) · `PAUSED` (bảo lưu) · `GRADUATED` (hoàn thành) · `INACTIVE` (nghỉ hẳn).
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE: createStudent
+    ACTIVE --> PAUSED: reserveStudentAction (bảo lưu)
+    PAUSED --> ACTIVE: resumeStudentReserveAction (mở bảo lưu)
+    ACTIVE --> INACTIVE: withdrawStudentAction (rút)
+    PAUSED --> INACTIVE: withdrawStudentAction (rút)
+    INACTIVE --> ACTIVE: reactivateStudentAction (kích hoạt lại)
+    ACTIVE --> GRADUATED: hoàn thành khoá (module hoan-thanh-khoa)
+    GRADUATED --> [*]
+```
+
+Mỗi chuyển trạng thái **đều** chạy trong `db.$transaction` + ghi `logStudentAudit`, và **cascade sang Enrollment** (vòng đời riêng: `STUDYING → PAUSED → WITHDREW`).
+
+## 2. Action surface (12 Server Action thật)
+
+Tất cả `"use server"` trong `students/_actions.ts`. CRUD qua `requireStudentWrite`, vòng đời qua `requireStudentLifecycle` (đều `auth()` + `can(...)` + `redirect` nếu thiếu quyền).
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createStudent(formData)` | `students:create` | Tạo HV mới (`genStudentCode` → `CSx-YY-RANDOM`), status `ACTIVE` |
+| `updateStudent(id, formData)` | `students:edit` | Sửa hồ sơ + audit changed fields |
+| `deleteStudent(id)` | `students:delete` | Soft delete (`deletedAt`) |
+| `reserveStudentAction` | `students:edit` | Bảo lưu: `ACTIVE → PAUSED` |
+| `resumeStudentReserveAction` | `students:edit` | Mở bảo lưu: `PAUSED → ACTIVE` |
+| `withdrawStudentAction` | `students:edit` | Rút khoá: `→ INACTIVE` + gợi ý hoàn phí |
+| `reactivateStudentAction` | `students:edit` | Kích hoạt lại: `INACTIVE → ACTIVE` |
+| `createParentAccount` | *(kiểm tra trong hàm)* | Tạo tài khoản PH + gửi OTP kích hoạt |
+| `resendParentActivationOtp` | *(kiểm tra trong hàm)* | Gửi lại OTP |
+| `searchLinkableStudents` | *(kiểm tra trong hàm)* | Tìm HV để liên kết |
+| `addChildToParent` | *(kiểm tra trong hàm)* | Gắn con vào PH |
+| `unlinkChildFromParent` | *(kiểm tra trong hàm)* | Gỡ liên kết con–PH |
+
+## 3. Đào sâu transition: Bảo lưu (`reserveStudentAction`)
+
+**Guard trước khi ghi:**
+- `reason` bắt buộc, ≤ 1000 ký tự.
+- HV tồn tại (`deletedAt: null`).
+- **Chưa** có `StudentReserve` đang `isActive` (chặn bảo lưu chồng).
+- Nếu truyền `enrollmentId` → enrollment đó phải đang `STUDYING`.
+
+**Transaction (`db.$transaction`):**
+
+```ts
+await db.$transaction(async (tx) => {
+  // 1. Mở bản ghi bảo lưu
+  await tx.studentReserve.create({
+    data: { studentId, enrollmentId, reason, expectedEndAt, createdByUserId, isActive: true },
+  });
+
+  // 2. Student ACTIVE → PAUSED (+ audit)
+  if (student.status === "ACTIVE") {
+    await tx.student.update({ where: { id: studentId }, data: { status: "PAUSED" } });
+    await logStudentAudit({ action: "UPDATE", changedFields: ["status"],
+      oldValues: { status: "ACTIVE" }, newValues: { status: "PAUSED" }, tx });
+  }
+
+  // 3. Cascade enrollment STUDYING → PAUSED (+ EnrollmentAuditLog)
+  for (const enr of enrollmentsToPause) {
+    await tx.enrollment.update({ where: { id: enr.id }, data: { status: "PAUSED" } });
+    await tx.enrollmentAuditLog.create({ data: {
+      enrollmentId: enr.id, fromStatus: enr.status, toStatus: "PAUSED", reason } });
+  }
+});
+
+revalidatePath("/students");
+revalidatePath(`/students/${studentId}/edit`);
+// → sau đó gửi email thông báo PH (sendEmailForTrigger)
+```
+
+**Mở bảo lưu** (`resumeStudentReserveAction`) là phép nghịch: đóng `StudentReserve` (`isActive=false`), `PAUSED → ACTIVE`, enrollment `PAUSED → STUDYING`.
+
+**Rút khoá** (`withdrawStudentAction`): Student `→ INACTIVE`; mọi enrollment `[PENDING, CONFIRMED, STUDYING, PAUSED] → WITHDREW`; gọi `suggestEnrollmentRefund` (`lib/finance/refund`) để gợi ý hoàn phí.
+
+## 4. Tài khoản phụ huynh & liên kết con
+
+`students/_components/parent-account-section.tsx` + `parent-children-manager.tsx` gọi nhóm action liên kết:
+`createParentAccount` (tạo + `requestOtp` từ `lib/otp/service`) → `resendParentActivationOtp` → `searchLinkableStudents` → `addChildToParent` / `unlinkChildFromParent`. Đây là cầu nối sang [Portal phụ huynh](/portal/tong-quan/) (ownership `assertOwnsStudent`).
+
+## 5. UI components (`students/_components/`)
+
+`student-form.tsx` · `lifecycle-actions.tsx` · `reserve-modal.tsx` · `resume-reserve-modal.tsx` · `withdraw-modal.tsx` · `reactivate-modal.tsx` · `reserve-history-section.tsx` · `delete-student-button.tsx` (confirm 2-click) · `parent-account-section.tsx` · `parent-children-manager.tsx`.
+
+→ Đây là **mẫu** cho các module CMS khác. Module nào cần đào tiếp (Leads/CRM · Chấm công · Tài chính)?

@@ -1,0 +1,300 @@
+---
+title: "CMS chi tiết — Website & Marketing"
+description: Ba module quản lý tin tức, nội dung trang public và tracking/funnel marketing — hành vi đọc thẳng từ code News, SitePageContent, GA4, Meta Pixel và funnel lead SR.QD.217.
+sidebar:
+  order: 10
+---
+
+> Trang này mô tả **đúng theo code hiện tại** (`app/(admin)/admin/news/`, `site-content/`, `marketing/`). Mọi tên hàm, field, quyền đều lấy trực tiếp từ `_actions.ts`, `actions.ts` và `prisma/schema.prisma`.
+
+## Vị trí code
+
+| Module | Route admin | File action |
+|---|---|---|
+| Tin tức | `/news`, `/news/new`, `/news/[id]/edit` | `app/(admin)/admin/news/_actions.ts` |
+| Nội dung website | `/site-content` | `app/(admin)/admin/site-content/actions.ts` |
+| Marketing Dashboard | `/marketing` | (Server Component, không có action riêng) |
+| Marketing Funnel | `/marketing/funnel` | `lib/crm/funnel-query.ts` + `lib/crm/marketing-metrics.ts` |
+
+Nhóm **Website & Marketing** trong sidebar (`sidebar.tsx`):
+
+```
+Tin tức           /news          → quyền: news:view
+Nội dung website  /site-content  → quyền: site-content:view (thực tế assertCan honors:settings)
+Tracking          /marketing     → quyền: leads:view-all
+```
+
+---
+
+## 1. Tin tức (News)
+
+### Model `News` (`prisma/schema.prisma`)
+
+```
+model News {
+  id             String    @id @default(cuid())
+  slug           String    @unique
+  title          String
+  excerpt        String    @db.Text
+  content        String    @db.Text
+  coverImage     String?
+  category       String?
+  tags           String[]
+  isPublished    Boolean   @default(false)
+  isFeatured     Boolean   @default(false)
+  publishedAt    DateTime? @db.Timestamptz(6)
+  displayOrder   Int       @default(0)
+  seoTitle       String?
+  seoDescription String?   @db.Text
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+
+  @@index([slug])
+  @@index([isPublished, publishedAt])
+}
+```
+
+Model **không dùng enum trạng thái** — trạng thái được mã hoá bằng cặp `isPublished: Boolean` + `publishedAt: DateTime?`. Bài nháp có `isPublished = false` và `publishedAt = null`.
+
+### Vòng đời publish/draft
+
+```mermaid
+stateDiagram-v2
+    [*] --> Draft: createNews (isPublished = false)
+    [*] --> Published: createNews (isPublished = true → publishedAt = now())
+    Draft --> Published: updateNews / toggleNewsPublished (isPublished true → publishedAt = now())
+    Published --> Draft: updateNews / toggleNewsPublished (isPublished false → publishedAt = null)
+    Published --> [*]: deleteNews (hard delete)
+    Draft --> [*]: deleteNews (hard delete)
+```
+
+Quy tắc `publishedAt`:
+- Tạo mới với `isPublished = true` → `publishedAt = new Date()` ngay khi tạo.
+- Chuyển từ draft sang published (lần đầu) → `publishedAt = new Date()`.
+- Đang published, giữ nguyên `isPublished = true` khi sửa → `publishedAt` **không thay đổi** (giữ ngày đăng gốc).
+- Chuyển về draft (`isPublished = false`) → `publishedAt = null`.
+
+Sau mỗi thao tác ghi, action gọi `revalidatePath('/tin-tuc')` và `revalidatePath('/tin-tuc/<slug>')` để ISR public tự cập nhật.
+
+### Action surface (`_actions.ts`)
+
+Kiểm tra quyền qua hàm nội bộ `requireAdmin()` — không dùng `assertCan`; cho phép ba role: `SUPER_ADMIN`, `CENTER_MANAGER`, `MARKETING`.
+
+| Action | Tham số | Tác dụng | `revalidatePath` |
+|---|---|---|---|
+| `createNews(formData)` | FormData (newsSchema) | Tạo bài viết, tự sinh slug từ title nếu để trống | `/news`, `/tin-tuc` |
+| `updateNews(id, formData)` | id: string, FormData | Cập nhật bài, giữ `publishedAt` gốc nếu đang published | `/news`, `/news/[id]/edit`, `/tin-tuc`, `/tin-tuc/<slug>` |
+| `deleteNews(id)` | id: string | Hard delete (không soft delete) | `/news`, `/tin-tuc` |
+| `toggleNewsPublished(id, newValue)` | id: string, newValue: boolean | Bật/tắt published nhanh từ list row, quản lý `publishedAt` | `/news`, `/tin-tuc` |
+
+Zod schema `newsSchema` validate:
+- `slug`: chỉ `[a-z0-9-]`, tùy chọn (auto-sinh từ title nếu bỏ trống).
+- `title`, `excerpt`, `content`: bắt buộc, không rỗng.
+- `tags`: `string[]` (parse từ chuỗi phân tách dấu phẩy).
+- `isPublished`, `isFeatured`: boolean (checkbox `"on"`).
+- `displayOrder`: integer (sắp thứ tự hiển thị).
+- `seoTitle`, `seoDescription`, `coverImage`, `category`: tùy chọn.
+
+### Liên kết sang public
+
+Bài đã đăng hiển thị tại `satarobo.vn/tin-tuc/<slug>`. Row trong list admin có nút **Eye** mở `/tin-tuc/<slug>` trong tab mới (chỉ hiện khi `isPublished = true`).
+
+---
+
+## 2. Nội dung website (SitePageContent)
+
+### Model `SitePageContent`
+
+```
+model SitePageContent {
+  id           String   @id @default(cuid())
+  pageKey      String
+  contentKey   String
+  contentValue String   @db.Text
+  updatedAt    DateTime @updatedAt @db.Timestamptz(6)
+  updatedById  String?
+  updatedBy    User?    @relation("PageContentUpdatedBy", ...)
+
+  @@unique([pageKey, contentKey])
+  @@index([pageKey])
+}
+```
+
+Mô hình **key-value override**: mỗi row là một `(pageKey, contentKey) → contentValue`. Nếu không có row → trang public dùng fallback mặc định (`lib/page-images.ts`, ảnh Unsplash).
+
+### Các trang và field hỗ trợ
+
+Tám `pageKey` được quản lý (cứng trong `site-content/page.tsx`):
+
+| pageKey | Trang public |
+|---|---|
+| `home` | `/` (Trang chủ) |
+| `khoa-hoc` | `/khoa-hoc` |
+| `khoa-hoc/laptrinhrobot` | `/khoa-hoc/laptrinhrobot` |
+| `khoa-hoc/luyenthirobosim` | `/khoa-hoc/luyenthirobosim` |
+| `ve-chung-toi` | `/ve-chung-toi` |
+| `tuyen-dung` | `/tuyen-dung` |
+| `lien-he` | `/lien-he` |
+| `hoc-cu` | `/hoc-cu` |
+
+Ba `contentKey` cho mỗi trang:
+
+| contentKey | Loại input | Mô tả |
+|---|---|---|
+| `hero-image-url` | `avatar` (ImageUploader R2) | URL ảnh hero |
+| `hero-title` | `text` | Tiêu đề hero |
+| `hero-subtitle` | `textarea` | Phụ đề hero |
+
+### Action `saveSiteContentAction` (`actions.ts`)
+
+```ts
+export async function saveSiteContentAction(
+  input: { pageKey: string; contentKey: string; contentValue: string }
+): Promise<{ ok: boolean; error?: string }>
+```
+
+- **Quyền**: `assertCan(session.user, "honors:settings")` (dùng lại action `honors:settings` — SUPER_ADMIN / CENTER_MANAGER / MARKETING).
+- **Upsert**: nếu `contentValue` không rỗng → upsert row; nếu rỗng → `deleteMany` (reset về mặc định).
+- **Revalidate**: ánh xạ `pageKey → publicPath` rồi `revalidatePath(publicPath)` + `revalidatePath('/site-content')`.
+
+### Cơ chế hoạt động trong UI
+
+`SiteContentClient` (Client Component) quản lý state local, gọi `saveSiteContentAction` từng field riêng lẻ qua `useTransition`. Toast `sonner` báo kết quả. Sidebar bên trái đánh dấu cam trang nào **đã có override** (chấm tròn cam).
+
+---
+
+## 3. Tracking
+
+### GA4 (`components/public/ga4.tsx`)
+
+Component `<GA4>` (Client Component) chỉ load script **sau khi người dùng đồng ý cookie** (`hasConsent('analytics')`). Lắng nghe event `consent-change` để mount/unmount động.
+
+```ts
+const GA4_ID = process.env.NEXT_PUBLIC_GA4_ID
+
+// Chỉ render khi GA4_ID tồn tại VÀ analytics consent đã cấp
+if (!GA4_ID) return null
+if (!granted) return null
+```
+
+Config GA4 (`gtag('config', ..., { send_page_view: true, anonymize_ip: true })`).
+
+### Meta Pixel (`components/public/meta-pixel.tsx`)
+
+Component `<MetaPixel>` tương tự — chỉ load sau khi đồng ý cookie `marketing`. Pixel browser là **opt-in**; Meta CAPI server-side (env `META_CAPI_TOKEN`) vẫn bắn qua `/api/leads` bất kể consent.
+
+```ts
+const PIXEL_ID = process.env.NEXT_PUBLIC_META_PIXEL_ID
+
+// Browser pixel = opt-in theo consent
+// Meta CAPI server-side KHÔNG phụ thuộc consent — xử lý tại /api/leads
+if (!PIXEL_ID) return null
+if (!granted) return null
+```
+
+### Trạng thái cấu hình (Marketing Dashboard `/marketing`)
+
+Trang `MarketingPage` hiển thị panel **Trạng thái Tracking** kiểm tra 4 env var:
+
+| Nhãn | Env var | Ghi chú |
+|---|---|---|
+| Meta Pixel (client) | `NEXT_PUBLIC_META_PIXEL_ID` | Browser pixel |
+| Meta CAPI (server) | `META_CAPI_TOKEN` | Conversion API server-side |
+| GA4 (client) | `NEXT_PUBLIC_GA4_ID` | Browser gtag |
+| GA4 MP (server) | `GA4_API_SECRET` | Measurement Protocol |
+
+Chấm xanh = đã có env var; chấm đỏ = chưa cấu hình.
+
+---
+
+## 4. Marketing Dashboard & Funnel
+
+### Marketing Dashboard (`/marketing`)
+
+Quyền: `can(session.user, 'leads:view-all')`.
+
+Dashboard tổng hợp từ model `Lead`:
+- Tổng lead (không xóa mềm).
+- Lead 30 ngày qua.
+- Đã đăng ký (`status = 'ENROLLED'`) + tỉ lệ chuyển đổi.
+- Phân bổ theo `status`, `source`, `utmSource`, `utmCampaign` (top 8 mỗi loại).
+
+Trạng thái lead (`STATUS_LABELS`):
+
+| Enum | Nhãn |
+|---|---|
+| `NEW` | Lead mới |
+| `ASSIGNED` | Đã phân công |
+| `CONTACTED` | Đã liên hệ |
+| `NO_ANSWER` | Không nghe máy |
+| `CONSULTING` | Đang tư vấn |
+| `TRIAL_SCHEDULED` | Đã hẹn học thử |
+| `TRIAL_ATTENDED` | Đã học thử |
+| `AWAITING_DECISION` | Chờ quyết định |
+| `DEMO_SCHEDULED` | Đã hẹn demo |
+| `ENROLLED` | Đã đăng ký |
+| `NURTURING` | Đang nuôi |
+| `LOST` | Đã mất |
+| `DUPLICATE` | Trùng lặp |
+
+### Marketing Funnel (`/marketing/funnel`)
+
+Quyền: `can(session.user, 'leads:view-all')`.
+
+Triển khai phễu SR.QD.217 L1→L2→L3 (`lib/crm/funnel-query.ts`):
+
+```ts
+const [l1, l2, l3, spendAgg, revenueAgg] = await Promise.all([
+  db.messengerConversation.count({ where: centerFilter }),         // L1 = hội thoại Messenger
+  db.lead.count({ where: { qualifiedAt: { not: null }, ... } }), // L2 = đạt SĐT
+  db.lead.count({ where: { convertedAt: { not: null }, ... } }), // L3 = chốt
+  db.adsInsightDaily.aggregate({ _sum: { spend: true } }),         // Chi phí QC
+  db.order.aggregate({ _sum: { totalAmount: true },
+    where: { status: { in: ['CONFIRMED', 'COMPLETED'] }, ... } }), // Doanh thu
+])
+```
+
+Scope: SUPER_ADMIN / HO xem toàn hệ thống (`centerIds = undefined`); role cơ sở chỉ xem cơ sở mình (`actor.visibleCenterIds` từ `resolveActor`).
+
+Metrics hiển thị (tính bởi `computeFunnelMetrics`):
+
+| Metric | Công thức |
+|---|---|
+| CR L1→L2 | `l2 / l1` |
+| CR L2→L3 | `l3 / l2` |
+| CPL (Cost Per Lead) | `spend / l2` |
+| CPA (Cost Per Acquisition) | `spend / l3` |
+| ROAS | `revenue / spend` (doanh thu đơn CONFIRMED/COMPLETED) |
+
+---
+
+## 5. UI Components
+
+### `news/_components/`
+
+| File | Vai trò |
+|---|---|
+| `news-form.tsx` | Form tạo/sửa bài viết (Client Component) — dùng `createNews` / `updateNews`, tích hợp `ImageUploader` cho cover và `MarkdownEditor` cho nội dung |
+| `news-list-row.tsx` | Hàng bảng (Client Component) — nút toggle published gọi `toggleNewsPublished`, nút xoá gọi `deleteNews` (confirm 2-bước), nút Eye mở public tab |
+| `markdown-editor.tsx` | Editor Markdown với tab Edit/Preview (Client Component) — hỗ trợ paste ảnh, drag-and-drop, chọn file; upload qua `POST /api/admin/news/upload-image` (max 5MB, JPG/PNG/WebP/GIF), chèn `![Ảnh tin tức](url)` vào vị trí con trỏ; preview dùng `react-markdown` + `remark-gfm` |
+
+### `site-content/`
+
+| File | Vai trò |
+|---|---|
+| `client.tsx` | `SiteContentClient` (Client Component) — sidebar chọn trang, 3 field editor (text/textarea/avatar), lưu từng field riêng qua `saveSiteContentAction`, toast qua `sonner` |
+
+---
+
+## 6. Liên kết tới site public
+
+| Trang admin | Mirror public |
+|---|---|
+| `/news` (list) | `satarobo.vn/tin-tuc` |
+| `/news/[id]/edit` → slug | `satarobo.vn/tin-tuc/<slug>` |
+| `/site-content` → `home` | `satarobo.vn/` |
+| `/site-content` → `khoa-hoc` | `satarobo.vn/khoa-hoc` |
+| `/site-content` → `khoa-hoc/laptrinhrobot` | `satarobo.vn/khoa-hoc/laptrinhrobot` |
+| `/site-content` → `khoa-hoc/luyenthirobosim` | `satarobo.vn/khoa-hoc/luyenthirobosim` |
+
+Tất cả revalidate ISR ngay sau khi lưu — không cần deploy lại.

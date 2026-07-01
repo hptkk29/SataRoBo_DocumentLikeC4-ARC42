@@ -1,0 +1,335 @@
+---
+title: "CMS chi tiết — CRM & Tuyển sinh"
+description: Module CRM & Tuyển sinh trong Admin — phễu lead SR.QD.217, state machine, action surface, và logic chốt deal đọc thẳng từ code.
+sidebar:
+  order: 3
+---
+
+> Đào sâu nhóm **CRM & Tuyển sinh** (`app/(admin)/admin/leads/`, `ban-giao-lead/`, `trials/`, `trial-classes/`, `crm/`) — mọi mô tả lấy từ file `actions.ts` thật và `prisma/schema.prisma`.
+
+## Vị trí code
+
+| Route (admin.satarobo.vn) | Thư mục nguồn | Mô tả |
+|---|---|---|
+| `/admin/leads` | `app/(admin)/admin/leads/` | Danh sách + Kanban lead |
+| `/admin/leads/cau-hinh-chia` | `leads/cau-hinh-chia/` | Đặt chế độ chia lead theo cơ sở |
+| `/admin/leads/bao-cao-chuyen` | `leads/bao-cao-chuyen/` | Báo cáo chuyển lead liên cơ sở |
+| `/admin/leads/import` | `leads/import/` | Nhập lead từ Excel |
+| `/admin/leads/new` | `leads/new/` | Tạo lead thủ công |
+| `/admin/leads/[id]` | `leads/[id]/` | Chi tiết lead — timeline, task, chốt deal |
+| `/admin/leads/[id]/convert` | `leads/[id]/convert/` | Convert v2 (flag-gated) |
+| `/admin/ban-giao-lead` | `app/(admin)/admin/ban-giao-lead/` | Bàn giao lead khi sale nghỉ (bulk) |
+| `/admin/trials` | `app/(admin)/admin/trials/` | Lớp học thử (TrialClass legacy) |
+| `/admin/trial-classes` | `app/(admin)/admin/trial-classes/` | Lớp trải nghiệm V2 (R7-02) |
+| `/admin/crm/commission` | `app/(admin)/admin/crm/commission/` | Hoa hồng theo kỳ |
+| `/admin/crm/messenger` | `app/(admin)/admin/crm/messenger/` | Hội thoại Messenger |
+| `/admin/crm/webhook-replay` | `app/(admin)/admin/crm/webhook-replay/` | Replay webhook thất bại |
+
+**Server Actions chính:**
+- `leads/actions.ts` (~1376 dòng) — toàn bộ lifecycle lead
+- `leads/[id]/convert/actions.ts` — Convert v2 (flag-gated, `scopedDb`)
+- `ban-giao-lead/_actions.ts` — bulk bàn giao
+- `trials/actions.ts` — TrialClass legacy
+- `trial-classes/_actions.ts` — Lớp trải nghiệm V2
+- `crm/commission/actions.ts` — duyệt / mở lại kỳ hoa hồng
+- `crm/messenger/actions.ts` — reply hội thoại
+- `crm/webhook-replay/actions.ts` — replay delivery thất bại
+
+## 1. State machine — `LeadStatus`
+
+Enum thật (`schema.prisma`): `NEW` · `ASSIGNED` · `CONTACTED` · `NO_ANSWER` · `CONSULTING` · `TRIAL_SCHEDULED` · `TRIAL_IN_PROGRESS` · `TRIAL_ATTENDED` · `AWAITING_DECISION` · `REGISTERED` · `ENROLLED` · `NURTURING` · `LOST` · `DUPLICATE` · `DEMO_SCHEDULED` (deprecated, giữ back-compat).
+
+Phễu chuẩn SR.QD.217 chạy qua 3 cấp L1 → L2 → L3:
+
+```mermaid
+stateDiagram-v2
+    [*] --> NEW : webhook/thủ công
+    NEW --> ASSIGNED : autoAssignNewLeadAction
+    ASSIGNED --> CONTACTED : updateLeadStatus
+    ASSIGNED --> NO_ANSWER : updateLeadStatus
+    CONTACTED --> CONSULTING : updateLeadStatus
+    NO_ANSWER --> CONSULTING : updateLeadStatus
+    CONSULTING --> TRIAL_SCHEDULED : updateLeadStatus\n(→ tự tạo TrialClass placeholder)
+    TRIAL_SCHEDULED --> TRIAL_IN_PROGRESS : updateLeadStatus
+    TRIAL_IN_PROGRESS --> TRIAL_ATTENDED : updateLeadStatus
+    TRIAL_ATTENDED --> AWAITING_DECISION : updateLeadStatus
+    AWAITING_DECISION --> REGISTERED : updateLeadStatus\n(chặn nếu chưa có khoản ghi nhận)
+    REGISTERED --> ENROLLED : closeLeadAsEnrolled\n(tạo Student + Enrollment + Order)
+    AWAITING_DECISION --> ENROLLED : closeLeadAsEnrolled
+    CONSULTING --> NURTURING : updateLeadStatus
+    NURTURING --> CONSULTING : updateLeadStatus
+    AWAITING_DECISION --> LOST : updateLeadStatus
+    CONSULTING --> LOST : updateLeadStatus
+    [*] --> DUPLICATE : chặn tạo mới trùng SĐT
+    ENROLLED --> [*]
+```
+
+Mỗi chuyển trạng thái đều chạy qua `canTransitionLeadStatus` (từ `lib/leads/status`) trước khi ghi DB — hàm này trả về `{ ok, reason }` và chặn nếu vi phạm luật pipeline.
+
+:::caution[Chặn AWAITING\_DECISION → REGISTERED]
+`AWAITING_DECISION → REGISTERED` yêu cầu `hasRecordedPayment = true`. Hiện tại (trước R7-04) cờ này tạm `false` → chuyển về `REGISTERED` bị chặn. Sau R7-04, hàm đọc thật từ bảng khoản ghi nhận.
+:::
+
+## 2. Action surface
+
+### 2a. Leads (`leads/actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `updateLeadStatus(leadId, status)` | `leads:edit` | Đổi trạng thái — validate pipeline + audit + activity timeline; vào `TRIAL_SCHEDULED` tự tạo `TrialClass` placeholder |
+| `addLeadActivity(input)` | `leads:edit` | Ghi hoạt động (CALL \| MESSAGE \| NOTE \| EMAIL) + reset `lastActivityAt` SLA |
+| `addLeadTask(input)` | `leads:edit` | Tạo việc cần làm; gán cho sale phụ trách + reset SLA |
+| `completeLeadTask(taskId)` | `leads:edit` | Đánh dấu DONE/OPEN + reset SLA |
+| `updateLeadNote(leadId, note)` | `leads:edit` | Sửa ghi chú + audit |
+| `deleteLead(leadId)` | `leads:delete` | Soft delete (`deletedAt`) + audit |
+| `autoAssignLeadAction(leadId)` | `leads:assign` | Chia 1 lead theo chế độ cơ sở (`ROUND_ROBIN` \| `CLOSE_RATE`) |
+| `reassignLeadsFromAction(userId)` | `leads:assign` | Chia lại tất cả lead đang mở của 1 sale |
+| `autoAssignNewLeadAction(leadId)` | `leads:assign` | Chia lead mới (webhook / import) |
+| `assignLeadToSaleAction(leadId, saleId)` | `leads:assign` | Gán tay lead cho sale cụ thể |
+| `setCenterAssignModeAction(centerId, mode)` | `leads:assign` | Đặt chế độ chia (`ROUND_ROBIN` \| `CLOSE_RATE` \| `MANUAL`) cho cơ sở |
+| `closeLeadAsEnrolled(leadId, input)` | `students:create` + `enrollments:create` | Chốt deal: tạo Student + Enrollment + Order trong 1 transaction; tuỳ chọn cấp tài khoản phụ huynh + OTP |
+| `getLeadCloseDealOptions(leadId)` | `students:create` + `enrollments:create` | Prefetch lớp mở + tên HV + email PH cho dialog chốt deal |
+| `createLeadManual(input)` | `leads:create` | Tạo lead thủ công; chặn trùng SĐT |
+| `updateLeadFields(leadId, input)` | `leads:edit` | Sửa hồ sơ lead + audit |
+| `transferLead(input)` | `leads:edit` | Chuyển lead (đổi sale / đổi cơ sở); `handoverNote` bắt buộc ≥ 5 ký tự; tạo `LeadTransfer` + activity |
+| `addLeadChild(input)` | `leads:edit` | Thêm con vào lead (R7-01, 1 lead N con) |
+| `updateLeadChild(id, input)` | `leads:edit` | Sửa thông tin con |
+| `deleteLeadChild(id)` | `leads:edit` | Xóa con — bị chặn nếu con đang trong `TrialEnrollment` ACTIVE |
+
+### 2b. Convert v2 (`leads/[id]/convert/actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `submitConvertV2(leadId, input)` | `students:create` + `enrollments:create` | Convert v2 flag-gated (`CONVERT_V2_ENABLED`); giá đọc từ DB (không tin client); idempotency key SHA-256; delegate `convertLeadV2` service |
+
+### 2c. Bàn giao lead (`ban-giao-lead/_actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `previewHandoverAction(input)` | `leads:assign` | Xem trước số lead sẽ chuyển (filter theo status/campaign/onlyActive) |
+| `runHandoverAction(input)` | `leads:assign` | Bulk bàn giao — gọi `bulkReassignLeads` service; trả về `moved` + `tasksMoved` |
+
+### 2d. Lớp trải nghiệm V2 (`trial-classes/_actions.ts`)
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `saveTrialConfigAction(input)` | `training:manage` | Cấu hình số buổi lớp trải nghiệm (`TrialProgramConfig`) |
+| `createTrialClassAction(input)` | `trials:manage` | Tạo lớp trải nghiệm; bắt buộc `configId`; kiểm tra scope cơ sở; chặn ngày quá khứ |
+| `enrollLeadChildAction(input)` | `trials:manage` | Ghi danh con vào lớp; surfacing `overCapacity` để QL override |
+| `assignTrialTeacherAction(trialClassId, teacherId)` | `trials:assign-teacher` | Gán GV; propagate xuống tất cả buổi SCHEDULED chưa diễn ra |
+| `cancelTrialClassAction(trialClassId)` | `trials:manage` | Huỷ lớp; giải phóng `TrialEnrollment` ACTIVE |
+| `markTrialAttendanceAction(input)` | `trials:feedback` | Điểm danh từng học viên; GV chỉ điểm danh lớp được phân công |
+| `completeTrialSessionAction(trialSessionId)` | `trials:feedback` | Hoàn tất buổi; GV chỉ hoàn tất lớp của mình |
+
+### 2e. CRM phụ trợ
+
+| Action | File | Quyền | Tác dụng |
+|---|---|---|---|
+| `approveStatementAction(period, reason)` | `crm/commission/actions.ts` | `payments:manage` | Duyệt kỳ hoa hồng `DRAFT → APPROVED` |
+| `reopenStatementAction(period, reason)` | `crm/commission/actions.ts` | `payments:manage` | Mở lại kỳ `APPROVED → REOPENED` |
+| `replyAction(conversationId, text)` | `crm/messenger/actions.ts` | (scope cơ sở) | Reply hội thoại Messenger; chặn IDOR qua `scopedDb` |
+| `replayAction(deliveryId)` | `crm/webhook-replay/actions.ts` | `settings:edit` | Replay 1 `WebhookDelivery` FAILED; chỉ `SUPER_ADMIN` |
+
+## 3. Cách ly cơ sở (scopedDb)
+
+Tất cả action có dữ liệu trung-tâm-nhạy-cảm đều dùng `passesScope` hoặc `scopedDb(actor)` từ `lib/db-scope`:
+
+- `updateLeadStatus`, `addLeadActivity`, `updateLeadNote`, `deleteLead` — check `passesScope('Lead', { centerId }, actor)` trước khi ghi.
+- `submitConvertV2` — dùng `scopedDb(actor)` để `sdb.lead.findFirst` + `sdb.class.findMany` (không thể đọc lớp ngoài cơ sở).
+- `trial-classes/_actions.ts` — `loadScopedTrialClass` dùng `sdb.trialClassV2.findUnique` + `passesScope("TrialClassV2", ...)`.
+- `crm/messenger/actions.ts` — `scopedDb(actor).messengerConversation.findUnique` chặn IDOR hội thoại.
+
+## 4. Đào sâu: Chốt deal (`closeLeadAsEnrolled`)
+
+Đây là action quan trọng nhất module — tạo nhiều bản ghi trong 1 transaction.
+
+**Guard trước khi ghi:**
+- `can(session.user, 'students:create') && can(session.user, 'enrollments:create')` — loại MARKETING ra.
+- Lead không được đang ở `ENROLLED` (chặn chốt đôi).
+- SALES\_CSM chỉ chốt lead được giao cho mình (`lead.assignedToId === session.user.id`).
+- Lớp đích: phải tồn tại, chưa `CANCELLED/COMPLETED`, còn chỗ (`_count.enrollments < maxStudents`).
+
+**Transaction (`db.$transaction` + `withUniqueRetry` chống mã trùng):**
+
+```ts
+// Rút gọn từ leads/actions.ts
+const result = await withUniqueRetry(async () =>
+  db.$transaction(async (tx) => {
+    // 1. Tạo Student (genStudentCode: CSx-YY-RANDOM)
+    const student = await tx.student.create({ data: { ... } })
+
+    // 2. Tạo Enrollment (CONFIRMED)
+    const enrollment = await tx.enrollment.create({
+      data: { studentId: student.id, classId, courseId: cls.courseId,
+              centerId, status: 'CONFIRMED', ... }
+    })
+
+    // 3. Tạo Order + Payment (nếu tuition > 0)
+    const orderId = await generateOrderCode(centerId)
+    await tx.order.create({ data: { enrollmentId: enrollment.id, code: orderId, ... } })
+
+    // 4. Upsert Parent User (PENDING_ACTIVATION) — nếu có email
+    if (parentEmail && wantParentAccount) {
+      // upsert theo email → gắn parentUserId
+    }
+
+    // 5. Đổi lead → ENROLLED + audit
+    await tx.lead.update({ where: { id: leadId }, data: { status: 'ENROLLED' } })
+    await logLeadAudit({ action: 'STATUS_CHANGE', ... tx })
+    await logStudentAudit({ action: 'CREATE', ... tx })
+
+    // 6. Đánh dấu TrialClass → ENROLLED
+    await tx.trialClass.updateMany({
+      where: { leadId, status: { in: ['SCHEDULED','CONFIRMED','ATTENDED','POSTPONED'] } },
+      data: { status: 'ENROLLED' },
+    })
+
+    return { studentId, studentCode, enrollmentId, orderId, ... }
+  })
+)
+
+// Sau commit — lỗi email KHÔNG rollback deal
+await enqueueEnrollmentConfirmation({ to: parentEmail, ... }).catch(() => {})
+if (result.parentIsNewPending) {
+  await requestOtp({ target: parentEmail, purpose: 'ACTIVATION' }).catch(() => {})
+}
+```
+
+:::note[Tài khoản phụ huynh hoãn]
+Nếu muốn cấp tài khoản portal nhưng thiếu email (chưa có hoặc trùng với email nhân viên), deal vẫn tiếp tục (`parentAccountDeferred = true`). Sale bổ sung email ở hồ sơ học viên rồi cấp sau.
+:::
+
+## 5. Đào sâu: Chuyển lead (`transferLead`)
+
+Dùng trong 2 tình huống: đổi sale trong cùng cơ sở, hoặc chuyển sang cơ sở khác.
+
+**Guard:** `handoverNote` bắt buộc ≥ 5 ký tự (mô tả đã tư vấn gì cho khách). Sale chỉ chuyển lead của mình.
+
+**Transaction:**
+
+```ts
+await db.$transaction(async (tx) => {
+  // 1. Cập nhật centerId + assignedToId + handoverNote trên Lead
+  await tx.lead.update({ where: { id: lead.id },
+    data: { centerId: toCenterId, assignedToId: toSaleId, handoverNote: d.handoverNote,
+            // Lead NEW + được gán người → tự chuyển ASSIGNED
+            ...(lead.status === 'NEW' && toSaleId ? { status: 'ASSIGNED' } : {}) }
+  })
+  // 2. Ghi LeadActivity type=HANDOVER (nội dung = handoverNote, metadata = fromSale/toSale/center)
+  await tx.leadActivity.create({ data: { type: 'HANDOVER', content: d.handoverNote, ... } })
+  // 3. Ghi LeadTransfer (lịch sử chuyển cơ sở/sale, dùng cho báo cáo)
+  await tx.leadTransfer.create({ data: { leadId, fromCenterId, toCenterId, fromSaleId, toSaleId, ... } })
+  // 4. Audit log
+  await logLeadAudit({ action: 'ASSIGN', changedFields: ['assignedToId','centerId'], ... tx })
+})
+```
+
+Khi đổi cơ sở mà không chỉ định sale nhận, hệ thống gọi `reassignForCenter(toCenterId, oldSaleId)` để chọn sale theo chế độ của cơ sở mới.
+
+## 6. Chia lead tự động
+
+**Cấu hình chế độ** — `setCenterAssignModeAction`:
+
+| Chế độ | Mô tả |
+|---|---|
+| `ROUND_ROBIN` | Luân phiên đều giữa sales trong cơ sở |
+| `CLOSE_RATE` | Ưu tiên sale có tỷ lệ chốt cao nhất tháng gần nhất |
+| `MANUAL` | Quản lý gán tay, không chia tự động |
+
+`CENTER_MANAGER` chỉ đặt được cơ sở của mình. `SUPER_ADMIN` đặt mọi cơ sở. Cấu hình lưu bảng `LeadAssignmentConfig` (unique theo `centerId`).
+
+**Luồng tự động:**
+- Webhook Facebook/Zalo → `WebhookDelivery` → xử lý → `autoAssignNewLeadAction`.
+- Import Excel → `createLeadManual` batch → `autoAssignNewLeadAction`.
+- Quản lý bấm "Chia tự động" trên Kanban → `autoAssignLeadAction(leadId)`.
+
+## 7. Bàn giao lead (`ban-giao-lead`)
+
+Dùng khi sale nghỉ / chuyển vị trí, cần chuyển toàn bộ lead sang người khác.
+
+**Luồng 2 bước:**
+
+1. `previewHandoverAction` — đếm số lead sẽ bị ảnh hưởng theo bộ filter (statuses, campaign, onlyActive). Không ghi DB.
+2. `runHandoverAction` — gọi `bulkReassignLeads` (trong `lib/lead-handover/service`), trả về `{ moved, tasksMoved }`.
+
+Gate: `leads:assign` → chỉ `SUPER_ADMIN` và `CENTER_MANAGER`.
+
+## 8. Chuyển lead liên cơ sở (`/leads/bao-cao-chuyen`)
+
+Báo cáo sử dụng bảng `LeadTransfer` (ghi bởi `transferLead`) lọc theo `fromCenterId`, `toCenterId`, khoảng thời gian. Page là Server Component, không có action riêng.
+
+## 9. Học thử / Lớp trải nghiệm
+
+### TrialClass (legacy, `trials/actions.ts`)
+
+Bảng `TrialClass` gắn 1-1 với Lead. Trạng thái: `SCHEDULED → CONFIRMED → ATTENDED / MISSED / POSTPONED / ENROLLED / REJECTED`.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `updateTrialAction` | `trials:manage` | Sửa `TrialClass`; nếu `ATTENDED → TRIAL_ATTENDED` trên Lead; `REJECTED → LOST` |
+| `deleteTrialAction` | `trials:manage` | Hard delete (cascade `TrialFeedback`) |
+| `saveTrialFeedbackAction` | `trials:feedback` | Upsert `TrialFeedback` (nhận xét GV sau buổi học) |
+
+### TrialClassV2 (R7-02, `trial-classes/_actions.ts`)
+
+Mô hình mới: 1 `TrialClassV2` (N buổi) → N `TrialClassSession` (sinh tự động khi tạo lớp, né ngày lễ `Holiday`) → N `TrialEnrollment` (con ghi danh). Enum trạng thái: `OPEN → RUNNING → COMPLETED / CANCELLED`.
+
+Cách ly cơ sở qua `scopedDb(actor)` + `passesScope("TrialClassV2", ...)` tại mọi action.
+
+`TrialFeedback` trong V2 được lưu qua `TrialAttendance` (điểm danh per buổi per con, trường `note`).
+
+## 10. Commission (Hoa hồng)
+
+Theo quy trình SR.QD.217: hoa hồng tính theo nguồn (`CommissionSource`: `MARKETING_ADMIN` · `SALE_SELF` · `REFERRAL`). Mỗi kỳ là 1 `CommissionStatement` với enum `DRAFT → APPROVED / REOPENED`.
+
+`CommissionRateConfig` lưu tỷ lệ theo tier (`QC` · `SALE_ADMIN` · `SALE` · `QL_TT`). Trần Σ rate ≤ 8% enforce khi ghi. Chỉ `SUPER_ADMIN` sửa cùng audit + reason.
+
+`CommissionLine` — 1 dòng hoa hồng gắn với `recipientId` (user hưởng).
+
+## 11. Messenger webhook + Webhook Replay
+
+**Messenger (`crm/messenger/actions.ts`):**
+- `replyAction` ghi `MessengerMessage` hướng OUT + gọi `recordOutgoingMessage` (trong `lib/crm/messenger-service`).
+- Chỉ reply hội thoại trong cơ sở của actor — `scopedDb(actor).messengerConversation.findUnique`.
+- Không có role gate riêng; kiểm tra session + IDOR scope là đủ.
+
+**Webhook Replay (`crm/webhook-replay/actions.ts`):**
+- `WebhookDelivery` có trạng thái `RECEIVED → PROCESSED / FAILED / DUPLICATE`.
+- `replayAction` gọi `replayDelivery` (trong `lib/crm/webhook-replay`); chỉ `SUPER_ADMIN` (quyền `settings:edit`).
+- Replay tạo lại Lead từ payload gốc; trả về `{ created }` (số lead được tạo lần này).
+
+## 12. UI components
+
+### `leads/_components/`
+
+- `leads-kanban.tsx` — Kanban drag-and-drop, optimistic status update, mobile-fallback select, quick auto-assign button, inline `CloseDealDialog`.
+- `leads-table.tsx` — Bảng phân trang, filter status/search, export CSV, inline status select, confirm-delete 2-click, slide-out drawer chi tiết.
+- `close-deal-dialog.tsx` — Modal chốt deal từ Kanban/table: prefetch lớp + học phí qua `getLeadCloseDealOptions`, auto-fill học phí khi chọn lớp, tùy chọn cấp tài khoản phụ huynh.
+- `lead-form.tsx` — Form tạo/sửa lead thủ công.
+- `lead-children.tsx` — Quản lý danh sách con của lead (R7-01).
+
+### `leads/[id]/_components/`
+
+- `assign-select.tsx` — Dropdown chọn sale + nút gán tay.
+- `close-deal-button.tsx` — Nút chốt deal từ trang chi tiết.
+- `lead-activity-panel.tsx` — Timeline hoạt động + form thêm activity/task.
+- `reassign-button.tsx` — Nút chia lại tự động.
+- `transfer-dialog.tsx` — Dialog chuyển lead (đổi sale/cơ sở, nhập handoverNote).
+- `trial-enroll-widget.tsx` — Xếp con vào lớp trải nghiệm V2; hiện xác nhận override khi đầy chỗ.
+
+### `trial-classes/_components/`
+
+- `config-section.tsx` — Cấu hình số buổi.
+- `create-form.tsx` — Form tạo lớp trải nghiệm.
+- `trial-class-detail.tsx` — Chi tiết lớp: danh sách buổi, điểm danh, gán GV.
+
+### `crm/`
+
+- `commission/_components/statement-actions.tsx` — Nút Duyệt / Mở lại kỳ hoa hồng.
+- `messenger/_components/reply-box.tsx` — Khung nhập và gửi reply Messenger.
+- `webhook-replay/_components/replay-button.tsx` — Nút replay 1 delivery.
+
+## Liên kết liên quan
+
+- [Học viên — vòng đời](/admin/hoc-vien/) — kết quả sau khi chốt deal (`closeLeadAsEnrolled` tạo `Student`).
+- Sau khi cấp tài khoản phụ huynh: phụ huynh đăng nhập tại [Portal phụ huynh](/portal/tong-quan/) — ownership `assertOwnsStudent`.

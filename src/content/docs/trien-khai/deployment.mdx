@@ -1,0 +1,91 @@
+---
+title: Deployment (Vercel + Supabase)
+description: Hạ tầng prod serverless của Sata Robo — topology, env vars, 12 cron job, backup/DR, CI/CD.
+sidebar:
+  order: 1
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> Prod chạy **serverless** trên Vercel (region `hnd1`) + Supabase/Upstash/R2 — **không Docker** (Docker chỉ cho test, xem [Docker & Container](/trien-khai/docker/)). Nguồn: `vercel.json`, `.env.example`, `.claude/rules/prisma-db.md`.
+
+## Topology
+
+```mermaid
+flowchart TB
+    User([Người dùng]) --> Edge[Vercel Edge / CDN]
+    Edge --> Fn[Next.js Serverless Functions<br/>region hnd1]
+    Cron[Vercel Cron — 12 job] --> Fn
+    Fn --> Pooler[(Supabase Pooler<br/>6543 txn / 5432 session)]
+    Pooler --> PG[(PostgreSQL)]
+    Fn --> Redis[(Upstash Redis)]
+    Fn --> R2[(Cloudflare R2)]
+    Fn --> Resend[(Resend)]
+    Fn --> Meta[(Meta / Zalo)]
+    Fn --> Sentry[(Sentry)]
+```
+
+Các "container" (C4) ở đây: xem sơ đồ Container và per-container ở [Docker & Container](/trien-khai/docker/).
+
+<C4View view="containers" height={420} />
+
+## Kết nối Database — Supabase pooler (CRITICAL)
+
+Direct `db.<ref>.supabase.co:5432` chỉ có **IPv6 AAAA** — mạng IPv4 không tới. **Luôn dùng pooler**:
+
+| Biến | Pooler | Cổng | Dùng cho |
+|---|---|---|---|
+| `DATABASE_URL` | transaction pooler | `6543` | runtime serverless (nhiều connection ngắn) |
+| `DIRECT_URL` | session pooler | `5432` | migration (`prisma migrate deploy`) |
+
+Username dạng `postgres.<project-ref>` (KHÔNG phải `postgres`).
+
+## Biến môi trường (nhóm)
+
+| Nhóm | Biến |
+|---|---|
+| **Database** | `DATABASE_URL`, `DIRECT_URL` |
+| **Auth** | `NEXTAUTH_URL`, `NEXTAUTH_SECRET` |
+| **Meta** | `NEXT_PUBLIC_META_PIXEL_ID`, `META_CAPI_TOKEN`, `META_APP_ID`, `META_APP_SECRET`, `META_PAGE_ID`, `META_PAGE_ACCESS_TOKEN`, `META_AD_ACCOUNT_ID` |
+| **Email (Resend)** | `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `RESEND_REPLY_TO`, `EMAIL_FROM` |
+| **Zalo** | `ZALO_OA_ID`, `ZALO_OA_ACCESS_TOKEN`, `ZALO_APP_ID`, `ZALO_APP_SECRET`, `ZALO_OA_REFRESH_TOKEN`, `ZALO_ZNS_TEMPLATE_*`, `ZALO_LIVE` |
+| **Webhook secrets** | `WEBHOOK_FACEBOOK_VERIFY_TOKEN`, `WEBHOOK_FACEBOOK_SECRET`, `WEBHOOK_ZALO_SECRET`, `WEBHOOK_GOOGLE_FORM_SECRET` |
+| **Redis** | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` |
+| **Sentry** | `SENTRY_DSN`, `NEXT_PUBLIC_SENTRY_DSN`, `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_AUTH_TOKEN` |
+| **App** | `NEXT_PUBLIC_APP_URL`, `NODE_ENV` |
+
+:::caution[Bảo mật secret]
+KHÔNG commit `.env*` (chỉ `.env.example`); KHÔNG hardcode — luôn `process.env.X`; không paste secret thật vào chat/doc.
+:::
+
+## Cron jobs (`vercel.json`, 12 job)
+
+| Path | Lịch (cron) | Ý nghĩa |
+|---|---|---|
+| `/api/cron/dispatch-events` | `* * * * *` | mỗi phút — dispatch DomainEvent outbox |
+| `/api/cron/email-queue` | `*/5 * * * *` | 5 phút — gửi EmailQueue |
+| `/api/cron/sla-check` | `*/15 * * * *` | 15 phút — kiểm SLA lead, tạo notification |
+| `/api/cron/zalo-token-refresh` | `0 */6 * * *` | mỗi 6h — refresh token Zalo OA |
+| `/api/cron/class-reminder` | `0 1 * * *` | 01:00 — nhắc buổi học |
+| `/api/cron/renewal-reminder` | `0 2 * * *` | 02:00 — nhắc gia hạn |
+| `/api/cron/marketing-alerts` | `0 2 * * *` | 02:00 — cảnh báo marketing (rule-based) |
+| `/api/cron/debt-reminder` | `0 3 * * *` | 03:00 — nhắc công nợ |
+| `/api/cron/order-debt-reminder` | `0 4 * * *` | 04:00 — nhắc nợ đơn hàng (kỳ trả góp) |
+| `/api/cron/assignment-due-soon` | `0 5 * * *` | 05:00 — nhắc bài tập sắp hạn |
+| `/api/cron/reserve-expiry` | `0 6 * * *` | 06:00 — hết hạn bảo lưu |
+| `/api/cron/retention-scan` | `0 7 * * 1` | thứ Hai 07:00 — quét retention (xoá dữ liệu hết hạn lưu) |
+
+## CI/CD
+
+- **Build command** (Vercel): `prisma generate && next build` (xem `package.json`).
+- Migration prod: `prisma migrate deploy` qua `DIRECT_URL` (session pooler).
+- Mỗi push → Vercel build + deploy; preview deploy cho branch.
+
+## Backup & DR
+
+- Supabase backup tự động; mục tiêu **RPO 24h / RTO 4–8h**.
+- PITR runbook: xem `Document/2-architecture-design/backup-pitr-runbook.md` trong repo.
+
+## Giám sát
+
+- **Sentry** server + edge (`SENTRY_DSN`); **GA4/Pixel** phía client theo consent — xem [SEO & Tracking](/public/seo-tracking/).

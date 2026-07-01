@@ -1,0 +1,424 @@
+---
+title: "SIS chi tiết — Thanh toán & Biên lai"
+description: Cơ chế 2 tầng Sale-Kế toán, idempotency chống double-confirm, optimistic lock chống race condition, và phát biên lai nguyên tử — đọc thẳng từ code R7-04.
+sidebar:
+  order: 5
+---
+
+> Đào sâu module **Thanh toán & Biên lai** — phần toàn vẹn tiền của Finance.
+> Code nguồn: `lib/finance/payment.ts` · `lib/finance/receipt.ts` · `lib/finance/invoice-code.ts` · `app/(admin)/admin/payments/_actions.ts`.
+
+## Vị trí code
+
+| File | Vai trò |
+|---|---|
+| `lib/finance/payment.ts` | Business logic thuần: `recordPayment`, `confirmPayment`, `rejectPayment`, `adjustPayment`, `refundPayment` |
+| `lib/finance/receipt.ts` | Phát biên lai nguyên tử (`issueReceipt`) — gọi **trong** transaction xác nhận |
+| `lib/finance/invoice-code.ts` | Sinh mã hoá đơn `INV-{CS}-{YYYY}-####` qua `Counter` |
+| `app/(admin)/admin/payments/_actions.ts` | Server Actions: auth gate, scope check, Zod validate → gọi lib |
+| `prisma/schema.prisma` | `model Payment` · `model Receipt` · `model IdempotencyKey` · `model Counter` |
+
+---
+
+## 1. Quy trình 2 tầng — Sale ghi nhận → Kế toán xác nhận
+
+### 1.1 Hai state machine độc lập
+
+Mỗi `Payment` có **hai trường trạng thái** độc lập:
+
+**`PaymentSaleStatus`** — do Sale kiểm soát:
+
+```
+RECORDED           // Sale ghi nhận đã thu (trạng thái khởi tạo)
+COLLECT_CONFIRMED  // Sale xác nhận thực thu (chuẩn bị bàn giao kế toán)
+```
+
+**`PaymentAccountantStatus`** — do Kế toán kiểm soát:
+
+```
+PENDING   // chờ kế toán xem xét
+CONFIRMED // kế toán xác nhận → giảm công nợ, sinh Receipt
+REJECTED  // kế toán từ chối (rejectReason bắt buộc)
+REFUNDED  // hoàn tiền (bút toán amount âm, không xóa gốc)
+ADJUSTED  // bản điều chỉnh (trỏ adjustmentOfId = gốc)
+```
+
+### 1.2 State machine diagram
+
+```mermaid
+stateDiagram-v2
+    direction LR
+
+    state "Sale" as S {
+        [*] --> RECORDED : recordPayment()
+        RECORDED --> COLLECT_CONFIRMED : sale xác nhận thực thu
+    }
+
+    state "Kế toán" as A {
+        [*] --> PENDING : (khởi tạo cùng RECORDED)
+        PENDING --> CONFIRMED : confirmPayment() ✓
+        PENDING --> REJECTED : rejectPayment() + reason
+        CONFIRMED --> ADJUSTED : adjustPayment() — bản mới trỏ gốc
+        CONFIRMED --> REFUNDED : refundPayment() — bút toán âm
+    }
+
+    CONFIRMED --> Receipt_ACTIVE : issueReceipt() trong tx
+    REJECTED --> Receipt_VOID : thu hồi ACTIVE receipt (nếu có)
+```
+
+### 1.3 AC5 — Tách nhiệm vụ: người ghi ≠ người xác nhận
+
+Enforce tại Server Action `confirmPaymentAction`:
+
+```ts
+// app/(admin)/admin/payments/_actions.ts
+export async function confirmPaymentAction(paymentId: string, idempotencyKey?: string) {
+  const session = await requireAccountant(); // cần quyền payments:confirm
+  const scope = await loadScopedPayment(session.user.id, paymentId);
+  if (!scope.ok) return { ok: false as const, error: scope.error };
+
+  // AC5 — tách nhiệm vụ: người ghi nhận không được tự xác nhận khoản của mình.
+  if (scope.recordedById && scope.recordedById === scope.uid) {
+    return { ok: false as const, error: "Người ghi nhận không được tự xác nhận khoản của mình" };
+  }
+  // ...
+}
+```
+
+Sale (`SALES_CSM`) chỉ có quyền `payments:record`. Kế toán (`ACCOUNTANT`/`SUPER_ADMIN`) mới có `payments:confirm` — hai role không giao nhau cho thao tác này.
+
+---
+
+## 2. Idempotency — FIX-H8
+
+### 2.1 Vấn đề
+
+Double-click nút "Xác nhận" hoặc mạng retry có thể gửi request `confirmPayment` hai lần, dẫn đến 2 `Receipt` cho cùng 1 khoản.
+
+### 2.2 Hai lớp bảo vệ
+
+**Lớp 1 — State guard `updateMany` (AC8):** chỉ chuyển `CONFIRMED` khi đang `PENDING`. Nếu request song song đã thắng → trả `count=0`, tìm receipt hiện có, không sinh thêm.
+
+**Lớp 2 — Bảng `IdempotencyKey` (FIX-H8):** client tạo 1 UUID mỗi lần bấm nút và truyền vào action. Key được ghi vào `IdempotencyKey` **trong cùng transaction** → request lặp tra key → trả kết quả cũ ngay, không chạy lại nghiệp vụ.
+
+```ts
+// lib/finance/payment.ts — confirmPayment()
+
+// FIX-H8 — đã xử lý key này (request lặp) → trả kết quả cũ, không chạm lại nghiệp vụ.
+if (params.idempotencyKey) {
+  const seen = await db.idempotencyKey.findUnique({ where: { key: params.idempotencyKey } });
+  if (seen?.result) {
+    const r = seen.result as { receiptId?: string | null };
+    return { ok: true, alreadyConfirmed: true, receiptId: r.receiptId ?? undefined };
+  }
+}
+
+// ...trong db.$transaction:
+
+// AC8 — guard chống đua: chỉ chuyển CONFIRMED khi đang PENDING (atomic).
+const upd = await tx.payment.updateMany({
+  where: { id: existing.id, accountantStatus: "PENDING" },
+  data: { accountantStatus: "CONFIRMED", confirmedById: params.confirmedById, confirmedAt: now },
+});
+if (upd.count === 0) {
+  // Một request khác đã xác nhận đồng thời → trả receipt hiện có, KHÔNG sinh thêm.
+  const r = await tx.receipt.findFirst({ where: { paymentId: existing.id } });
+  if (params.idempotencyKey) {
+    await tx.idempotencyKey.create({
+      data: { key: params.idempotencyKey, scope: "payment.confirm", result: { receiptId: r?.id ?? null } },
+    });
+  }
+  return { receiptId: r?.id, raced: true };
+}
+
+// ...sau khi issueReceipt thành công:
+
+// FIX-H8 — ghi key trong CÙNG tx → double-submit sau trả kết quả này (không sinh Receipt thứ 2).
+if (params.idempotencyKey) {
+  await tx.idempotencyKey.create({
+    data: { key: params.idempotencyKey, scope: "payment.confirm", result: { receiptId: receipt.id } },
+  });
+}
+```
+
+### 2.3 Schema `IdempotencyKey`
+
+```prisma
+model IdempotencyKey {
+  id        String   @id @default(cuid())
+  key       String   @unique         // UUID do client tạo mỗi lần bấm
+  scope     String?                  // "payment.confirm" | "convert" | ...
+  result    Json?                    // { receiptId } để trả lại khi trùng
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([scope, createdAt])
+}
+```
+
+---
+
+## 3. Optimistic lock — FIX-H9
+
+### 3.1 Vấn đề
+
+Khi 2 người kế toán mở cùng màn hình và thao tác `rejectPayment` / `adjustPayment` / `refundPayment` trên cùng khoản, người bấm sau có thể ghi đè mà không hay biết người kia đã sửa.
+
+### 3.2 Cơ chế `expectedUpdatedAt`
+
+Client truyền `Payment.updatedAt` đọc lúc tải trang. Tầng lib so sánh trong điều kiện `updateMany`:
+
+```ts
+// lib/finance/payment.ts — rejectPayment()
+
+const upd = await tx.payment.updateMany({
+  where: {
+    id: existing.id,
+    // FIX-H9 — ghi có điều kiện updatedAt; 0 row ⇒ người khác vừa sửa → STALE_WRITE.
+    ...(expectedAt ? { updatedAt: expectedAt } : {}),
+  },
+  data: {
+    accountantStatus: "REJECTED",
+    confirmedById: params.confirmedById,
+    confirmedAt: new Date(),
+    rejectReason: params.reason.trim(),
+  },
+});
+if (upd.count === 0) return { stale: true as const };
+```
+
+```ts
+// lib/finance/payment.ts — adjustPayment() và refundPayment()
+
+// FIX-H9 — "touch" bản gốc có điều kiện updatedAt để chốt lock (bản gốc không đổi
+// nội dung nhưng updatedAt bump → chặn 2 người điều chỉnh trên cùng snapshot cũ).
+if (expectedAt) {
+  const lock = await tx.payment.updateMany({
+    where: { id: original.id, updatedAt: expectedAt },
+    data: { updatedAt: now },
+  });
+  if (lock.count === 0) return { stale: true as const };
+}
+```
+
+### 3.3 Mã lỗi `STALE_WRITE`
+
+```ts
+// lib/finance/payment.ts
+export const STALE_WRITE = "STALE_WRITE" as const;
+```
+
+Khi hàm trả `{ ok: false, error: STALE_WRITE }`, Server Action truyền thẳng về FE. FE map `STALE_WRITE` → toast "Người khác vừa sửa, tải lại" + reload trang để lấy `updatedAt` mới.
+
+---
+
+## 4. Phát biên lai (`issueReceipt`)
+
+### 4.1 Nguyên tắc
+
+- Biên lai được phát **nguyên tử trong cùng transaction** xác nhận khoản → không bao giờ có khoản `CONFIRMED` mà thiếu `Receipt`.
+- Biên lai chỉ có trạng thái `ACTIVE` lúc mới sinh; thu hồi khi khoản bị `REJECTED` sau đó (→ `VOID`).
+- Phụ huynh **chỉ thấy** biên lai ở trạng thái `CONFIRMED` qua Portal (cross-link `/portal/lich-hoc-phi/`).
+
+### 4.2 Mã biên lai — định dạng `RCP-{CENTER}-{YY}-{SEQ}`
+
+```ts
+// lib/finance/receipt.ts
+export async function issueReceipt(params: {
+  enrollmentId: string;
+  paymentId: string;
+  issuedById?: string | null;
+  centerCode: string; // mã OrgUnit (vd "CS1") — truyền từ confirmPayment
+  tx: TxClient;       // transaction client — KHÔNG gọi ngoài tx
+  now?: Date;         // cố định để test deterministic
+}): Promise<Receipt> {
+  const now = params.now ?? new Date();
+  const cc = sanitize(params.centerCode) || "SR"; // CS_1 → CS1 (bỏ ký tự đặc biệt)
+  const y = yy(now);                              // 2 chữ số năm: "26"
+  const seq = await nextSeq(`receipt:${cc}:${y}`, params.tx); // atomic Counter
+  const code = `RCP-${cc}-${y}-${String(seq).padStart(4, "0")}`;
+
+  return params.tx.receipt.create({
+    data: {
+      code,           // vd "RCP-CS1-26-0001"
+      enrollmentId: params.enrollmentId,
+      paymentId: params.paymentId,
+      issuedById: params.issuedById ?? null,
+      issuedAt: now,
+      status: "ACTIVE",
+    },
+  });
+}
+```
+
+Sequence (`Counter`) tự tăng atomic qua `upsert { update: { lastValue: increment 1 } }` — không race, không khoảng trống.
+
+### 4.3 Mã hoá đơn — so sánh với mã biên lai
+
+| Loại \| Format \| Key Counter \| Hàm sinh |
+|---|---|---|---|
+| Biên lai (Receipt) \| `RCP-{CC}-{YY}-####` \| `receipt:{CC}:{YY}` \| `issueReceipt()` trong `receipt.ts` |
+| Hoá đơn (Invoice) \| `INV-{CC}-{YYYY}-####` \| `invoice:{CC}:{YYYY}` \| `nextInvoiceCode()` trong `invoice-code.ts` |
+
+```ts
+// lib/finance/invoice-code.ts
+export function formatInvoiceCode(centerCode: string, year: number, seq: number): string {
+  return `INV-${centerCode}-${year}-${String(seq).padStart(4, "0")}`;
+}
+
+export async function nextInvoiceCode(
+  tx: Prisma.TransactionClient,
+  centerCode: string,
+  year: number,
+): Promise<string> {
+  const key = `invoice:${centerCode}:${year}`;
+  const counter = await tx.counter.upsert({
+    where: { key },
+    update: { lastValue: { increment: 1 } },
+    create: { key, lastValue: 1 },
+  });
+  return formatInvoiceCode(centerCode, year, counter.lastValue);
+}
+```
+
+Biên lai dùng 2 chữ số năm (`YY`), hoá đơn dùng 4 chữ số (`YYYY`) — hai sequence riêng biệt.
+
+### 4.4 Schema `Receipt`
+
+```prisma
+model Receipt {
+  id           String        @id @default(cuid())
+  code         String        @unique  // RCP-CS1-26-0001
+  enrollmentId String
+  enrollment   Enrollment    @relation("EnrollmentReceipts", ...)
+  paymentId    String
+  payment      Payment       @relation(...)
+  issuedById   String?
+  issuedAt     DateTime      @default(now()) @db.Timestamptz(6)
+  status       ReceiptStatus @default(ACTIVE) // ACTIVE | VOID
+
+  updatedAt DateTime  @updatedAt @default(now()) @db.Timestamptz(6)
+  deletedAt DateTime? @db.Timestamptz(6) // soft-delete tài chính
+
+  @@index([enrollmentId])
+  @@index([paymentId])
+}
+```
+
+---
+
+## 5. Sequence diagram — toàn bộ luồng
+
+```mermaid
+sequenceDiagram
+    actor Sale
+    actor Ketoan as Kế toán
+    participant Action as _actions.ts
+    participant Lib as payment.ts
+    participant DB as PostgreSQL tx
+
+    Sale->>Action: recordPaymentAction(orderId, amount, method, paidDate)
+    Action->>Action: requireRecord() — can(payments:record)
+    Action->>Action: scopedDb(actor).order.findUnique — chống IDOR
+    Action->>Lib: recordPayment({ orderId, amount, recordedById })
+    Lib->>DB: payment.create(saleStatus=RECORDED, accountantStatus=PENDING)
+    Lib->>DB: writeAudit(CREATE)
+    DB-->>Action: { ok:true, paymentId }
+    Action-->>Sale: paymentId
+
+    Ketoan->>Action: confirmPaymentAction(paymentId, idempotencyKey)
+    Action->>Action: requireAccountant() — can(payments:confirm)
+    Action->>Action: AC5: recordedById ≠ confirmedById
+    Action->>Lib: confirmPayment({ paymentId, confirmedById, idempotencyKey })
+
+    Lib->>DB: idempotencyKey.findUnique(key) — FIX-H8 lớp 1
+    alt key đã tồn tại
+        DB-->>Lib: { receiptId } cũ
+        Lib-->>Action: { ok:true, alreadyConfirmed:true, receiptId }
+    else key mới
+        Lib->>DB: BEGIN TRANSACTION
+        DB->>DB: payment.updateMany(where accountantStatus=PENDING) — AC8
+        alt count=0 (race, ai đó vừa confirm)
+            DB->>DB: receipt.findFirst(paymentId)
+            DB->>DB: idempotencyKey.create(key, result)
+            DB-->>Lib: { receiptId, raced:true }
+        else count=1
+            DB->>DB: issueReceipt → counter.upsert → receipt.create(ACTIVE)
+            DB->>DB: writeAudit(STATUS_CHANGE, receiptCode)
+            DB->>DB: publishEvent("payment.confirmed")
+            DB->>DB: idempotencyKey.create(key, { receiptId }) — FIX-H8 lớp 2
+            DB-->>Lib: COMMIT { receiptId }
+        end
+        Lib-->>Action: { ok:true, alreadyConfirmed:false, receiptId }
+    end
+
+    Action->>Action: revalidatePath("/payments") + revalidatePath("/cong-no")
+    Action-->>Ketoan: { ok:true, receiptId }
+```
+
+---
+
+## 6. Các thao tác kế toán khác
+
+### 6.1 `rejectPayment` — từ chối (bắt buộc `reason`)
+
+```ts
+// lib/finance/payment.ts
+export async function rejectPayment(params: {
+  paymentId: string;
+  confirmedById: string;
+  reason: string;              // bắt buộc, trim ≥1 ký tự
+  expectedUpdatedAt?: Date | string; // FIX-H9 optimistic lock
+}): Promise<Ok<{ voidedReceiptIds: string[] }> | Fail>
+```
+
+Nếu khoản đã có `Receipt` trạng thái `ACTIVE` → thu hồi toàn bộ (`status=VOID`) trong cùng transaction, ghi audit `voidedReceipts`.
+
+### 6.2 `adjustPayment` — điều chỉnh (KHÔNG sửa bản gốc)
+
+Tạo bản ghi `Payment` **mới** với `accountantStatus=ADJUSTED` và `adjustmentOfId=<id bản gốc>`. Bản gốc bị "touch" (`updatedAt = now`) để chốt optimistic lock — nội dung không đổi. `reason` bắt buộc.
+
+### 6.3 `refundPayment` — hoàn tiền (bút toán âm)
+
+Tạo bản ghi `Payment` **mới** với `amount = -(số tiền hoàn)` và `accountantStatus=REFUNDED`. Bản gốc vẫn nguyên (không hard-delete, không void). `reason` bắt buộc.
+
+> Cả `adjust` và `refund` đều dùng `adjustmentOfId` trỏ về bản gốc — có thể trace chuỗi điều chỉnh qua `Payment.adjustments[]`.
+
+---
+
+## 7. Cách ly cơ sở (`scopedDb`)
+
+Tất cả list query trong `_actions.ts` đều qua `scopedDb(actor)`:
+
+```ts
+export async function queryPayments(filters: PaymentFilters) {
+  const session = await requireRecord();
+  const sdb = scopedDb(await resolveActor(session.user.id));
+  // sdb tự lọc centerId theo scope actor — CS1 không thấy khoản CS2
+  const rows = await sdb.payment.findMany({ ... });
+  return rows;
+}
+```
+
+`loadScopedPayment` (helper dùng chung cho confirm/reject/adjust/refund) thêm `passesScope("Payment", row, actor)` để chặn IDOR khi truy cập by-id.
+
+---
+
+## 8. Audit trail
+
+Mỗi bước đều ghi `writeAudit` với `module: "finance"`, `entityType: "Payment"`:
+
+| Thao tác \| `action` \| Ghi thêm |
+|---|---|---|
+| Ghi nhận (`recordPayment`) \| `CREATE` \| `amount`, `method`, `saleStatus`, `accountantStatus` |
+| Xác nhận (`confirmPayment`) \| `STATUS_CHANGE` \| `oldValues`, `newValues.receiptCode` |
+| Từ chối (`rejectPayment`) \| `STATUS_CHANGE` \| `voidedReceipts`, `reason` |
+| Điều chỉnh (`adjustPayment`) \| `CREATE` \| `adjustmentOfId`, `amount`, `reason` |
+| Hoàn tiền (`refundPayment`) \| `CREATE` \| `adjustmentOfId`, `amount < 0`, `reason` |
+
+---
+
+## Tham khảo thêm
+
+- [Tài chính tổng quan](/admin/tai-chinh/) — ngữ cảnh module Finance
+- [Hoàn phí & Công nợ](/sis-finance/hoan-phi-cong-no/) — tính toán công nợ sau khi khoản CONFIRMED
+- [Đơn hàng](/sis-finance/don-hang/) — `Order` là cha của mọi `Payment`

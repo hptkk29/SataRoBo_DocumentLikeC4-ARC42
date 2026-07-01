@@ -1,0 +1,309 @@
+---
+title: "SIS chi tiết — Enrollment & Định giá"
+description: Vòng đời ghi danh (EnrollmentStatus), state machine, engine tính giá snapshot, và quan hệ Student–Class–Course đọc thẳng từ code.
+sidebar:
+  order: 3
+---
+
+> Đào sâu module **Ghi danh & Định giá** (`app/(admin)/admin/enrollments/`) và `lib/finance/pricing.ts`, `lib/enrollments/status.ts`. Mọi mô tả lấy từ code thật — enum, Server Action, `$transaction`.
+
+## Vị trí code
+
+```
+app/(admin)/admin/
+└── enrollments/
+    ├── page.tsx                     # Danh sách ghi danh
+    ├── new/page.tsx                 # Tạo ghi danh mới (form)
+    ├── [id]/edit/page.tsx           # Sửa ghi danh
+    ├── _actions.ts                  # 7 Server Action (CRUD + workflow D5)
+    └── _components/
+        ├── enroll-form.tsx          # Form ghi danh học viên vào lớp
+        ├── change-status-dialog.tsx # Dialog đổi trạng thái (D5 workflow)
+        ├── transfer-dialog.tsx      # Dialog chuyển lớp
+        └── delete-enrollment-button.tsx
+
+lib/
+├── enrollments/
+│   └── status.ts          # ENROLLMENT_TRANSITIONS · canTransition()
+├── enrollment-status.ts   # ENROLLMENT_ACTIVE_STATUSES (bộ "đang thuộc lớp")
+└── finance/
+    └── pricing.ts         # computeEnrollmentPrice() — nguồn chân lý tính giá (R7-03)
+
+lib/courses/
+└── pricing.ts             # resolveCoursePrice() · diffPriceFields() · auditPackagePriceChange()
+```
+
+## 1. EnrollmentStatus — bảng đầy đủ
+
+Enum khai báo trong `prisma/schema.prisma`:
+
+```ts
+enum EnrollmentStatus {
+  // Legacy (giữ lại cho back-compat với row cũ)
+  ACTIVE
+  CANCELLED
+
+  // D5 workflow (luồng chính từ Phase D5 trở đi)
+  PENDING
+  CONFIRMED
+  STUDYING
+  PAUSED
+  COMPLETED
+  WITHDREW
+  TRANSFERRED
+}
+```
+
+| Status | Ý nghĩa | Terminal? |
+|---|---|---|
+| `PENDING` | Chờ xếp lớp — mới tạo bởi `enrollStudent()` | Không |
+| `CONFIRMED` | Đã xếp lớp, chưa khai giảng | Không |
+| `STUDYING` | Đang học (D5 flow — khai giảng) | Không |
+| `ACTIVE` | Đang học (legacy — giữ back-compat) | Không |
+| `PAUSED` | Bảo lưu — vẫn thuộc lớp, điểm danh/sĩ số vẫn thấy | Không |
+| `COMPLETED` | Hoàn thành khoá | **Terminal** |
+| `WITHDREW` | Rút khoá | **Terminal** |
+| `TRANSFERRED` | Đã chuyển lớp (enrollment cũ đóng) | **Terminal** |
+| `CANCELLED` | Hủy (legacy) | **Terminal** |
+
+**Bộ "đang thuộc lớp"** (`lib/enrollment-status.ts`): `ACTIVE | CONFIRMED | STUDYING | PAUSED`. Dùng cho sĩ số, điểm danh, cổng portal:
+
+```ts
+// lib/enrollment-status.ts — A2: nguồn chân lý DUY NHẤT
+export const ENROLLMENT_ACTIVE_STATUSES = [
+  "ACTIVE",
+  "CONFIRMED",
+  "STUDYING",
+  "PAUSED",
+] as const satisfies readonly EnrollmentStatus[];
+```
+
+**Sĩ số chặn lớp đầy** (`_actions.ts`): `PENDING | CONFIRMED | STUDYING | ACTIVE` được đếm vào `CAPACITY_COUNT_STATUSES` — PAUSED vẫn giữ chỗ trong điểm danh nhưng KHÔNG đếm vào sĩ số tối đa.
+
+## 2. State machine — chuyển trạng thái hợp lệ
+
+Nguồn: `lib/enrollments/status.ts` (FIX-H4):
+
+```ts
+export const ENROLLMENT_TRANSITIONS: Record<EnrollmentStatus, EnrollmentStatus[]> = {
+  PENDING:     ["CONFIRMED", "CANCELLED"],
+  CONFIRMED:   ["STUDYING", "ACTIVE", "WITHDREW", "CANCELLED"],
+  STUDYING:    ["PAUSED", "COMPLETED", "WITHDREW", "TRANSFERRED"],
+  ACTIVE:      ["PAUSED", "COMPLETED", "WITHDREW", "TRANSFERRED"],
+  PAUSED:      ["STUDYING", "ACTIVE", "WITHDREW", "TRANSFERRED"],
+  COMPLETED:   [], // terminal
+  WITHDREW:    [], // terminal
+  TRANSFERRED: [], // terminal
+  CANCELLED:   [], // terminal
+};
+
+export function canTransition(from: EnrollmentStatus, to: EnrollmentStatus): boolean {
+  return ENROLLMENT_TRANSITIONS[from]?.includes(to) ?? false;
+}
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : enrollStudent()
+    PENDING --> CONFIRMED : changeEnrollmentStatus
+    PENDING --> CANCELLED : changeEnrollmentStatus
+    CONFIRMED --> STUDYING : changeEnrollmentStatus
+    CONFIRMED --> ACTIVE : changeEnrollmentStatus (legacy)
+    CONFIRMED --> WITHDREW : changeEnrollmentStatus
+    CONFIRMED --> CANCELLED : changeEnrollmentStatus
+    STUDYING --> PAUSED : changeEnrollmentStatus (bảo lưu)
+    STUDYING --> COMPLETED : changeEnrollmentStatus
+    STUDYING --> WITHDREW : changeEnrollmentStatus
+    STUDYING --> TRANSFERRED : transferEnrollment()
+    ACTIVE --> PAUSED : changeEnrollmentStatus
+    ACTIVE --> COMPLETED : changeEnrollmentStatus
+    ACTIVE --> WITHDREW : changeEnrollmentStatus
+    ACTIVE --> TRANSFERRED : transferEnrollment()
+    PAUSED --> STUDYING : changeEnrollmentStatus (mở bảo lưu)
+    PAUSED --> ACTIVE : changeEnrollmentStatus
+    PAUSED --> WITHDREW : changeEnrollmentStatus
+    PAUSED --> TRANSFERRED : transferEnrollment()
+    COMPLETED --> [*]
+    WITHDREW --> [*]
+    TRANSFERRED --> [*]
+    CANCELLED --> [*]
+```
+
+**Guard quan trọng** trong `changeEnrollmentStatus`:
+- Gọi `canTransition(current, new)` → trả `INVALID_TRANSITION` nếu vi phạm.
+- Enrollment đang `TRANSFERRED` → chặn cứng (không cho đổi trạng thái nữa).
+- Khi chuyển VÀO `CAPACITY_COUNT_STATUSES` từ trạng thái không đếm sĩ số (vd PAUSED → CONFIRMED): re-check sĩ số trong transaction Serializable (chống TOCTOU).
+
+**Timestamps tự động ghi** khi đổi trạng thái:
+
+| Chuyển sang | Timestamp ghi |
+|---|---|
+| `CONFIRMED` | `confirmedAt = now()` |
+| `STUDYING` | `startedAt = now()` |
+| `COMPLETED` \| `WITHDREW` | `endedAt = now()` |
+
+Mọi đổi trạng thái đều ghi `EnrollmentAuditLog` (enrollmentId, fromStatus, toStatus, changedByUserId, reason bắt buộc ≥ 5 ký tự) trong cùng transaction.
+
+## 3. Quan hệ Enrollment — sơ đồ thực thể
+
+```mermaid
+erDiagram
+    Student ||--o{ Enrollment : "ghi danh"
+    "Class" ||--o{ Enrollment : "thuộc lớp"
+    Course ||--o{ Enrollment : "snapshot courseId"
+    CoursePackage ||--o{ OrderItem : "đặt hàng"
+    Course ||--o{ CourseDiscount : "ưu đãi theo khoá"
+    Enrollment ||--o{ Payment : "R7-04"
+    Enrollment ||--o{ Receipt : "R7-04"
+    Enrollment ||--o{ OrderItem : "Phase 5.6"
+    Enrollment ||--o{ EnrollmentAuditLog : "lịch sử đổi trạng thái"
+    Enrollment }o--o| Enrollment : "transferredTo (chuyển lớp)"
+```
+
+**Fields giá snapshot** (ghi tại thời điểm convert/R7-05, bất biến khi đổi bảng giá sau):
+
+| Field | Kiểu | Ý nghĩa |
+|---|---|---|
+| `listPrice` | `Int?` | Giá niêm yết tại thời điểm chốt |
+| `discountType` | `String?` | `CourseDiscountType` áp dụng (snapshot dạng string) |
+| `discountAmount` | `Int?` | Số tiền giảm thực tế (VND) |
+| `finalPrice` | `Int?` | Phải thu sau giảm (≥ 0) |
+| `tuition` | `Int?` | Field legacy — giữ 2-phase; helper fallback nếu `finalPrice` null |
+
+Khi tạo mới bằng `enrollStudent()` (D5 workflow): status khởi tạo luôn là `PENDING`; giá chưa pin — được pin khi chuyển sang bước convert/R7-05.
+
+## 4. Engine định giá — `lib/finance/pricing.ts`
+
+Hàm `computeEnrollmentPrice` là **nguồn chân lý duy nhất (R7-03)** — thuần (pure, không I/O):
+
+```ts
+// lib/finance/pricing.ts
+export function computeEnrollmentPrice(input: {
+  listPrice: number;
+  discount: { type: CourseDiscountType; value: number } | null;
+}): {
+  listPrice: number;
+  discountType: string | null;
+  discountAmount: number;
+  finalPrice: number;
+}
+```
+
+### Công thức tính theo từng loại chiết khấu
+
+| `CourseDiscountType` | Cách tính `discountAmount` | Ghi chú |
+|---|---|---|
+| `PERCENT` | `round(listPrice × clamp(value, 0, 100) / 100)` | value = % |
+| `SCHOLARSHIP` | Tương tự `PERCENT` | Học bổng đặc biệt, có điều kiện |
+| `AMOUNT` | `max(0, value)` | value = VND giảm trực tiếp |
+| `PROGRAM` | Tương tự `AMOUNT` | Ưu đãi combo/đợt — xử lý như AMOUNT |
+| *(null)* | `0` | Không có discount → `finalPrice = listPrice` |
+
+**Clamp bắt buộc:**
+```
+discountAmount = min(discountAmount, listPrice)   // không giảm quá giá gốc
+finalPrice     = max(0, listPrice − discountAmount) // không âm
+```
+
+**Ví dụ từ test** (`lib/finance/pricing.test.ts`):
+
+```ts
+// listPrice = 10,000,000 VND
+computeEnrollmentPrice({ listPrice: 10_000_000, discount: { type: "PERCENT", value: 10 } })
+// → { discountAmount: 1_000_000, finalPrice: 9_000_000 }
+
+computeEnrollmentPrice({ listPrice: 10_000_000, discount: { type: "AMOUNT", value: 500_000 } })
+// → { discountAmount: 500_000, finalPrice: 9_500_000 }
+
+computeEnrollmentPrice({ listPrice: 10_000_000, discount: { type: "SCHOLARSHIP", value: 100 } })
+// → { discountAmount: 10_000_000, finalPrice: 0 }
+
+computeEnrollmentPrice({ listPrice: 10_000_000, discount: { type: "PROGRAM", value: 2_000_000 } })
+// → { discountAmount: 2_000_000, finalPrice: 8_000_000 }
+```
+
+### Cấu hình ưu đãi theo khóa — `CourseDiscount`
+
+```
+model CourseDiscount {
+  courseId   String
+  type       CourseDiscountType
+  value      Int      // AMOUNT: VND; PERCENT/SCHOLARSHIP: %; PROGRAM: tùy note
+  active     Boolean
+  validFrom  DateTime?
+  validTo    DateTime?
+}
+```
+
+Ưu đãi áp toàn hệ thống theo `courseId` (không phân biệt center — QĐ-9). Một khóa có thể có nhiều `CourseDiscount` cùng loại; caller chọn discount phù hợp trước khi truyền vào `computeEnrollmentPrice`.
+
+### Giá gói — `CoursePackage`
+
+`lib/courses/pricing.ts` cung cấp 3 field giá trên `CoursePackage`:
+
+| Field | Ý nghĩa |
+|---|---|
+| `priceOriginal` | Giá niêm yết chính thức |
+| `priceEarlyBird` | Giá ưu đãi đăng ký sớm |
+| `priceMember` | Giá thành viên |
+
+Hàm `resolveCoursePrice(dbPkg, fallback)` ưu tiên DB, fallback về hardcode khi null:
+
+```ts
+// lib/courses/pricing.ts
+export function resolveCoursePrice(
+  dbPkg: DbPackagePrice | null | undefined,
+  fallback: { listPrice: number; earlyBirdPrice?: number },
+): ResolvedPrice {
+  return {
+    listPrice:      dbPkg?.priceOriginal  ?? fallback.listPrice,
+    earlyBirdPrice: dbPkg?.priceEarlyBird ?? fallback.earlyBirdPrice,
+  };
+}
+```
+
+**Audit đổi giá gói** (`auditPackagePriceChange`): so sánh `diffPriceFields(oldP, newP)` → chỉ ghi `AuditLog` khi có field thực sự thay đổi (`PRICE_CHANGE` action, module `course-package`).
+
+## 5. Xếp lớp & chuyển lớp
+
+### Ghi danh vào lớp (`enrollStudent`)
+
+Quyền: `enrollments:create`. Chạy Serializable transaction (FIX-C4 chống TOCTOU):
+
+1. Pre-check: lớp tồn tại, không `CANCELLED/COMPLETED`, sĩ số chưa đầy, học viên không trùng, khoá tiên quyết OK (`checkPrerequisites`).
+2. Trong tx: đếm lại `CAPACITY_COUNT_STATUSES` (re-check), `enrollment.create({ status: "PENDING" })`.
+3. Lỗi `CLASS_FULL` → rollback, trả mã lỗi nghiệp vụ (`EnrollmentWorkflowError`).
+
+**Kiểm tra khoá tiên quyết** (`checkPrerequisites`): tra `CoursePrerequisite` của `courseId` → tìm enrollment `status: "COMPLETED"` của học viên cho các khoá yêu cầu. Thiếu → trả tên khoá còn thiếu, ngăn ghi danh.
+
+**Soft-delete** (`deleteEnrollmentAction`): chặn nếu đã phát sinh dữ liệu tài chính (`payments + orderItems + receipts + reserves > 0`) — yêu cầu dùng "hủy đăng ký" thay vì xóa cứng.
+
+### Chuyển lớp (`transferEnrollment`)
+
+Quyền: `enrollments:transfer`. Trong Serializable transaction:
+1. Đặt enrollment cũ → `TRANSFERRED` (ghi `transferredToId`, `transferReason`, `endedAt`).
+2. Tạo enrollment mới ở lớp đích với `status: "CONFIRMED"`, `confirmedAt = now()`, notes ghi rõ nguồn.
+3. Ghi `EnrollmentAuditLog` cho cả enrollment cũ lẫn mới (`extraData` chứa cross-link id).
+
+> Chuyển lớp liên cơ sở: xem trang [Lớp & Lịch học](/admin/lop-lich-hoc/).
+
+## 6. Cascade từ vòng đời Student
+
+Khi Student bảo lưu (`reserveStudentAction`) trong cùng transaction:
+- Enrollment `STUDYING → PAUSED` (tất cả enrollment đang hoạt động).
+- Ghi `EnrollmentAuditLog` cho từng enrollment.
+
+Khi Student mở bảo lưu (`resumeStudentReserveAction`):
+- Enrollment `PAUSED → STUDYING`.
+
+Khi Student rút khoá (`withdrawStudentAction`):
+- Enrollment `[PENDING, CONFIRMED, STUDYING, PAUSED] → WITHDREW`.
+- Sau đó gọi `suggestEnrollmentRefund` (`lib/finance/refund`) để gợi ý hoàn phí.
+
+Xem chi tiết cascade: [Học viên (vòng đời)](/admin/hoc-vien/).
+
+## 7. Liên kết chéo
+
+- Đơn hàng & thanh toán gắn với enrollment: [Tài chính — Đơn hàng](/sis-finance/don-hang/)
+- Lớp học, sĩ số, lịch buổi: [Lớp & Lịch học](/admin/lop-lich-hoc/)
+- Vòng đời học viên (cascade bảo lưu/rút): [Học viên](/admin/hoc-vien/)

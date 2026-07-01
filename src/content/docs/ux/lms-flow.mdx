@@ -1,0 +1,346 @@
+---
+title: "UI/UX — Luồng LMS (Admin)"
+description: Mô tả tương tác thực tế của giáo viên và quản lý trong luồng LMS Admin — từ tạo lớp, điểm danh, học bù đến học bạ năng lực.
+sidebar:
+  order: 4
+---
+
+> Tài liệu này mô tả **tương tác thực tế** người dùng trong các module LMS Admin, đọc thẳng từ code component. Nguồn: `app/(admin)/admin/classes/`, `attendance/`, `hoc-bu/`, `lich/`, `report-cards/`, `sessions/`.
+
+---
+
+## 1. Danh sách & tạo lớp
+
+### 1.1 Trang danh sách (`/admin/classes`)
+
+Bảng lớp học với các cột: **Tên lớp** (+ mã lớp nhỏ bên dưới) · **Khoá học** · **Cơ sở / Phòng** · **Lịch** (badge ngày-giờ dạng `T2 · T5 17:00–19:00`) · **GV chính** · **Sức chứa** (enrolled/max) · **Khai giảng** · **Trạng thái**.
+
+Trạng thái lớp (badge màu):
+
+| Trạng thái | Màu | Ý nghĩa |
+|---|---|---|
+| `PLANNED` | Xám | Đang lên kế hoạch |
+| `RECRUITING` | Vàng | Tuyển sinh |
+| `PENDING_APPROVAL` | Cam | Chờ quản lý duyệt |
+| `ACTIVE` | Xanh lá | Đang dạy |
+| `COMPLETED` | Xanh dương | Hoàn thành |
+| `CANCELLED` | Đỏ | Đã huỷ |
+
+Bộ lọc (GET form): tìm tên/mã lớp (text) · trạng thái · cơ sở · khoá học · giáo viên → nút **Áp dụng bộ lọc**. Giáo viên chỉ thấy lớp mình phụ trách (`classes:view-own`), quản lý thấy tất cả (`classes:view-all`).
+
+Hành động hàng: **Sửa** (link `/classes/[id]/edit`) · **Xoá** (`ClassDeleteButton` — confirm 2-click).
+
+Header: nút **Thêm lớp** (tím `#7C3AED`) + **Import Excel** (hiện khi có `classes:create`).
+
+### 1.2 Form tạo/sửa lớp (`ClassForm`)
+
+Component `'use client'`. Submit qua `onSubmit + preventDefault` (giữ state khi lỗi validation, không để React 19 tự reset).
+
+**Phần 1 — Thông tin lớp học:**
+- Tên lớp (bắt buộc) · Mã lớp (tuỳ chọn, duy nhất)
+- Khoá học (Select có `<optgroup>` theo nhóm) · Đơn vị (OrgUnit) · Trạng thái
+- Nhóm lớp cố định (tuỳ chọn — kế thừa lộ trình Sata 3→4→5…)
+- **Giáo trình áp dụng** (chỉ khi tạo mới): select version ACTIVE mới nhất của khoá — chốt snapshot vào lớp và sinh kế hoạch buổi. Nếu khoá chưa có giáo trình ACTIVE → hiện cảnh báo đỏ, block tạo lớp.
+
+**Phần 2 — Phân công:**
+- Phòng học (lọc theo cơ sở của đơn vị đã chọn) · GV chính · Trợ giảng (không trùng GV chính)
+- Ngày khai giảng (bắt buộc) · Ngày bế giảng (tuỳ chọn)
+- Lịch học trong tuần: checkbox T2–T7/CN (multi-select, lưu mảng số)
+- Giờ bắt đầu · Giờ kết thúc · Số HS tối đa
+- Ghi chú nội bộ (textarea)
+
+Nút: **Tạo lớp** / **Cập nhật** (tím) + **Huỷ** (trắng viền). Trạng thái `PENDING_APPROVAL` không cho chọn tay — chỉ set tự động khi sale nhấn "Gửi duyệt".
+
+```tsx
+// Gửi form — giữ state khi lỗi:
+async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+  e.preventDefault();
+  const res = isEdit ? await updateClass(cls!.id, formData) : await createClass(formData);
+  if (res?.error) { setError(res.error); setPending(false); }
+  // Thành công → server action redirect (không tới đây)
+}
+```
+
+### 1.3 Workflow duyệt lớp (`ClassApprovalActions`)
+
+Component `'use client'` dùng `useTransition` + `toast` từ `sonner`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PLANNED: tạo lớp
+    PLANNED --> RECRUITING: sale cập nhật status thủ công
+    PLANNED --> PENDING_APPROVAL: submitClassForApproval (nút "Gửi duyệt")
+    RECRUITING --> PENDING_APPROVAL: submitClassForApproval
+    PENDING_APPROVAL --> ACTIVE: approveClass → toast "Đã duyệt — lớp chính thức hoạt động"
+    PENDING_APPROVAL --> PLANNED: rejectClass (lý do ≥ 5 ký tự) → toast "Đã trả lại lớp"
+    ACTIVE --> COMPLETED: hoàn thành
+    ACTIVE --> CANCELLED: huỷ
+```
+
+**Nút hiện theo trạng thái:**
+- `PLANNED` / `RECRUITING` + có `canSubmit` → **Gửi duyệt** (màu vàng `amber-500`)
+- `PENDING_APPROVAL` + có `canApprove` → **Duyệt → ACTIVE** (xanh `emerald-600`) + **Trả lại** (viền đỏ); khi nhấn "Trả lại" mở inline input lý do → **Xác nhận trả lại** (disabled khi lý do < 5 ký tự)
+- `ACTIVE` → badge "Lớp đã duyệt, đang hoạt động (bởi [tên])"
+- `COMPLETED` / `CANCELLED` → text tĩnh
+
+---
+
+## 2. Buổi học & lịch tháng
+
+### 2.1 Danh sách buổi học (`/admin/sessions`)
+
+Bảng với cột: **Thời gian** (ngày giờ + badge "Sắp tới" / "Đã diễn ra") · **Lớp / Chủ đề** · **Điểm danh** (badge số bản ghi) · **Thao tác**.
+
+Bộ lọc: tab scope `upcoming` (mặc định) / `past` / `all` + dropdown lọc lớp.
+
+Banner ngày nghỉ: hiển thị danh sách ngày nghỉ 90 ngày tới (từ `Holiday`), chú thích "buổi trùng đã được tự dời".
+
+Thao tác mỗi hàng (icon button):
+- **Điểm danh** (`ClipboardCheck`) → link `/attendance?sessionId=[id]`
+- **Chi tiết / Checklist** (`ListChecks`) → link `/sessions/[id]`
+- **Sửa** (`Pencil`) → link `/sessions/[id]/edit`
+- **Xoá** (`Trash2`) — confirm có cảnh báo số bản ghi điểm danh sẽ bị xoá
+
+Giáo viên chỉ thấy buổi thuộc lớp mình (`teacherId` / `assistantId`).
+
+### 2.2 Hoàn tất buổi (`CompleteSession`)
+
+Nút **Hoàn tất buổi** (viền xanh lá, icon `CheckCircle2`) trong trang chi tiết buổi học `/classes/[id]/session/`. Nhấn mở inline form:
+
+- GV thực dạy (Select, mặc định theo GV lớp) · Phòng thực tế
+- Bắt đầu thực tế / Kết thúc thực tế (`datetime-local`)
+- **Nhận xét lớp** (textarea — mọi phụ huynh trong lớp đều thấy trên Portal)
+- **Giao bài kiểm tra của buổi**: radio `NOW` (hạn mặc định) / `CUSTOM_DUE` (chọn hạn) / `DEFER` (giao sau)
+
+Nếu chưa điểm danh → action trả `needsConfirm: true` → hiện `window.confirm` "Chưa điểm danh. Vẫn hoàn tất?" → gọi lại với `confirmNoAttendance: true`.
+
+```tsx
+// Gọi action:
+const res = await completeSessionAction(sessionId, {
+  actualTeacherId, actualRoomId, actualStartAt, actualEndAt,
+  classComment, confirmNoAttendance, assignMode, assignDueAt,
+});
+if (res.ok) toast.success("Đã hoàn tất buổi" + (res.warning ? ` — ${res.warning}` : ""));
+if (res.needsConfirm) { /* window.confirm → submit(true) */ }
+```
+
+### 2.3 Lịch tháng (`/admin/lich`)
+
+Render `<MonthCalendar year month0 events>` từ `@/components/lms/month-calendar`. Điều hướng tháng qua query params `?y=&m=`. Dữ liệu buổi học lấy qua `getAdminCalendarEvents(actor, from, to)` — scoped theo quyền actor.
+
+---
+
+## 3. Màn hình điểm danh (trọng tâm)
+
+### 3.1 Anatomy — trang `/admin/attendance`
+
+**Bước 1 — Chọn buổi:** GET form với 2 select:
+- Dropdown lớp (lọc danh sách buổi)
+- Dropdown buổi học: `[ngày giờ] · [tên lớp] — [chủ đề]`, buổi đã điểm danh có hậu tố `(đã điểm danh)`
+- Nút **Mở**
+
+Khi chưa chọn → empty state với icon `ClipboardCheck` lớn + link "Tạo buổi học →".
+
+**Bước 2 — Lưới điểm danh (`AttendanceGrid`):** sau khi chọn buổi, hiển thị header buổi (gradient cam-tím) rồi component `AttendanceGrid` nhận `sessionId` + mảng `rows`.
+
+### 3.2 Anatomy — `AttendanceGrid`
+
+Thanh công cụ (trên bảng):
+- Đếm HV + số thay đổi chưa lưu (chữ cam nếu có dirty)
+- Nút **Đánh dấu tất cả Có mặt** (viền xanh lá)
+- Nút **Lưu điểm danh** (cam `bg-orange-500`, icon `Save`) — disabled khi `dirtyCount === 0` hoặc đang `pending`
+
+Bảng 3 cột: **Học viên** · **Trạng thái** · **Ghi chú**.
+
+**Cột Học viên:**
+- Tên học viên (in đậm) + badge tím nhạt **"Học bù từ [CS]"** nếu là HS học bù liên cơ sở (R7-08)
+- Số điện thoại (ẩn với HS cơ sở khác để bảo vệ dữ liệu) + badge trạng thái enrollment nếu không phải `ACTIVE`
+
+**Cột Trạng thái — 4 nút toggle per học viên:**
+
+| Nút | Icon | Màu active |
+|---|---|---|
+| Có mặt (`PRESENT`) | `Check` | Xanh lá `bg-green-600` |
+| Vắng (`ABSENT`) | `X` | Đỏ `bg-red-600` |
+| Muộn (`LATE`) | `Clock` | Vàng `bg-amber-500` |
+| Phép (`EXCUSED`) | `FileText` | Xanh dương `bg-blue-600` |
+
+Trạng thái `ABSENT_EXCUSED` / `ABSENT_UNEXCUSED` từ DB được map về `EXCUSED` / `ABSENT` khi nạp state ban đầu (2-phase migration).
+
+**Cột Ghi chú:** input text tự do. Khi trạng thái là `ABSENT` hoặc `EXCUSED` → hiện thêm panel đỏ nhạt bên dưới gồm:
+- Input **Lý do phụ huynh xin vắng**
+- 3 nút toggle **Makeup status**: `NONE` (Không bù) · `NEEDS_MAKEUP` (Cần học bù) · `MADE_UP` (Đã học bù)
+
+Hàng dirty (thay đổi chưa lưu) có nền `bg-orange-50/40`.
+
+### 3.3 Sequence: chọn trạng thái → lưu
+
+```mermaid
+sequenceDiagram
+    actor GV as Giáo viên
+    participant UI as AttendanceGrid
+    participant SA as markAttendance (Server Action)
+    participant DB as Database
+    participant MK as createMakeupNeed
+    participant NT as notifyAttendanceForSession
+
+    GV->>UI: click nút "Vắng" / "Muộn" / "Phép" / "Có mặt"
+    UI->>UI: setStatus(studentId, status) → dirty=true, hàng nền cam
+    GV->>UI: nhập lý do vắng + chọn makeupStatus (nếu vắng/phép)
+    GV->>UI: nhấn "Lưu điểm danh"
+    UI->>SA: startTransition → markAttendance(sessionId, records[])
+    SA->>SA: auth() + assertCanManageSession (GV phụ trách / cùng cơ sở)
+    SA->>DB: $transaction → upsert Attendance (composite key sessionId_studentId)
+    SA->>MK: (NEEDS_MAKEUP) createMakeupNeed {studentId, missedSessionId}
+    SA->>SA: evaluateAbsenceRisk (nghỉ 2 buổi liên tiếp)
+    SA->>NT: notifyAttendanceForSession (email PH, Zalo best-effort)
+    SA->>SA: revalidatePath("/attendance"), revalidatePath("/hoc-bu")
+    SA-->>UI: { saved: N }
+    UI->>UI: setFeedback("Đã lưu điểm danh cho N học viên.") + xoá dirty flags
+```
+
+**Phản hồi:**
+- Thành công → banner xanh lá inline: "Đã lưu điểm danh cho N học viên." (không toast — dùng `setFeedback`)
+- Lỗi → banner đỏ inline với thông báo lỗi
+- Đang lưu → nút "Đang lưu..." + `disabled`
+
+**Quyền:** chỉ `SUPER_ADMIN`, `CENTER_MANAGER`, `TEACHER`. GV chỉ điểm danh được lớp mình phụ trách (`canManageClass`).
+
+**HS học bù liên cơ sở (R7-08):** HS từ cơ sở khác được xếp học bù vào buổi này (`MakeupNeed.makeupSessionId = sessionId`, `status = SCHEDULED`) xuất hiện trong lưới với badge "Học bù từ [mã CS]". Số điện thoại ẩn. Đọc chéo cơ sở qua `withMakeupException(actor)` — exception whitelist có kiểm soát.
+
+---
+
+## 4. Học bù (`/admin/hoc-bu`)
+
+### 4.1 Danh sách nhu cầu học bù
+
+Hiển thị `MakeupNeed` với `status IN (PENDING, SCHEDULED)`, scoped theo cơ sở nếu là `CENTER_MANAGER`. Mỗi item là `<MakeupRow>` với:
+- Tên học viên + tên lớp
+- Buổi lỡ (ngày) + bài lỡ (nếu có: `Bài N: [tiêu đề]`)
+- Ngày bù đã xếp (nếu `SCHEDULED`)
+- Badge trạng thái: **Chờ xếp bù** (vàng) / **Đã xếp bù** (xanh dương) / **Đã bù xong** (xanh lá) / **Đã huỷ** (xám)
+
+Empty state: "Không có nhu cầu học bù nào đang chờ."
+
+### 4.2 Tương tác per item (`MakeupRow`, `'use client'`)
+
+Tất cả action dùng `useTransition` + `toast` từ `sonner`.
+
+**Khi `PENDING`:**
+1. Nút **Gợi ý buổi bù** (`CalendarPlus`) → gọi `getMakeupSuggestions(makeupNeedId)` (Server Action) → hiển thị danh sách buổi phù hợp cùng khoá/bài, không vượt tiến độ. Mỗi buổi gợi ý:
+   - Tên lớp + tên bài (nếu có)
+   - Badge tím nhạt **"Cơ sở khác"** nếu không phải cơ sở nhà (ưu tiên cơ sở nhà trước)
+   - Ngày + số chỗ còn
+   - Click → `scheduleMakeupAction(makeupNeedId, sessionId)` → toast "Đã xếp buổi bù" + `router.refresh()`
+2. Nút **Huỷ** (`X`, viền đỏ) → `cancelMakeupAction` → toast "Đã huỷ nhu cầu bù"
+
+**Khi `SCHEDULED`:**
+1. Nút **Đánh dấu đã bù** (`CheckCircle2`, xanh lá) → `completeMakeupAction` → toast "Đã hoàn tất bù — số buổi cập nhật" + revalidate `/hoc-bu`, `/attendance`, `/portal/yeu-cau`
+2. Nút **Huỷ** (`X`, viền đỏ)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: markAttendance (NEEDS_MAKEUP) → createMakeupNeed
+    PENDING --> SCHEDULED: scheduleMakeupAction (chọn buổi bù)
+    SCHEDULED --> COMPLETED: completeMakeupAction
+    PENDING --> CANCELLED: cancelMakeupAction
+    SCHEDULED --> CANCELLED: cancelMakeupAction
+    COMPLETED --> [*]
+    CANCELLED --> [*]
+```
+
+---
+
+## 5. Học bạ năng lực (`/admin/report-cards`)
+
+### 5.1 Chọn lớp & danh sách học viên
+
+GET form: dropdown lớp (scoped theo cơ sở) → nút **Xem học viên**. Bảng học viên gồm: tên + mã HV · badge trạng thái học bạ · nút **Nhập học bạ** (chưa có) / **Mở học bạ** (đã có, màu tím `bg-purple-700`).
+
+Quyền truy cập: `report-cards:manage` (GV — nhập/nộp duyệt) hoặc `report-cards:review` (QL/Đào tạo — duyệt/phát hành/cấu hình tiêu chí).
+
+Link **Cấu hình tiêu chí** (`/report-cards/criteria`) chỉ hiện với `canReview`.
+
+### 5.2 Trạng thái học bạ
+
+| Trạng thái | Màu badge | Mô tả |
+|---|---|---|
+| `DRAFT` | Xám | Đang soạn (GV có thể sửa) |
+| `PENDING_REVIEW` | Vàng `amber` | Chờ quản lý duyệt |
+| `PUBLISHED` | Xanh `emerald` | Đã phát hành (PH thấy trên Portal) |
+| `RECALLED` | Đỏ `rose` | Bị thu hồi (GV nộp lại) |
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT: GV lưu lần đầu (saveReportCardAction)
+    DRAFT --> PENDING_REVIEW: GV "Nộp duyệt"
+    RECALLED --> PENDING_REVIEW: GV "Nộp lại để duyệt"
+    PENDING_REVIEW --> PUBLISHED: QL "Phát hành" → snapshot đóng băng + DomainEvent
+    PENDING_REVIEW --> DRAFT: QL "Trả lại (nháp)" + lý do bắt buộc
+    PUBLISHED --> RECALLED: QL "Thu hồi" + lý do bắt buộc
+```
+
+### 5.3 Editor học bạ (`ReportCardEditor`, `'use client'`)
+
+Dùng `useTransition` + `toast` từ `sonner`.
+
+**Panel số liệu tự đổ (live):**
+- Chuyên cần: `attended/total (rate%)`
+- Vắng chưa bù · Đã học bù · Chờ bù
+- Bài tập: số bài · bài đạt · điểm TB
+
+**Nhận xét theo giai đoạn:** danh sách pairs (Giai đoạn, Nhận xét). Nút **+ Thêm giai đoạn** khi `editable`.
+
+**Đánh giá năng lực (thang 1–4):** mỗi tiêu chí là 1 hàng: tên tiêu chí + Select mức độ + input ghi chú.
+
+Mức độ: `1 · Cần cố gắng` · `2 · Đạt` · `3 · Khá` · `4 · Tốt`.
+
+**Tổng kết:** input Kết quả hoàn thành + textarea Nhận xét tổng kết.
+
+**Hành động (nút hiện theo trạng thái + quyền):**
+
+| Điều kiện | Nút |
+|---|---|
+| `editable` (DRAFT/RECALLED) | **Lưu nháp** (đen) → `saveReportCardAction` → toast "Đã lưu học bạ" |
+| `canManage` + (DRAFT\|RECALLED) | **Nộp duyệt** / **Nộp lại để duyệt** (vàng amber) |
+| `canReview` + PENDING\_REVIEW | **Phát hành** (xanh emerald) + **Trả lại (nháp)** (viền xám, cần lý do) |
+| `canReview` + PUBLISHED | **Thu hồi** (đỏ rose, cần lý do) |
+
+Lý do: input hiện khi `canReview && (PENDING_REVIEW \| PUBLISHED)` — bắt buộc khi trả lại / thu hồi.
+
+```tsx
+// Phát hành — đóng băng snapshot + emit DomainEvent trong $transaction:
+if (to === "PUBLISHED") {
+  const snapshot = buildPublishedSnapshot({ metrics, reportCard, scores, criteria, student, course, className, publishedAt });
+  await db.$transaction(async (tx) => {
+    await tx.reportCard.update({ where: { id: rc.id }, data: { status: "PUBLISHED", publishedSnapshot: snapshot, publishedAt } });
+    await publishEvent("reportcard.published", { reportCardId, enrollmentId, studentId, centerId }, { tx });
+  });
+}
+```
+
+---
+
+## 6. Trạng thái & phản hồi chung
+
+| Tình huống | Phản hồi |
+|---|---|
+| Đang lưu (điểm danh) | Nút "Đang lưu..." + disabled, nền pending |
+| Lưu điểm danh thành công | Banner xanh lá inline "Đã lưu điểm danh cho N học viên." |
+| Lưu điểm danh thất bại | Banner đỏ inline với thông báo lỗi |
+| Giao tác lớp (duyệt, trả lại…) | `toast.success` / `toast.error` từ `sonner` |
+| Học bù (xếp, hoàn tất, huỷ) | `toast.success` / `toast.error` từ `sonner` |
+| Học bạ (lưu, chuyển trạng thái) | `toast.success` / `toast.error` từ `sonner` |
+| Lưới điểm danh trống | Empty state "Lớp này chưa có học viên đang học" + link tạo đăng ký |
+| Không có nhu cầu học bù | "Không có nhu cầu học bù nào đang chờ." |
+| Gợi ý học bù rỗng | `toast.message("Chưa có buổi bù phù hợp…")` |
+| Khoá chưa có giáo trình ACTIVE | Lỗi đỏ inline block tạo lớp |
+| Khoá chưa có tiêu chí năng lực | `saveReportCardAction` trả lỗi "Khoá học chưa có tiêu chí năng lực" |
+
+---
+
+## Liên kết liên quan
+
+- [LMS — Điểm danh & Học bù](/lms/diem-danh-hoc-bu/) — quy trình nghiệp vụ đầy đủ
+- [LMS — Đánh giá học bạ](/lms/danh-gia-hoc-ba/) — tiêu chí năng lực + quy trình phê duyệt
+- [Admin — Lớp & Lịch học](/admin/lop-lich-hoc/) — quản lý lớp học và lịch dạy

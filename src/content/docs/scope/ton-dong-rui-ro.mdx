@@ -1,0 +1,73 @@
+---
+title: Tồn đọng & Rủi ro
+description: Sổ tồn đọng nghiêm trọng (HIGH) + blocker chưa commit + sổ rủi ro toàn dự án SataRobo, kèm bằng chứng và giải pháp.
+sidebar:
+  order: 3
+---
+
+> Tổng hợp từ sổ rủi ro arc42 §11 + audit 15 module. Mỗi mục có **bằng chứng theo code** và **giải pháp đề xuất**. Mã hạng mục dùng xuyên suốt với [Kế hoạch triển khai](/scope/ke-hoach/).
+
+## Blocker phải xử lý NGAY
+
+:::danger[B0 · Fix tiền/ghi danh chưa commit]
+Các fix **PH-1** (split-brain Payment), **PH-2** (Lead→REGISTERED), **C4/C5** + migration `20260629142518_lead_payment_enroll_fields` đang nằm ở **working tree, CHƯA COMMIT** (nguồn: arc42 §11 cảnh báo "Chưa commit").
+
+**Rủi ro:** mất thay đổi nền nếu reset/clean nhầm; môi trường khác thiếu migration.
+**Giải pháp:** chạy test → commit + push → gắn `prisma migrate deploy` vào pipeline. **Ước lượng: 0.5–1 ngày-người.**
+:::
+
+## 10 tồn đọng nghiêm trọng (HIGH)
+
+### Nhóm 🛡️ Bảo mật & cách ly đa cơ sở
+
+| Mã | Vấn đề | Bằng chứng | Giải pháp | PD |
+|---|---|---|---|:---:|
+| **H1** | **`scopedDb` không auto-scope GHI** (create/update/delete/upsert + nested include) → IDOR write, CS1 ghi/sửa dữ liệu CS2 | `xuong-song-rbac` trụ 3: "đọc OK / write chưa auto-scope"; `db-scope.ts` chỉ `$extends` 6 method đọc | Mở rộng Prisma Extension chặn write (validate `centerId` payload + `where`), đệ quy include, **fail-closed**; thêm test CI write-path | 8–12 |
+| **H4** | **`ManagerDashboard` dùng raw db** không `scopedDb` → CENTER_MANAGER thấy dữ liệu liên cơ sở | `bao-cao.mdx §7`: 10 query raw db (known gap) | Thay `db` → `scopedDb(actor)` ở dashboard + KPI; test cách ly | 2–4 |
+| **H9** | **Ảnh học sinh + `/portal/bai-giang` phục vụ qua fileUrl R2 thô** (`MEDIA_SIGNED_URL` OFF) → rò rỉ PII trẻ em | `hinh-anh-consent.mdx §6` mặc định OFF; `resolveMediaUrl` fallback fileUrl | Bật `MEDIA_SIGNED_URL` prod sau verify presign; **fail-closed** ẩn ảnh thay vì fallback URL trần | 3–5 |
+
+### Nhóm 💵 Toàn vẹn tiền
+
+| Mã | Vấn đề | Bằng chứng | Giải pháp | PD |
+|---|---|---|---|:---:|
+| **H2** | **2 luồng convert; v1 `closeLeadAsEnrolled` bỏ qua guard thanh toán** → ghi danh + tạo Order khi chưa thu tiền | `lib/flags.ts CONVERT_V2_ENABLED` OFF; `closeLeadAsEnrolled` không qua `evaluatePaymentGuard` | Bật `CONVERT_V2` staging → đối chiếu → cắt v1 delegate sang `convertLeadV2` → gỡ flag; re-check sĩ số + tiên quyết | 5–7 |
+| **H3** | **2 luồng hoàn tiền tách rời** — duyệt `RefundRequest` không tự sinh bút toán `refundPayment` → lệch sổ cái | `hoan-phi-cong-no.mdx §6`: hai cơ chế độc lập; `APPROVED→PAID` manual | Khi `APPROVED→PAID` gọi `refundPayment` (Payment âm) atomic; đồng bộ tiền thực nhận ở `debt.ts` | 3–5 |
+
+### Nhóm ⚙️ Vận hành & Tính năng
+
+| Mã | Vấn đề | Bằng chứng | Giải pháp | PD |
+|---|---|---|---|:---:|
+| **H5** | **Vai trò TRAINING thiếu quyền duyệt/phát hành ReportCard & CourseCompletion** → nghẽn học bạ | `phong-dao-tao.md`: `permissions.ts:382,390,391` | Thêm capability `review` cho TRAINING (hoặc xác nhận dồn lên CENTER_MANAGER) | 1–2 |
+| **H6** | **`importApprovedShifts` đè TOÀN BỘ lịch tháng** (`deleteMany→createMany` 5000 dòng, không rollback) | `nhan-su §6.3`: "ĐÈ HOÀN TOÀN lịch tháng" | Preview/diff trước commit; **upsert theo `[userId,date]`**; snapshot trước khi đè để rollback | 3–4 |
+| **H7** | **GA4 + Meta Pixel có thể không mount** trên public site → mất tracking ROAS | `seo-tracking.mdx §3.4` caution không mount trong layout; `fbq` còn placeholder | Verify + mount component; điền `fbq` snippet thật; kiểm GA4 realtime + Meta Events Manager; CI check tag | 2–3 |
+| **H8** | **SCORM + Eval V2 build hoàn chỉnh nhưng flag OFF** → "đã làm" nhưng chưa chạy thật, rủi ro vỡ khi bật | `lib/flags.ts isScormEnabled/isEvalV2Enabled` OFF | Rollout có kiểm soát: bật staging → e2e → bật prod theo cơ sở; CI chạy với flag ON định kỳ | 5–8 |
+| **H10** | **Backup/DR mới ở mức MỤC TIÊU** (RPO 24h/RTO 4-8h), chưa drill → có thể mất tới 24h dữ liệu | `deployment.mdx`: mục tiêu; PITR runbook chưa drill | DR drill restore vào staging, đo RTO/RPO thật; PITR + backup tần suất cao cho bảng tiền | 3–5 |
+
+:::caution[Cần xác minh sớm — mâu thuẫn tài liệu]
+Sổ rủi ro cũ §11 ghi *"consent ảnh không có UI cấp/thu hồi"* và *"`HomeworkAssignment.status` không bao giờ chuyển"*, nhưng trang chi tiết mới mô tả `grant/revokeMediaConsent` và state machine bài tập đã hiện thực. Cần 1 dev đối chiếu code ~0.5 ngày để biết đã sửa hay chưa (mã **F3**).
+:::
+
+## Nợ kỹ thuật MEDIUM nổi bật
+
+- **~219 file còn `import @/lib/db` trần** (bỏ qua `scopedDb`) — migrate theo lô, allowlist → 0. *(M1)*
+- **RBAC v1 (chạy) + v2 (shadow) song song** — UI `/admin/roles` cấu hình nhưng chưa hiệu lực. *(M2)*
+- **Hàng loạt cặp "2 luồng song song"**: TrialClass v1/v2, Assignment/HomeworkAssignment, EnrollmentStatus legacy/D5, 2 generator mã HV, audit kép 9 bảng, NPS legacy/round-based. *(M3)*
+- **Side-effect ngoài transaction** (email/event/`recomputeOrder`/`MakeupNeed`) → nên đưa vào outbox. *(M4)*
+- **Idempotency chỉ ở app-layer** (RiskAlert thiếu unique constraint; bất biến sổ cái không có DB-constraint). *(M7)*
+- **QR chấm công token cố định + tin GPS client** → rủi ro gian lận công. *(M6)*
+- **Báo cáo kéo bản ghi thô lớn** (20k–50k) trong RSC → chậm/timeout. *(M8)*
+
+## Sổ rủi ro toàn dự án (Risk Register)
+
+| Rủi ro | Tác động | Khả năng | Dự phòng |
+|---|---|:---:|---|
+| Rò rỉ dữ liệu chéo cơ sở (write-scope, dashboard, model mới quên `SCOPED_MODELS`) | Cao | Trung bình | Ưu tiên H1; giữ test CI `[A0-04]`; checklist PR route/model mới |
+| Lệch sổ cái tiền (hoàn tiền tách rời, side-effect ngoài tx) | Cao | Trung bình | Tự động hóa bút toán; outbox; job đối soát định kỳ |
+| Bật feature-flag lộ bug chưa test prod (5 flag OFF lâu) | Trung bình–Cao | Cao | CI/e2e với flag ON trên staging; bật theo cơ sở |
+| Mất dữ liệu vận hành (DR chưa drill, import ca đè tháng, hard-delete) | Cao | Thấp–Trung bình | DR drill; soft-delete; preview/rollback cho import |
+| Lộ PII trẻ em (ảnh URL thô, secret HMAC chỉ warn) | Cao (pháp lý/uy tín) | Trung bình | Signed-URL fail-closed; fail-fast secret; audit ảnh |
+| Mất tracking marketing (GA4/Pixel chưa mount, thiếu env Meta) | Trung bình | Trung bình | Mount + verify; health-check + alert khi sync 0 record |
+| Phụ thuộc 1 vùng + chuỗi SaaS (Vercel/Supabase/Upstash/R2/Resend) | Cao nếu sự cố | Thấp | Monitor status; runbook DR; (tương lai) Dockerfile self-host |
+| Cutover RBAC v2 / migrate orgUnitId sai | Cao | Trung bình | Shadow diff = 0 trước flip; bật theo cohort; cờ rollback |
+| Nợ kỹ thuật tích tụ (split-brain, schema 170 model) | Trung bình | Cao | Đặt mốc sunset từng cặp 2-phase; `@deprecated` rõ |
+| Audit dựa tài liệu, chưa soi code trực tiếp | Thấp–Trung bình | Trung bình | Đối chiếu chọn mẫu 15 hàm/Phase với repo (1–2 ngày) |

@@ -1,0 +1,392 @@
+---
+title: "Portal chi tiết — Yêu cầu & Tương tác"
+description: Toàn bộ luồng phụ huynh gửi yêu cầu, đánh giá giáo viên, khảo sát NPS, nhận thông báo và nhắn tin — đọc thẳng từ code portal.
+sidebar:
+  order: 6
+---
+
+> Tài liệu này mô tả 5 module tương tác của portal phụ huynh (`hocvien.satarobo.vn`): **Yêu cầu**, **Đánh giá GV**, **Đánh giá trung tâm / Khảo sát NPS**, **Thông báo**, và **Tin nhắn**. Mọi mô tả lấy trực tiếp từ code — không suy diễn.
+
+## Vị trí code
+
+| Module | Route portal | Server Action / lib |
+|---|---|---|
+| Yêu cầu phụ huynh | `/portal/yeu-cau` | `app/(portal)/portal/yeu-cau/actions.ts` |
+| Đánh giá giáo viên | `/portal/danh-gia-gv` | `app/(portal)/portal/danh-gia-gv/_actions.ts` |
+| Đánh giá trung tâm (rating 1–5) | `/portal/danh-gia` | `app/(portal)/portal/danh-gia/actions.ts` |
+| Khảo sát / NPS | `/portal/khao-sat` | `app/(portal)/portal/khao-sat/_actions.ts` + `_eval-actions.ts` |
+| Thông báo | `/portal/thong-bao` | `lib/portal/notifications.ts` |
+| Tin nhắn | `/portal/tin-nhan` | `app/(portal)/portal/tin-nhan/actions.ts` + `lib/comms/messaging` |
+
+Nhãn hiển thị tập trung tại `lib/portal/request-labels.ts`.
+
+---
+
+## 1. Yêu cầu phụ huynh (`/portal/yeu-cau`)
+
+### 1.1 Enum `ParentRequestType` — 7 loại
+
+Định nghĩa trong `prisma/schema.prisma`; nhãn tiếng Việt trong `lib/portal/request-labels.ts`:
+
+| Giá trị enum | Nhãn hiển thị |
+|---|---|
+| `ABSENCE` | Báo vắng |
+| `MAKEUP` | Xin học bù |
+| `TRANSFER_CLASS` | Chuyển lớp |
+| `TRANSFER_CENTER` | Chuyển cơ sở |
+| `RESERVE` | Bảo lưu |
+| `OTHER` | Khác |
+| `CONSENT_CHANGE` | Đổi đồng ý dùng ảnh |
+
+> **Lưu ý:** `CONSENT_CHANGE` không xuất hiện trong `ALL_REQUEST_TYPES` (export trong `request-labels.ts`) — nghĩa là form portal không cho phụ huynh tự chọn loại này; đây là loại dành cho luồng khác (admin hoặc lập trình viên).
+
+### 1.2 State machine `ParentRequestStatus`
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : createParentRequest
+    PENDING --> APPROVED : admin duyệt (admin/cskh-phu-huynh)
+    PENDING --> REJECTED : admin từ chối
+    PENDING --> CANCELLED : phụ huynh huỷ (cancelParentRequest)
+    APPROVED --> [*]
+    REJECTED --> [*]
+    CANCELLED --> [*]
+```
+
+- Phụ huynh chỉ được huỷ khi trạng thái còn `PENDING`.
+- Admin xử lý (duyệt / từ chối / ghi phản hồi) tại `/admin/cskh-phu-huynh/`.
+
+### 1.3 Server Action `createParentRequest`
+
+```ts
+// app/(portal)/portal/yeu-cau/actions.ts
+const createSchema = z.object({
+  type: z.enum(["ABSENCE", "MAKEUP", "TRANSFER_CLASS", "TRANSFER_CENTER", "RESERVE", "OTHER"]),
+  content: z.string().trim().min(5).max(2000),
+  preferredDate: z.string().optional().nullable(),
+  sessionId: z.string().optional().nullable(),
+});
+
+export async function createParentRequest(input: { ... }): Promise<{ ok: boolean; error?: string }>
+```
+
+**Guard & logic đặc biệt cho `ABSENCE`:**
+
+Khi loại là `ABSENCE` và phụ huynh chọn một `sessionId`, hàm xác minh buổi học đó phải thuộc lớp mà con đang có enrollment `CONFIRMED / STUDYING / ACTIVE`:
+
+```ts
+const sess = await db.classSession.findFirst({
+  where: {
+    id: d.sessionId,
+    class: {
+      enrollments: {
+        some: { studentId, status: { in: ["CONFIRMED", "STUDYING", "ACTIVE"] } },
+      },
+    },
+  },
+  select: { id: true, date: true },
+});
+if (!sess) return { ok: false, error: "Buổi học không hợp lệ" };
+```
+
+`preferredDate` được ưu tiên lấy từ `sess.date` (ngày buổi học thật) thay vì input tùy chọn từ người dùng.
+
+**Ownership check:** `requireActiveStudent()` từ `lib/portal/session` — xác minh phụ huynh đang đăng nhập và có con đang được chọn (`activeSite`). `studentId` + `parentUserId` được gắn trực tiếp vào bản ghi `ParentRequest`.
+
+### 1.4 Server Action `cancelParentRequest`
+
+```ts
+export async function cancelParentRequest(id: string): Promise<{ ok: boolean; error?: string }>
+```
+
+- Xác thực `session.user.role === "PARENT"`.
+- Gọi `assertOwnsStudent(req.studentId)` để chặn phụ huynh huỷ yêu cầu của con người khác.
+- Guard: `req.status !== "PENDING"` → trả lỗi "Chỉ huỷ được yêu cầu đang chờ xử lý".
+
+### 1.5 Model `ParentRequest` (schema tóm tắt)
+
+| Trường | Kiểu | Ghi chú |
+|---|---|---|
+| `id` | String (cuid) | PK |
+| `studentId` | String | FK → Student |
+| `parentUserId` | String? | FK → User (PARENT) |
+| `type` | ParentRequestType | 7 giá trị |
+| `content` | Text | Mô tả chi tiết, min 5 ký tự |
+| `preferredDate` | DateTime? | Ngày liên quan (báo vắng lấy từ buổi) |
+| `sessionId` | String? | Scalar ref → ClassSession (báo vắng) |
+| `status` | ParentRequestStatus | Default `PENDING` |
+| `response` | Text? | Phản hồi của trung tâm |
+| `handledById` | String? | Nhân viên xử lý |
+| `handledByName` | String? | Tên nhân viên lưu nhanh |
+| `handledAt` | DateTime? | Thời điểm xử lý |
+
+### 1.6 Form UI
+
+- `_components/request-form.tsx` — Client Component, chọn loại qua `<select>`.
+- Loại `ABSENCE`: hiện thêm dropdown buổi học sắp tới (lọc `!s.past` từ `getStudentSessions`).
+- Loại `MAKEUP` hoặc `RESERVE`: hiện thêm `<input type="date">` cho `preferredDate`.
+- `_components/cancel-button.tsx` — nút "Huỷ" xuất hiện khi `status === "PENDING"`.
+
+Trang còn hiển thị danh sách `MakeupNeed` (trạng thái học bù) của con đang chọn với 4 trạng thái: `PENDING / SCHEDULED / COMPLETED / CANCELLED`.
+
+---
+
+## 2. Đánh giá giáo viên (`/portal/danh-gia-gv`)
+
+### 2.1 Kiến trúc round-based (Eval v2)
+
+Module sử dụng hệ thống đánh giá v2, chỉ hoạt động khi feature flag `isEvalV2Enabled()` bật. Khi tắt, trang hiển thị thông báo "Tính năng đang được chuẩn bị".
+
+Luồng:
+
+```mermaid
+flowchart TD
+    A[Admin tạo EvaluationRound\nscope=TEACHER_EVAL, status=OPEN] --> B[Portal lấy rounds đang mở]
+    B --> C[getEligibleTeacherEvals — lọc cặp\nenrollmentId × teacherId đủ điều kiện]
+    C --> D[Loại cặp đã có EvalResponse\ntừ DB]
+    D --> E[Render TeacherEvalForm\ncho từng cặp còn lại]
+    E --> F[submitTeacherEval]
+    F --> G[db.evalResponse.create\n+ EvalAnswer cho mỗi câu hỏi]
+```
+
+### 2.2 Server Action `submitTeacherEval`
+
+```ts
+// app/(portal)/portal/danh-gia-gv/_actions.ts
+export async function submitTeacherEval(input: unknown): Promise<Res>
+```
+
+**Các guard theo thứ tự:**
+
+1. `isEvalV2Enabled()` — feature flag.
+2. `requireActiveStudent()` — xác thực phụ huynh + con đang chọn.
+3. Validate schema Zod: `roundId`, `enrollmentId`, `teacherId`, `answers[]`.
+4. Kiểm tra `EvaluationRound` tồn tại và `scope === "TEACHER_EVAL"`.
+5. `isRoundOpen(round)` — đợt phải trong trạng thái mở (chặn nộp muộn khi đóng giữa lúc điền).
+6. `getEligibleTeacherEvals(studentId, ...)` — xác minh cặp `enrollmentId × teacherId` nằm trong danh sách đủ điều kiện tại thời điểm submit (AC3).
+7. `validateAnswers(questions, answers)` — kiểm tra required / sao 1–5 / checkbox-min / text ≤ 2000.
+8. `db.evalResponse.create` với unique constraint `[roundId, enrollmentId, teacherId]` — chặn trùng qua `P2002`.
+
+### 2.3 Cấu trúc câu hỏi (`EvalQuestion`)
+
+| Loại (`EvalQuestionType`) | Mô tả |
+|---|---|
+| `STAR_RATING` | Chấm sao 1–5 (`valueNumber`) |
+| `RADIO` | Chọn 1 đáp án (`valueOptions[0]`) |
+| `CHECKBOX` | Chọn nhiều đáp án (`valueOptions[]`) |
+| `TEXTBOX` | Góp ý tự do (`valueText`, ≤ 2000 ký tự) |
+
+### 2.4 Ẩn danh hay không?
+
+Code hiện tại **không ẩn danh** — `EvalResponse` ghi `studentId` + link `enrollmentId` + `teacherId`. Admin có thể truy ra học sinh nào đánh giá giáo viên nào.
+
+### 2.5 Model liên quan
+
+- `EvalForm` — mẫu câu hỏi (1 form → nhiều rounds).
+- `EvaluationRound` — đợt đánh giá (`DRAFT / OPEN / CLOSED`), scope `TEACHER_EVAL`.
+- `EvalResponse` — 1 bản ghi per (roundId, enrollmentId, teacherId).
+- `EvalAnswer` — câu trả lời từng câu hỏi.
+
+---
+
+## 3. Đánh giá trung tâm tổng quan (`/portal/danh-gia`)
+
+Module riêng biệt với đánh giá GV — phụ huynh gửi **rating 1–5 sao + nhận xét** tự do về trung tâm, lưu vào model `ParentFeedback`.
+
+### 3.1 Server Action `createParentFeedback`
+
+```ts
+// app/(portal)/portal/danh-gia/actions.ts
+const schema = z.object({
+  rating: z.number().int().min(1).max(5),
+  content: z.string().trim().min(5).max(2000),
+});
+
+export async function createParentFeedback(input: { rating: number; content: string })
+  : Promise<{ ok: boolean; error?: string }>
+```
+
+- `getPortalContext()` — lấy `parentUserId`, `parentName`, `activeStudent`.
+- Không có giới hạn số lần gửi (phụ huynh có thể gửi nhiều lần).
+- Gắn `studentId` + `studentName` từ `activeStudent` nếu có.
+
+### 3.2 Model `ParentFeedback`
+
+| Trường | Ghi chú |
+|---|---|
+| `parentUserId?` | FK → User |
+| `parentName?` | Tên lưu nhanh |
+| `studentId?` | Con đang chọn tại lúc gửi |
+| `studentName?` | Tên con lưu nhanh |
+| `rating` | Int 1–5 |
+| `content` | Text, min 5 ký tự |
+| `adminResponse?` | Admin phản hồi |
+| `respondedById?` | Nhân viên phản hồi |
+| `respondedAt?` | Thời điểm phản hồi |
+
+---
+
+## 4. Khảo sát / NPS (`/portal/khao-sat`)
+
+Trang này chứa **hai luồng song song**:
+
+| Luồng | Model | Action |
+|---|---|---|
+| NPS legacy (`Survey`) | `SurveyResponse` | `submitSurveyResponse` |
+| Khảo sát cơ sở round-based (`EvaluationRound`) | `EvalResponse` | `submitCenterSurvey` |
+
+### 4.1 NPS legacy — `submitSurveyResponse`
+
+```ts
+// app/(portal)/portal/khao-sat/_actions.ts
+const schema = z.object({
+  surveyId: z.string().min(1),
+  npsScore: z.number().int().min(0).max(10),
+  comment: z.string().trim().max(2000).optional().or(z.literal("")),
+});
+```
+
+**Chống trùng:** kiểm tra `SurveyResponse.findFirst({ where: { surveyId, studentId } })` — mỗi con chỉ trả lời 1 lần.
+
+**Gắn ngữ cảnh KPI tự động:**
+- `centerId`, `classId`, `teacherId` — từ enrollment hiện tại của con.
+- `csmId` — từ `StudentCareTask` gần nhất có `assignedToId`.
+
+**Enum `SurveyMilestone`** (thời điểm gửi khảo sát):
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `AFTER_TRIAL` | Sau buổi học thử |
+| `AFTER_3_SESSIONS` | Sau 3 buổi đầu |
+| `MID_COURSE` | Giữa khoá |
+| `END_COURSE` | Cuối khoá |
+| `AFTER_COMPLAINT` | Sau khiếu nại |
+| `GENERAL` | Tổng quát (default) |
+
+**Enum `SurveyQuestionType`:** `NPS` · `RATING` · `TEXT`.
+
+**Lọc khảo sát hiển thị:** `isActive = true` + (`centerId IS NULL` hoặc khớp `centerId / preferredCenterId` của con).
+
+### 4.2 Khảo sát cơ sở round-based — `submitCenterSurvey`
+
+```ts
+// app/(portal)/portal/khao-sat/_eval-actions.ts
+// R7-16 — tách khỏi _actions.ts (NPS cũ)
+export async function submitCenterSurvey(input: unknown): Promise<Res>
+```
+
+**Guard:**
+1. `isEvalV2Enabled()` — feature flag.
+2. `requireActiveStudent()`.
+3. Validate schema: `roundId`, `answers[]`.
+4. Round phải `scope === "CENTER_SURVEY"` và `isRoundOpen()`.
+5. `isParentEligibleForCenterDb(parentUserId, round.centerId)` — phụ huynh phải có ≥1 con đang học cơ sở đó (AC5).
+6. `validateAnswers(questions, answers)`.
+7. `db.evalResponse.create` với unique constraint `[roundId, parentUserId]` — chặn trùng.
+
+**Phạm vi hiển thị:** Chỉ render các round mà `centerId IS NULL` hoặc trùng cơ sở của con đang học; đã qua `isRoundOpen()`; chưa có `EvalResponse` của `parentUserId`.
+
+---
+
+## 5. Thông báo (`/portal/thong-bao`)
+
+### 5.1 `getParentNotifications(parentUserId)`
+
+```ts
+// lib/portal/notifications.ts
+export async function getParentNotifications(parentUserId: string): Promise<NotificationRow[]>
+```
+
+**Truy vấn:** lấy `Notification` có `isPublished = true` và khớp **ít nhất một** điều kiện phạm vi:
+
+| `audience` | Điều kiện lọc thêm |
+|---|---|
+| `ALL_PARENTS` | Không lọc thêm |
+| `CENTER` | `centerId` ∈ cơ sở của các con (`centerId` \| `preferredCenterId`) |
+| `CLASS` | `classId` ∈ lớp các con đang có enrollment `CONFIRMED/STUDYING/ACTIVE` |
+| `STUDENT` | `studentId` ∈ danh sách con của phụ huynh này |
+
+Kết quả sắp xếp `publishedAt DESC` (fallback `createdAt DESC`), giới hạn 100 bản ghi.
+
+**Nhãn phạm vi hiển thị:**
+
+| `audience` | Nhãn |
+|---|---|
+| `ALL_PARENTS` | Toàn trung tâm |
+| `CENTER` | Cơ sở |
+| `CLASS` | Lớp học |
+| `STUDENT` | Riêng con bạn |
+
+### 5.2 `getParentNotificationCount(parentUserId)`
+
+Badge số thông báo trên chuông — đếm những thông báo có `publishedAt` trong **7 ngày gần nhất** (tính từ lúc gọi, không lưu trạng thái đã đọc/chưa đọc vào DB).
+
+```ts
+export async function getParentNotificationCount(parentUserId: string): Promise<number>
+```
+
+### 5.3 Model `Notification`
+
+| Trường | Kiểu | Ghi chú |
+|---|---|---|
+| `title` | String | Tiêu đề |
+| `body` | Text | Nội dung |
+| `audience` | NotificationAudience | `ALL_PARENTS / CENTER / CLASS / STUDENT` |
+| `centerId?` | String | Dùng khi `audience = CENTER` |
+| `classId?` | String | Dùng khi `audience = CLASS` |
+| `studentId?` | String | Dùng khi `audience = STUDENT` |
+| `isPublished` | Boolean | Phải `true` mới hiển thị |
+| `publishedAt?` | DateTime | `NULL` = chưa xuất bản (ẩn) |
+| `dedupeKey?` | String | Chặn tạo trùng từ cron |
+
+---
+
+## 6. Tin nhắn (`/portal/tin-nhan`)
+
+### 6.1 Kiến trúc
+
+Tính năng LMS-15 — nhắn tin 2 chiều phụ huynh ↔ giáo viên/trung tâm. Code portal gọi qua `lib/comms/messaging`:
+
+```mermaid
+flowchart LR
+    PH[Phụ huynh\n/portal/tin-nhan] -- sendParentMessage --> action[actions.ts]
+    action -- postParentMessage --> lib[lib/comms/messaging]
+    lib -- db.message* --> DB[(Database)]
+    Admin[Admin\n/admin/tin-nhan] -- listThreads, reply --> lib
+```
+
+### 6.2 Server Action `sendParentMessage`
+
+```ts
+// app/(portal)/portal/tin-nhan/actions.ts
+export async function sendParentMessage(input: {
+  threadId?: string;
+  subject?: string | null;
+  body: string;
+}): Promise<{ ok: boolean; error?: string; threadId?: string }>
+```
+
+- `requireActiveStudent()` — xác minh phụ huynh + con đang chọn.
+- Gọi `postParentMessage({ parentUserId, parentName, studentId, threadId, subject, body })` từ `lib/comms/messaging`.
+- Nếu `threadId` truyền vào → trả lời thread cũ. Không có → mở thread mới.
+- Sau khi gửi: `revalidatePath("/portal/tin-nhan")` + `revalidatePath("/portal/tin-nhan/[id]")`.
+
+### 6.3 Danh sách thread (`/portal/tin-nhan`)
+
+- `listParentThreads(ctx.parentUserId)` — lấy danh sách hội thoại.
+- Mỗi thread hiển thị: `subject`, `lastBody` (preview tin cuối), badge `unread` (số tin chưa đọc màu cam).
+
+### 6.4 Chi tiết thread (`/portal/tin-nhan/[id]`)
+
+- `getParentThread(parentUserId, id)` — trả về mảng tin nhắn.
+- Mỗi tin: `senderName`, `body`, `createdAt`, cờ `mine` (tin của phụ huynh hiển thị bên phải `bg-orange-100`, tin của trung tâm bên trái `bg-muted`).
+- Form reply dùng `MessageForm` với `threadId` truyền vào.
+
+---
+
+## Cross-links
+
+- Xử lý yêu cầu phụ huynh phía admin: [`/admin/cskh-phu-huynh/`](/admin/cskh-phu-huynh/) — duyệt / từ chối / ghi phản hồi `ParentRequest`.
+- Bảo mật truy cập portal: [Portal — Bảo mật & Truy cập](/portal/bao-mat-truy-cap/).
+- Quản lý đợt đánh giá (`EvaluationRound`) và mẫu câu hỏi (`EvalForm`): `/admin/danh-gia/`.
+- Xem kết quả khảo sát NPS (`SurveyResponse`): `/admin/khao-sat/`.

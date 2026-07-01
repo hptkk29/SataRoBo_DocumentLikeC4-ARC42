@@ -1,0 +1,37 @@
+---
+title: Tổng quan Đăng nhập & Phân quyền
+description: Bản đồ hệ thống xác thực + phân quyền Sata Robo — các tầng và thiết kế nhỏ cấu tạo nên nó.
+sidebar:
+  order: 1
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> Bản đồ hệ thống **Auth & RBAC** theo code thật. Mỗi tầng có trang đào sâu riêng (config, thuật toán, state). Engine nằm ở `lib/auth/*`, `lib/auth.ts`, `lib/org/*`, `lib/db-scope.ts`, `proxy.ts`, `lib/otp/*`, `lib/flags.ts`.
+
+## Drill-down C4 — các thành phần Auth
+
+<C4View view="authDetail" height={480} />
+
+## 6 tầng — từ request đến dữ liệu
+
+| Tầng | Câu hỏi nó trả lời | Engine | Trang |
+|---|---|---|---|
+| **Xác thực & Phiên** | "Bạn là ai?" | `lib/auth.ts` (Auth.js v5), `lib/otp/service.ts` | [→](/auth/xac-thuc-phien/) |
+| **Định tuyến host × role** | "Vào site nào?" | `proxy.ts` + `lib/auth/route-policy.ts` | [→](/auth/dinh-tuyen-host/) |
+| **Phân quyền v1 (đang chạy)** | "Được làm hành động này?" | `lib/auth/permissions.ts` (matrix tĩnh) | [→](/auth/phan-quyen-v1/) |
+| **RBAC động v2 (shadow)** | (bản nâng cấp) "Được làm + ở phạm vi nào?" | `lib/org/*` + `lib/auth/{can,rbac-service}.ts` | [→](/auth/rbac-v2/) |
+| **scopedDb — Cách ly cơ sở** | "Thấy dữ liệu của ai?" | `lib/db-scope.ts` | [→](/auth/scoped-db/) |
+
+## Sự thật cốt lõi (từ code)
+
+- **1 provider duy nhất**: Credentials (email + bcrypt), JWT strategy. Phụ huynh kích hoạt/đăng nhập qua **OTP** (HMAC-SHA256, TTL 5 phút).
+- **Định tuyến tập trung**: 3 domain (public/admin/portal) + 2 domain legacy redirect; rule host×role **chỉ** ở `decideRoute()` — không sửa `proxy.ts`.
+- **RBAC đang chạy là v1**: 8 vai trò, **143 action** `resource:verb`, multi-role = **union**. Thứ tự: SUPER_ADMIN bypass → grant DENY → grant ALLOW → union matrix.
+- **RBAC v2 đã build nhưng `RBAC_V2_ENABLED` OFF** — chạy **shadow** (so v1 vs v2, ghi `RbacShadowDiff`); cổng bật yêu cầu 7 ngày 0 lệch (`isSafeToEnableRbacV2`).
+- **Cách ly cơ sở bằng Prisma Extension**: `scopedDb(actor)` tự chèn `centerId IN [...]`; CS1 không thấy CS2 (test CI bắt buộc). Ngoại lệ hẹp: học bù cross-center (`withMakeupException`, 4 model).
+- **Vô hiệu phiên tức thì**: `tokenVersion` + `isActive` + `deletedAt` kiểm mỗi request `/admin/*`.
+
+:::caution[3 lớp phòng vệ — không thay thế nhau]
+**Định tuyến host** (vào đúng site) ≠ **can()** (được làm hành động) ≠ **scopedDb** (thấy đúng dữ liệu cơ sở). Server Action vẫn phải `auth()` + `assertCan()` dù layout đã gate.
+:::

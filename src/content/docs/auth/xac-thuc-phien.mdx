@@ -1,0 +1,363 @@
+---
+title: "Auth chi tiết — Xác thực & Phiên"
+description: Cơ chế xác thực của hệ thống Sata Robo — Auth.js v5 Credentials, JWT session, OTP kích hoạt phụ huynh, và real-time session invalidation đọc thẳng từ code.
+sidebar:
+  order: 2
+---
+
+> Mọi mô tả lấy thẳng từ `lib/auth.ts`, `app/(auth)/login/`, `app/(auth)/kich-hoat/`, `lib/otp/`, và `app/(admin)/admin/layout.tsx`. Không có gì thêm vào ngoài code.
+
+## Vị trí code
+
+| Thành phần | File |
+|---|---|
+| Auth.js config (providers + callbacks) | `lib/auth.ts` |
+| Trang đăng nhập | `app/(auth)/login/page.tsx` |
+| Form đăng nhập (client) | `app/(auth)/login/login-form.tsx` |
+| Trang kích hoạt phụ huynh | `app/(auth)/kich-hoat/page.tsx` |
+| Server Actions kích hoạt | `app/(auth)/kich-hoat/_actions.ts` |
+| Form kích hoạt (client) | `app/(auth)/kich-hoat/activate-form.tsx` |
+| OTP service (request / verify / consume) | `lib/otp/service.ts` |
+| OTP provider abstraction | `lib/otp/provider.ts` |
+| Real-time invalidation | `app/(admin)/admin/layout.tsx` |
+| Chống open-redirect | `lib/auth/route-policy.ts` (`sanitizeCallbackUrl`) |
+
+---
+
+## 1. Auth.js v5 config
+
+File `lib/auth.ts` khởi tạo NextAuth với:
+
+- **Strategy**: `"jwt"` (không dùng database sessions).
+- **Adapter**: `PrismaAdapter(db)` — dùng để lưu `Account`, `Session` table (nếu cần), nhưng session thực tế đi qua JWT.
+- **trustHost: true** — đọc `Host` header thực thay vì canonicalize sang `NEXTAUTH_URL`; cần thiết khi production dùng custom domain (`satarobo.vn`) trên Vercel.
+- **Provider duy nhất**: `Credentials` (email + mật khẩu).
+- **signIn page**: `/login`.
+
+### 1.1 Provider `Credentials` — hàm `authorize`
+
+```ts
+Credentials({
+  async authorize(credentials) {
+    const parsed = loginSchema.safeParse(credentials);
+    if (!parsed.success) return null;
+
+    const user = await db.user.findUnique({
+      where: { email: parsed.data.email },
+      select: {
+        id: true, name: true, email: true, password: true,
+        role: true, roles: true, centerId: true,
+        isActive: true, deletedAt: true,
+      },
+    });
+
+    // Từ chối: không tồn tại, chưa đặt mật khẩu, đã xoá mềm, hoặc isActive=false.
+    if (!user || !user.password || user.deletedAt || !user.isActive) return null;
+
+    const valid = await bcrypt.compare(parsed.data.password, user.password);
+    if (!valid) return null;
+
+    // Cập nhật lastLoginAt + load per-user grants + tokenVersion — song song.
+    const [, grants, fresh] = await Promise.all([
+      db.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } }),
+      db.userPermissionGrant.findMany({ where: { userId: user.id }, select: { action: true, grant: true } }),
+      db.user.findUnique({ where: { id: user.id }, select: { tokenVersion: true } }),
+    ]);
+
+    return {
+      id: user.id, name: user.name, email: user.email,
+      role: user.role,
+      // Đợt 3B: roles luôn chứa vai trò chính (back-compat user cũ chỉ có role đơn).
+      roles: user.roles.length > 0 ? user.roles : [user.role],
+      centerId: user.centerId,
+      grants,
+      tokenVersion: fresh?.tokenVersion ?? 0,
+    };
+  },
+})
+```
+
+**Điều kiện từ chối login:** bất kỳ một trong các điều kiện sau là đủ để trả `null`:
+- `user` không tồn tại hoặc `password` là `null` (tài khoản OAuth/chưa đặt mật khẩu).
+- `user.deletedAt` khác `null` (soft-deleted).
+- `user.isActive === false` (admin vô hiệu hoá).
+- Mật khẩu không khớp (`bcrypt.compare` trả `false`).
+
+### 1.2 Callback `jwt` — nhồi dữ liệu vào token
+
+```ts
+async jwt({ token, user }) {
+  // Chỉ chạy lần đầu (khi authorize trả user).
+  if (user) {
+    token.id = user.id;
+    token.role = user.role ?? "SALES_CSM";
+    token.roles = user.roles ?? (user.role ? [user.role] : []);
+    token.centerId = user.centerId ?? null;
+    token.grants = user.grants ?? [];
+    token.tokenVersion = user.tokenVersion ?? 0;
+  }
+  return token;
+}
+```
+
+Token JWT chứa: `id`, `role` (vai trò chính), `roles[]` (tất cả vai trò — union quyền), `centerId`, `grants[]` (per-user ALLOW/DENY), `tokenVersion`.
+
+### 1.3 Callback `session` — expose ra `session.user`
+
+```ts
+async session({ session, token }) {
+  if (session.user) {
+    session.user.id = (token.id as string) ?? (token.sub as string);
+    // Legacy shim: map MANAGER→CENTER_MANAGER, SALES→SALES_CSM.
+    session.user.role = migrateLegacyRole((token.role as string) ?? "SALES_CSM");
+    // Đợt 3B — roles: map legacy + đảm bảo chứa vai trò chính.
+    const rawRoles = (token.roles as string[] | undefined) ?? [];
+    const mappedRoles = rawRoles.map(migrateLegacyRole);
+    const withPrimary = mappedRoles.includes(session.user.role)
+      ? mappedRoles
+      : [session.user.role, ...mappedRoles];
+    session.user.roles = withPrimary.length > 0 ? withPrimary : [session.user.role];
+    session.user.centerId = (token.centerId as string | null) ?? null;
+    session.user.grants = (token.grants as SessionGrant[]) ?? [];
+    session.user.tokenVersion = (token.tokenVersion as number) ?? 0;
+  }
+  return session;
+}
+```
+
+`session.user` được mở rộng (TypeScript `declare module`) với: `id`, `role`, `roles[]`, `centerId`, `grants[]`, `tokenVersion`.
+
+---
+
+## 2. Luồng đăng nhập nhân viên
+
+`LoginForm` (client) gọi `signIn("credentials", { redirect: false })` → Auth.js chạy `authorize` → `jwt` → `session`. Sau đó `router.push(callbackUrl)`.
+
+```mermaid
+sequenceDiagram
+    participant U as Trình duyệt (LoginForm)
+    participant NA as Auth.js /api/auth/callback/credentials
+    participant DB as Prisma / PostgreSQL
+
+    U->>NA: POST email + password
+    NA->>DB: findUnique(email) — lấy password hash, role, roles, isActive, deletedAt
+    DB-->>NA: user record
+    NA->>NA: bcrypt.compare(password, hash)
+    NA->>DB: Promise.all — update lastLoginAt \| findMany grants \| findUnique tokenVersion
+    DB-->>NA: grants[], tokenVersion
+    NA-->>NA: callback jwt — nhồi id/role/roles/centerId/grants/tokenVersion vào token
+    NA-->>U: Set-Cookie (JWT session cookie)
+    U->>U: router.push(callbackUrl) — điều hướng sau login
+```
+
+**Chống open-redirect:** `callbackUrl` được làm sạch bởi `sanitizeCallbackUrl` (`lib/auth/route-policy.ts`) — chỉ chấp nhận path nội bộ thuần (bắt đầu `/`, không chứa `http://`, `https://`, `//`, hay `\`).
+
+**Thông báo lý do:** `LoginForm` đọc `?reason=` trên URL để hiển thị banner:
+- `session-invalidated` — tài khoản vừa bị cập nhật (role, mật khẩu, tokenVersion).
+- `session-disabled` — tài khoản bị vô hiệu hoá (`isActive=false`).
+
+---
+
+## 3. Đăng nhập / kích hoạt phụ huynh bằng OTP
+
+Tài khoản phụ huynh được tạo bởi admin (từ module Học viên). Trạng thái ban đầu là `accountStatus: PENDING_ACTIVATION`. Phụ huynh vào `/kich-hoat` để nhận OTP qua email và đặt mật khẩu.
+
+### 3.1 OTP Service (`lib/otp/service.ts`)
+
+Các hằng số mặc định (có thể ghi đè qua `SystemSetting`):
+
+| Hằng số | Giá trị | Mô tả |
+|---|---|---|
+| `OTP_TTL_MINUTES` | `5` | Hạn dùng tính từ lúc tạo |
+| `OTP_MAX_ATTEMPTS` | `5` | Số lần nhập sai tối đa |
+| `OTP_RESEND_COOLDOWN_SEC` | `60` | Cooldown giữa hai lần gửi |
+| `OTP_DAILY_LIMIT` | `8` | Số OTP tối đa/ngày/target |
+
+**Cách lưu code:** OTP 6 chữ số được sinh bằng `randomInt(100000, 1000000)`. Code **không bao giờ lưu dạng plain** — chỉ lưu `HMAC-SHA256(AUTH_SECRET, code)` dưới field `codeHash`. So sánh khi verify dùng `timingSafeEqual` để chống timing attack.
+
+**`requestOtp`:**
+
+```ts
+export async function requestOtp(input: {
+  target: string;      // email (lowercase)
+  purpose: OtpPurposeKey;  // "ACTIVATION" | "RESET" | "CHANGE_CONTACT"
+  userId?: string | null;
+}): Promise<RequestOtpResult> {
+  // 1. Đọc tham số động từ SystemSetting (ttlMinutes, cooldownSec, dailyLimit, maxAttempts).
+  // 2. Cooldown check: lần gửi gần nhất < cooldownSec → từ chối.
+  // 3. Daily limit: số OTP hôm nay >= dailyLimit → từ chối.
+  // 4. Tạo OtpRequest trong DB (codeHash, expiresAt, maxAttempts).
+  // 5. Gọi provider.send() → ghi OtpDeliveryLog.
+  // 6. Trả về { ok, otpId, expiresAt, cooldownSec }.
+}
+```
+
+**`verifyOtp`:**
+
+```ts
+export async function verifyOtp(input: {
+  target: string; purpose: OtpPurposeKey; code: string;
+}): Promise<VerifyOtpResult> {
+  // Tìm OtpRequest mới nhất chưa consumed (consumedAt: null).
+  // Kiểm tra: chưa hết hạn · attempts < maxAttempts · hash khớp.
+  // Sai: tăng attempts; nếu hết lượt → thông báo "gửi mã mới".
+  // Đúng: set verifiedAt (CHƯA consumed — nghiệp vụ gọi consumeOtp sau).
+}
+```
+
+**`consumeOtp`:** set `consumedAt = now()` — đánh dấu OTP đã dùng xong sau khi nghiệp vụ hoàn tất (ví dụ: mật khẩu đã được đặt).
+
+### 3.2 OTP Provider (`lib/otp/provider.ts`)
+
+Hiện tại chỉ có **EMAIL provider** (Resend) — `emailOtpProvider`. Provider được chọn qua biến môi trường `OTP_PRIMARY_PROVIDER` (mặc định `"email"`). SMS (SpeedSMS) có interface sẵn nhưng chưa build do chưa đăng ký brandname.
+
+```ts
+export interface OtpProvider {
+  channel: OtpChannelKey;   // "EMAIL" | "SMS"
+  name: string;             // "resend"
+  send(input: OtpSendInput): Promise<OtpSendResult>;
+}
+```
+
+Email OTP gửi qua `lib/email/send.ts` với `contextType: "OTP"`, `triggerType: "SYSTEM"`.
+
+### 3.3 Server Actions kích hoạt (`_actions.ts`)
+
+**Bước 1 — `requestActivationOtp(rawEmail)`:**
+- Validate email (Zod).
+- Tìm user theo email; nếu `accountStatus === "ACTIVE"` → trả lỗi "đã kích hoạt". Nếu không tồn tại hoặc `deletedAt` không null → trả `{ ok: true }` (im lặng, chống dò email).
+- Chỉ gửi OTP khi `accountStatus === "PENDING_ACTIVATION"`.
+- Ghi `logUserAudit` sau khi gửi.
+
+**Bước 2 — `activateAccount(input)`:**
+- Schema Zod: `email` + `code` (6 chữ số) + `password` (≥ 8 ký tự).
+- Gọi `verifyOtp` → nếu không OK thì trả lỗi.
+- Kiểm tra lại `accountStatus === "PENDING_ACTIVATION"` (bảo vệ đặt lại mật khẩu).
+- `bcrypt.hash(password, 10)` → update `password`, `accountStatus: "ACTIVE"`, `isActive: true`, `emailVerified: new Date()`.
+- Gọi `consumeOtp(v.otpId)` để đóng OTP.
+- Enqueue email chào mừng (`enqueueAccountActivated`).
+- Ghi `logUserAudit`.
+
+### 3.4 Luồng kích hoạt tài khoản phụ huynh
+
+```mermaid
+flowchart TD
+    A[Phụ huynh vào /kich-hoat] --> B[Nhập email]
+    B --> C{requestActivationOtp}
+    C -->|accountStatus = PENDING_ACTIVATION| D[requestOtp — tạo OtpRequest + gửi email]
+    C -->|accountStatus = ACTIVE| E[Lỗi: đã kích hoạt]
+    C -->|Không tồn tại / deletedAt| F[Im lặng ok:true — chống dò email]
+    D --> G[Cooldown 60s — ActivateForm đếm ngược]
+    G --> H[Phụ huynh nhập OTP 6 số + mật khẩu mới]
+    H --> I{activateAccount}
+    I --> J{verifyOtp}
+    J -->|Hết hạn| K[Lỗi: mã hết hạn]
+    J -->|Sai — còn lượt| L[Lỗi: còn N lần thử]
+    J -->|Sai — hết lượt| M[Lỗi: gửi mã mới]
+    J -->|OK| N[bcrypt.hash password]
+    N --> O[Update accountStatus=ACTIVE, isActive=true, emailVerified]
+    O --> P[consumeOtp — đánh dấu đã dùng]
+    P --> Q[Enqueue email chào mừng]
+    Q --> R[logUserAudit ENABLE]
+    R --> S[ActivateForm chuyển step=done]
+    S --> T[Phụ huynh đăng nhập /login]
+```
+
+---
+
+## 4. Real-time session invalidation
+
+JWT session có thể tồn tại đến khi hết hạn tự nhiên. Để đá người dùng ra **ngay request tiếp theo** mà không cần chờ token expire, `app/(admin)/admin/layout.tsx` thực hiện 1 DB query mỗi request vào `/admin/*`:
+
+```ts
+// app/(admin)/admin/layout.tsx
+const session = await auth();
+if (!session?.user) redirect("/login");
+
+// Chặn PARENT vào admin (chỉ có staff role mới được).
+if (!hasStaffRole(session.user)) redirect("/portal");
+
+// Real-time check: 1 DB query / request — chấp nhận được với ~10 user admin.
+const dbUser = await db.user.findUnique({
+  where: { id: session.user.id },
+  select: { isActive: true, tokenVersion: true, deletedAt: true },
+});
+
+if (!dbUser || dbUser.deletedAt) redirect("/login?reason=session-invalidated");
+if (!dbUser.isActive)            redirect("/login?reason=session-disabled");
+if (dbUser.tokenVersion !== session.user.tokenVersion) {
+  redirect("/login?reason=session-invalidated");
+}
+```
+
+**Ba trường hợp bị đá ra:**
+
+| Điều kiện | Lý do | Redirect |
+|---|---|---|
+| `!dbUser \|\| dbUser.deletedAt` | Tài khoản bị xoá mềm | `/login?reason=session-invalidated` |
+| `!dbUser.isActive` | Tài khoản bị vô hiệu hoá | `/login?reason=session-disabled` |
+| `dbUser.tokenVersion !== session.user.tokenVersion` | Admin đổi role/mật khẩu/quyền → `tokenVersion` bị tăng | `/login?reason=session-invalidated` |
+
+**Cơ chế `tokenVersion`:** Khi admin thay đổi thứ gì đó ảnh hưởng đến session (vai trò, mật khẩu, per-user grant), code tăng `User.tokenVersion` trong DB. JWT cũ vẫn còn `tokenVersion` cũ — ngay lần request tiếp theo vào `/admin/*`, layout phát hiện lệch và redirect về `/login`. Người dùng phải đăng nhập lại → `authorize` đọc `tokenVersion` mới vào token.
+
+---
+
+## 5. Legacy role shim
+
+Khi đổi tên role (`MANAGER → CENTER_MANAGER`, `SALES → SALES_CSM` ở Phase T0.1), JWT cũ đang lưu tên cũ vẫn còn hiệu lực đến khi user re-login. Hàm `migrateLegacyRole` trong `lib/auth.ts` map tên cũ → mới ở cả `session` callback lẫn mảng `roles[]`:
+
+```ts
+// lib/auth.ts
+function migrateLegacyRole(role: string): string {
+  if (role === "MANAGER") return "CENTER_MANAGER";
+  if (role === "SALES")   return "SALES_CSM";
+  return role;
+}
+```
+
+Hàm này được gọi trong `session` callback tại hai chỗ:
+1. `session.user.role = migrateLegacyRole(token.role)` — vai trò chính.
+2. `rawRoles.map(migrateLegacyRole)` — toàn bộ mảng `roles[]`.
+
+Shim có thể bỏ sau 1–2 tuần khi tất cả session cũ đã hết hạn và mọi user đã re-login ít nhất một lần.
+
+---
+
+## 6. Schema Prisma liên quan
+
+**`model User`** (các field xác thực):
+
+| Field | Type | Mô tả |
+|---|---|---|
+| `role` | `Role` | Vai trò chính (default `SALES_CSM`) |
+| `roles` | `Role[]` | Tất cả vai trò — union quyền (Đợt 3B) |
+| `centerId` | `String?` | Scope theo cơ sở |
+| `isActive` | `Boolean` | `false` = admin vô hiệu hoá |
+| `deletedAt` | `DateTime?` | Soft delete |
+| `tokenVersion` | `Int` | Tăng khi cần invalidate session ngay |
+| `lastLoginAt` | `DateTime?` | Cập nhật mỗi lần `authorize` thành công |
+| `accountStatus` | `AccountStatus` | `PENDING_ACTIVATION \| ACTIVE \| DISABLED` |
+
+**`enum Role`**: `SUPER_ADMIN`, `CENTER_MANAGER`, `HR`, `SALES_CSM`, `TEACHER`, `MARKETING`, `ACCOUNTANT`, `PARENT`.
+
+**`model OtpRequest`** (các field chính):
+
+| Field | Type | Mô tả |
+|---|---|---|
+| `target` | `String` | Email nhận OTP |
+| `channel` | `OtpChannel` | `EMAIL \| SMS` (hiện chỉ EMAIL) |
+| `purpose` | `OtpPurpose` | `ACTIVATION \| RESET \| CHANGE_CONTACT` |
+| `codeHash` | `String` | HMAC-SHA256 của code 6 số |
+| `expiresAt` | `DateTime` | Hết hạn sau `OTP_TTL_MINUTES` phút |
+| `attempts` | `Int` | Số lần nhập sai |
+| `maxAttempts` | `Int` | Ngưỡng khoá (default 5) |
+| `verifiedAt` | `DateTime?` | Set khi verify thành công (chưa consume) |
+| `consumedAt` | `DateTime?` | Set khi nghiệp vụ hoàn tất |
+
+---
+
+## Liên kết liên quan
+
+- [Định tuyến host (proxy + decideRoute)](/auth/login-routing/)
+- [Phân quyền RBAC v1 (ma trận vai trò)](/auth/roles/)
+- [RBAC v2 — đánh giá sẵn sàng](/auth/rbac-v2/)

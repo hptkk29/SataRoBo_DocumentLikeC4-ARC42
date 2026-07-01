@@ -1,0 +1,376 @@
+---
+title: "CRM chi tiết — Commission & Marketing ROAS"
+description: Mô hình hoa hồng 4 tầng (SR.QD.217), vòng đời bảng kê DRAFT→APPROVED↔REOPENED, và đo lường phễu CPL/CPA/ROAS — đọc thẳng từ code.
+sidebar:
+  order: 7
+---
+
+> Tài liệu này đào sâu hai mô-đun liên quan trong CRM: **Hoa hồng (Commission)** và **Đo lường marketing / ROAS**. Mọi công thức, enum, và luồng được lấy trực tiếp từ code — không dùng giả thuyết.
+
+## Vị trí code
+
+| Mô-đun | File |
+|---|---|
+| Engine tính hoa hồng | `lib/crm/commission.ts` |
+| Cấu hình tỉ lệ theo kỳ | `lib/crm/commission-config.ts` |
+| Persistence & vòng đời bảng kê | `lib/crm/commission-statement.ts` |
+| Dữ liệu export | `lib/crm/commission-export.ts` |
+| Phân bổ chi phí (CPL/CPA) | `lib/crm/cost-allocation.ts` |
+| Chỉ số funnel & ROAS | `lib/crm/marketing-metrics.ts` |
+| Truy vấn funnel DB | `lib/crm/funnel-query.ts` |
+| Báo cáo tuần/tháng | `lib/crm/marketing-report.ts` |
+| Cảnh báo marketing | `lib/crm/marketing-alerts.ts` |
+| Đồng bộ Ads Insights Meta | `lib/crm/ads-insights.ts` |
+| Conversions API (server-side) | `lib/tracking/meta-capi.ts` |
+| Server Actions approve/reopen | `app/(admin)/admin/crm/commission/actions.ts` |
+| Schema Prisma | `prisma/schema.prisma` (enum `CommissionSource`, `CommissionStatus`) |
+
+---
+
+## 1. Mô hình Commission
+
+### 1.1 `CommissionSource` — nguồn hoa hồng trên Lead
+
+Enum `CommissionSource` (`schema.prisma`, R1-04, SR.QD.217) ghi trên field `Lead.commissionSource`:
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `MARKETING_ADMIN` | Lead đến qua quảng cáo / Sale Admin xử lý L1→L2 |
+| `SALE_SELF` | Sale tự khai thác lead, không qua ads |
+| `REFERRAL` | Giới thiệu từ phụ huynh / học viên cũ |
+
+### 1.2 `CommissionStatus` — vòng đời bảng kê
+
+Enum `CommissionStatus` (`schema.prisma`, R1-10) gắn trên `CommissionStatement.status`:
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT: setStatementLines (tạo mới hoặc ghi đè)
+    DRAFT --> APPROVED: approveStatement (payments:manage)
+    APPROVED --> REOPENED: reopenStatement (CHỈ SUPER_ADMIN)
+    REOPENED --> APPROVED: approveStatement (payments:manage)
+    APPROVED --> [*]: bất biến — không tính lại
+```
+
+- **DRAFT**: có thể ghi đè dòng bất kỳ lúc nào.
+- **APPROVED**: khóa — `assertStatementMutable` ném `CommissionError("STATEMENT_LOCKED")` nếu cố tính lại.
+- **REOPENED**: SUPER_ADMIN mở lại để chỉnh sửa; bắt buộc audit + reason.
+
+---
+
+## 2. Tính hoa hồng (engine thuần)
+
+### 2.1 Tầng và tỉ lệ mặc định
+
+`lib/crm/commission.ts` định nghĩa **4 tầng** (Σ = 8%) theo SR.QD.217:
+
+```ts
+export type CommissionTier = "QC" | "SALE_ADMIN" | "SALE" | "QL_TT";
+
+export const DEFAULT_RATES: Record<CommissionTier, number> = {
+  QC: 0.01,        // Quảng cáo — 1%
+  SALE_ADMIN: 0.01, // Sale Admin — 1%
+  SALE: 0.04,       // Sale chốt — 4%
+  QL_TT: 0.02,      // Quản lý TT — 2%
+};
+
+export const MAX_TOTAL_RATE = 0.08; // trần 8%
+```
+
+### 2.2 `computeCommission` — tính dòng hoa hồng 1 đơn
+
+```ts
+export function computeCommission(input: {
+  revenue: number;
+  isRenewal: boolean;
+  recipients: Partial<Record<CommissionTier, string>>;
+  rates?: Partial<Record<CommissionTier, number>>;
+}): CommissionLine[]
+```
+
+**Quy tắc (trích từ code):**
+- `isRenewal === true` → trả `[]` (gia hạn không có hoa hồng — C10.3, OI-26/B2).
+- `revenue <= 0` → trả `[]`.
+- Chỉ sinh dòng cho tầng **có recipient** (`recipients[tier]` khác `undefined`).
+- Số tiền: `Math.round(revenue × rates[tier])` (VND, làm tròn).
+- `recipients.SALE` = người chốt cuối (đổi sale giữa chừng → truyền người cuối — C10.5).
+
+**Validate trần:**
+```ts
+export function validateRates(rates?: Partial<Record<CommissionTier, number>>): Record<CommissionTier, number>
+// Σ rate > 8% + 1e-9 → ném CommissionError("RATE_EXCEEDS_CAP")
+```
+
+### 2.3 `computeClawback` — thu hồi khi hoàn tiền
+
+```ts
+export function computeClawback(originalLines: CommissionLine[], refundRatio: number): CommissionLine[]
+```
+
+- `refundRatio` trong `[0, 1]` (phần hoàn / tổng doanh thu).
+- Sinh dòng **âm** (`amount < 0`, `isClawback: true`) cho từng dòng dương gốc.
+- Công thức: `amount = -Math.round(originalAmount × min(1, refundRatio))`.
+- Ghi vào kỳ sau (không sửa kỳ đã APPROVED).
+
+---
+
+## 3. Cấu hình tỉ lệ theo kỳ DB (`commission-config.ts`)
+
+### 3.1 Mô hình versioning
+
+Model `CommissionRateConfig` (`prisma/schema.prisma`, R6-B1) lưu lịch sử rate mỗi tier:
+
+| Cột | Kiểu | Mô tả |
+|---|---|---|
+| `tier` | `String` | `QC \| SALE_ADMIN \| SALE \| QL_TT` |
+| `rate` | `Float` | 0..1 |
+| `effectiveFrom` | `DateTime` | Từ ngày nào có hiệu lực |
+| `effectiveTo` | `DateTime?` | `null` = đang mở; đặt khi tạo version mới |
+| `reason` | `String` | Lý do thay đổi (bắt buộc) |
+
+### 3.2 `pickEffectiveRates` — rate hiệu lực tại thời điểm đóng đơn
+
+```ts
+export function pickEffectiveRates(rows: RateRow[], at: Date): Record<CommissionTier, number>
+```
+
+Logic: với mỗi tier, lấy row phủ thời điểm `at` (`effectiveFrom <= at < effectiveTo || effectiveTo == null`), mới nhất thắng; thiếu → fallback `DEFAULT_RATES`.
+
+### 3.3 `setCommissionRate` — đặt rate mới (SUPER_ADMIN only)
+
+```ts
+export async function setCommissionRate(actor: Actor, params: {
+  tier: CommissionTier; rate: number; effectiveFrom: Date; reason: string; actorName: string;
+}): Promise<SetRateResult>
+```
+
+**Guards:**
+1. `actor.isSuperAdmin` — chỉ SUPER_ADMIN được sửa.
+2. `rate ∈ [0, 1]`.
+3. `reason` không rỗng.
+4. Tổng rate tất cả tiers tại `effectiveFrom` (sau khi thay tier mới) ≤ 8%.
+
+**Transaction:** đóng version đang mở (`effectiveTo = effectiveFrom mới`) → tạo row mới → `writeAudit`.
+
+### 3.4 `recomputeStatementLines` — tính lại dòng (DRAFT/REOPENED)
+
+```ts
+export function recomputeStatementLines(
+  status: string,
+  sources: CommissionSource[],
+  rates: Record<CommissionTier, number>,
+): CommissionLine[]
+// APPROVED → throw CommissionError("STATEMENT_LOCKED") — bất biến (T6)
+```
+
+---
+
+## 4. Bảng kê & duyệt
+
+### 4.1 `setStatementLines` — ghi/đè dòng hoa hồng 1 kỳ
+
+```ts
+export async function setStatementLines(
+  actor: AuditActor,
+  input: { period: string; lines: (ComputedLine & { leadId?: string })[]; reason?: string },
+): Promise<CommissionStatement>
+```
+
+- `period` dạng `"2026-06"` (unique).
+- APPROVED → ném `CommissionStmtError("STATEMENT_LOCKED")`.
+- Nếu chưa có → tạo `CommissionStatement` mới (DRAFT).
+- Transaction: xóa sạch `CommissionLine` cũ → `createMany` mới → `writeAudit`.
+
+### 4.2 `approveStatement` — duyệt
+
+- Ghi `status = "APPROVED"`, `approvedById`, `approvedAt`.
+- `writeAudit` `STATUS_CHANGE`.
+- Server Action `approveStatementAction` kiểm tra quyền `payments:manage` qua `can(session.user, "payments:manage")`.
+
+### 4.3 `reopenStatement` — mở lại (CHỈ SUPER_ADMIN)
+
+- Guard: `actor.isSuperAdmin === false` → ném `CommissionStmtError("FORBIDDEN")`.
+- Guard: `stmt.status !== "APPROVED"` → ném `CommissionStmtError("NOT_APPROVED")`.
+- Ghi `status = "REOPENED"` + `writeAudit`.
+- Server Action `reopenStatementAction`: `isSuperAdmin` check qua `hasRole(s, "SUPER_ADMIN")`.
+
+### 4.4 `getMyCommissionLines` — "hoa hồng của tôi" (C10.7)
+
+```ts
+export async function getMyCommissionLines(userId: string, period?: string): Promise<CommissionLine[]>
+// Lọc recipientId = userId; tuỳ chọn lọc theo period.
+```
+
+### 4.5 Export (`commission-export.ts`)
+
+Hàm `buildCommissionExportRows(lines, names)` dựng `string[][]` (header + data + TỔNG) — thuần, không phụ thuộc thư viện xlsx:
+
+| Cột | Nội dung |
+|---|---|
+| Người nhận | `names[recipientId]` hoặc id |
+| Tầng | `QC→"Quảng cáo (QC)"`, `SALE_ADMIN→"Sale Admin"`, `SALE→"Sale"`, `QL_TT→"Quản lý TT"` |
+| Số tiền (VND) | `amount.toLocaleString("vi-VN")` |
+| Clawback | `"Có"` nếu `isClawback` |
+
+Dòng cuối: `["TỔNG", "", total, ""]`.
+
+---
+
+## 5. Phễu L1→L2→L3 & ROAS
+
+### 5.1 Định nghĩa tầng phễu
+
+| Tầng | Nguồn | Điều kiện |
+|---|---|---|
+| **L1** | `MessengerConversation.count` | Mọi hội thoại (inbox) |
+| **L2** | `Lead.count` | `qualifiedAt IS NOT NULL` (có SĐT + ghi chú) |
+| **L3** | `Lead.count` | `convertedAt IS NOT NULL` (chốt thành công) |
+
+`getFunnelCounts` (`lib/crm/funnel-query.ts`) lấy đồng thời 5 aggregate qua `Promise.all`:
+
+```ts
+const [l1, l2, l3, spendAgg, revenueAgg] = await Promise.all([
+  db.messengerConversation.count({ where: centerFilter }),
+  db.lead.count({ where: { deletedAt: null, qualifiedAt: { not: null }, ...centerFilter } }),
+  db.lead.count({ where: { deletedAt: null, convertedAt: { not: null }, ...centerFilter } }),
+  db.adsInsightDaily.aggregate({ _sum: { spend: true } }),
+  db.order.aggregate({
+    _sum: { totalAmount: true },
+    where: { status: { in: ["CONFIRMED", "COMPLETED"] }, ...centerFilter },
+  }),
+]);
+```
+
+- `centerIds` undefined → toàn hệ thống (SUPER_ADMIN / HO).
+- `centerFilter` = `{ centerId: { in: centerIds } }` khi có scope.
+- **Spend** = tổng `AdsInsightDaily.spend` (không lọc center — chi phí ads ở cấp tài khoản).
+- **Revenue** = tổng `Order.totalAmount` với `status IN (CONFIRMED, COMPLETED)`.
+
+### 5.2 Công thức CPL / CPA / ROAS
+
+`computeFunnelMetrics` (`lib/crm/marketing-metrics.ts`) + `computeCpl/computeCpa` (`lib/crm/cost-allocation.ts`):
+
+```ts
+export function computeFunnelMetrics(c: FunnelCounts): FunnelMetrics {
+  return {
+    cpl:   c.l2 > 0 ? c.spend / c.l2 : 0,   // Chi phí / Qualified Lead
+    cpa:   c.l3 > 0 ? c.spend / c.l3 : 0,   // Chi phí / Converted Lead
+    roas:  c.spend > 0 ? c.revenue / c.spend : 0, // Doanh thu / Chi phí ads
+    crL1L2: c.l1 > 0 ? c.l2 / c.l1 : 0,     // Tỉ lệ chuyển L1→L2
+    crL2L3: c.l2 > 0 ? c.l3 / c.l2 : 0,     // Tỉ lệ chuyển L2→L3
+  };
+}
+```
+
+**Chia-0 an toàn**: mọi mẫu số được kiểm `> 0` trước khi chia, trả `0` nếu mẫu bằng 0 (C8.2/C8.4).
+
+### 5.3 `computeCpTt` — chi phí phân bổ theo tổ
+
+```ts
+export function computeCpTt(cpl: number, l2OfTt: number): number {
+  return cpl * l2OfTt;   // CP_TT = CPL × số L2 của tổ (C9.1)
+}
+```
+
+### 5.4 Kỳ chi phí `MarketingCostPeriod`
+
+Vòng đời: `DRAFT → CONFIRMED → REOPENED`:
+
+- **Nhập/đè** (`upsertDraftCost`): chỉ khi DRAFT/REOPENED; CONFIRMED → ném `CostError("PERIOD_LOCKED")`.
+- **Chốt** (`confirmCostPeriod`): ghi `status = "CONFIRMED"`, `confirmedById`, `confirmedAt`.
+- **Mở lại** (`reopenCostPeriod`): chỉ SUPER_ADMIN hoặc `HO_ACCOUNTANT` (C9.4).
+- `totalQcCost` lưu dạng `Int` (VND); làm tròn `Math.round` trước khi ghi.
+
+---
+
+## 6. Báo cáo marketing (`marketing-report.ts`)
+
+`submitReport` nộp/đè snapshot tuần/tháng — idempotent theo `(periodType, periodKey, submittedById)`:
+
+```ts
+db.marketingReport.upsert({
+  where: { periodType_periodKey_submittedById: { ... } },
+  update: { snapshot, submittedAt: new Date() },
+  create: { periodType, periodKey, submittedById, snapshot },
+})
+```
+
+Helpers thời gian (thuần, UTC):
+- `monthKeyOf(date)` → `"YYYY-MM"`.
+- `previousMonthKey(now)` → tháng trước `now`.
+- `isMonthlyDeadlinePassed(now, deadlineDay=5)` → `now.getUTCDate() >= deadlineDay`.
+
+---
+
+## 7. Cảnh báo marketing (`marketing-alerts.ts`)
+
+Cron chạy hằng ngày sau ngày 05 (`isMonthlyDeadlinePassed`), kiểm 2 điều kiện:
+
+| Điều kiện | `dedupeKey` | Thông báo |
+|---|---|---|
+| Kỳ chi phí tháng trước chưa CONFIRMED (C9.5) | `cost-unconfirmed:YYYY-MM` | Gửi `StaffNotification` cho SUPER_ADMIN |
+| Chưa có `MarketingReport` tháng trước (C12.3) | `report-missing:YYYY-MM` | Gửi `StaffNotification` cho SUPER_ADMIN |
+
+`dedupeKey` chống spam: `upsert` theo `(userId, dedupeKey)` — chỉ cập nhật `body`, không tạo bản ghi mới.
+
+`getSuperAdminUserIds` lấy userId qua `UserOrgRole` đang ACTIVE có `role.code = "SUPER_ADMIN"`.
+
+---
+
+## 8. Ads Insights Meta (`ads-insights.ts`)
+
+### 8.1 Đồng bộ từ Meta Graph API
+
+```ts
+export async function syncMetaAds(opts: { since: string; until: string; ... }): Promise<{ synced: number }>
+// Gọi: https://graph.facebook.com/v21.0/act_{META_AD_ACCOUNT_ID}/insights
+// Fields: spend, impressions, clicks; time_increment=1 (theo ngày)
+// Env: META_PAGE_ACCESS_TOKEN, META_AD_ACCOUNT_ID
+```
+
+`parseMetaInsights(json, channel)` parse `response.data[]` → `AdsInsightRecord[]` (thuần, không side-effect).
+
+### 8.2 `upsertAdsInsight` — ghi/đè 1 ngày 1 kênh
+
+Unique constraint `(date, channel)` — nhập tay có thể đè `source = "MANUAL"`.
+
+### 8.3 Quyền chỉnh sửa
+
+```ts
+export function canEditAds(actor): boolean {
+  return actor.isSuperAdmin || actor.orgRoles.some((r) => r.roleCode === "HO_MARKETING");
+}
+// C7.3 — chỉ HO_MARKETING / SUPER_ADMIN
+```
+
+---
+
+## 9. Tracking Meta CAPI (`lib/tracking/meta-capi.ts`)
+
+Gửi sự kiện conversion server-side tới Meta Conversions API (tránh mất do block trình duyệt):
+
+```ts
+export async function sendMetaCapi(input: MetaCapiInput): Promise<{ ok: boolean; error?: string }>
+```
+
+**Sự kiện hỗ trợ:** `'Lead' | 'Purchase' | 'Contact'` (field `eventName`).
+
+**Hashing PII** (SHA-256, trước khi gửi):
+- `phone` → chuỗi chỉ chữ số → SHA-256 → `user_data.ph`.
+- `email` → trim + lowercase → SHA-256 → `user_data.em`.
+- `fbp`, `fbc`, `clientIpAddress`, `clientUserAgent` → gửi nguyên.
+
+**Endpoint:** `POST https://graph.facebook.com/v18.0/{PIXEL_ID}/events?access_token={CAPI_TOKEN}`
+
+**Env cần thiết:** `NEXT_PUBLIC_META_PIXEL_ID`, `META_CAPI_TOKEN`. Thiếu → skip với warning, không throw.
+
+**Idempotency:** truyền `eventId` (dedup phía Meta — kết hợp với pixel browser-side cùng `eventId` để khử trùng).
+
+---
+
+## 10. Liên kết
+
+- [Tổng quan CRM — Phễu & Lead](/crm/tong-quan/)
+- [Phiếu Lead chi tiết](/crm/phieu-lead/)
+- [Dashboard Báo cáo](/admin/bao-cao/) — hiển thị ROAS, CPL, CPA từ `computeFunnelMetrics`
+- [Tài chính — Order & Invoice](/sis-finance/) — `Order.totalAmount` là nguồn `revenue` trong ROAS

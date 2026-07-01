@@ -1,0 +1,412 @@
+---
+title: "CMS chi tiết — Báo cáo"
+description: Khu vực Báo cáo trong Admin CMS — 5 module phân tích (Lead, Trải nghiệm, Đào tạo, LMS, Trung tâm), kiến trúc RSC → Recharts, và query Prisma thật từ code.
+sidebar:
+  order: 12
+---
+
+> Trang này mô tả **đúng theo code hiện tại** (`app/(admin)/admin/bao-cao/`, `app/(admin)/admin/dashboard/`). Mọi tên hàm, quyền, chart đều lấy thẳng từ file nguồn.
+
+## Vị trí code
+
+| Khu vực | Đường dẫn |
+|---|---|
+| Báo cáo Lead | `app/(admin)/admin/bao-cao/lead/page.tsx` |
+| Báo cáo Trải nghiệm | `app/(admin)/admin/bao-cao/trial/page.tsx` |
+| Báo cáo Đào tạo | `app/(admin)/admin/bao-cao/dao-tao/page.tsx` |
+| Báo cáo LMS | `app/(admin)/admin/bao-cao/lms/page.tsx` |
+| Báo cáo Trung tâm | `app/(admin)/admin/bao-cao/trung-tam/page.tsx` |
+| **Báo cáo Churn** | `app/(admin)/admin/bao-cao/churn/page.tsx` |
+| **Báo cáo Cohort** | `app/(admin)/admin/bao-cao/cohort/page.tsx` |
+| **Báo cáo Doanh thu vs Mục tiêu** | `app/(admin)/admin/bao-cao/doanh-thu/page.tsx` + `_actions.ts` + `_components/revenue-target-form.tsx` |
+| **Báo cáo Hiệu suất GV** | `app/(admin)/admin/bao-cao/hieu-suat-gv/page.tsx` |
+| Dashboard chính | `app/(admin)/admin/dashboard/page.tsx` + `_components/` |
+| Chart wrappers (Recharts) | `components/charts/line-chart.tsx`, `bar-chart.tsx`, `funnel-chart.tsx` |
+| Query tổng hợp LMS | `lib/reports/lms-extra-queries.ts` |
+| Helper churn | `lib/reports/churn.ts` — `buildChurnReport` |
+| Helper cohort | `lib/reports/cohort.ts` — `buildCohortReport` |
+| Helper doanh thu | `lib/reports/revenue-target.ts` — `buildRevenueTargetReport`, `revenueTargetSummary` |
+| Helper hiệu suất GV | `lib/reports/teacher-performance.ts` — `buildTeacherPerformanceReport` |
+
+Tất cả page trong `bao-cao/` là **Server Component async** — fetch Prisma trực tiếp, không có API route trung gian. Chart component là `"use client"` (Recharts).
+
+---
+
+## 1. Danh mục báo cáo
+
+| Báo cáo | Route | Quyền bắt buộc | Nguồn dữ liệu (Prisma model / helper) | Chart (Recharts) |
+|---|---|---|---|---|
+| **Lead** | `/admin/bao-cao/lead` | `leads:view-all` HOẶC `leads:view-own` | `scopedDb(actor)` → Lead (take 20 000) + Center → `buildLeadReport(records, centerNames)` | `FunnelChart` (phễu chuyển đổi), `BarChart` (theo nguồn \| cơ sở), `LineChart` (theo tháng) |
+| **Trải nghiệm** | `/admin/bao-cao/trial` | `trials:view` | `scopedDb(actor)` → TrialClassV2 + TrialEnrollment + TrialAttendance + Center → `buildTrialReport()` | `FunnelChart` (học thử → đăng ký), `BarChart` (fillRate \| conversionRate \| fullAttendanceRate theo cơ sở) |
+| **Đào tạo** | `/admin/bao-cao/dao-tao` | `classes:view-all` HOẶC `training:manage` | `scopedDb(actor)` → Class (take 300) + Attendance + ClassSession + HomeworkAssignment + Lesson → `computeTrainingReport()` | `BarChart` (tỷ lệ chuyên cần top 12 lớp) |
+| **LMS** | `/admin/bao-cao/lms` | `payments:manage` | `getLmsReports(actor)` từ `lib/reports/lms-extra-queries` | `BarChart` (hiệu suất giáo viên \| tiến độ cohort), `LineChart` (doanh thu vs mục tiêu) |
+| **Trung tâm** | `/admin/bao-cao/trung-tam` | `payments:manage` | `scopedDb(actor)` → Payment (take 5 000) + Class→Enrollment + EvaluationRound (scope CENTER\_SURVEY) + EvalAnswer → `summarizeFinance / revenueByMonth / revenueByCenter / summarizeSatisfaction / summarizeRetention` | `LineChart` (xu hướng doanh thu theo tháng), `BarChart` (doanh thu \& công nợ theo cơ sở) |
+| **Churn / rời lớp** | `/admin/bao-cao/churn` | `enrollments:view-all` | `scopedDb(actor)` → Class (lấy scope) → Enrollment (classId in scope, take 50 000) → `buildChurnReport(records, centerNames)` | `LineChart` (xu hướng rời lớp theo tháng), `BarChart` (rời lớp theo cơ sở) |
+| **Cohort** | `/admin/bao-cao/cohort` | `classes:view-all` HOẶC `training:manage` | `scopedDb(actor)` → Class (scope) → ClassSession + Enrollment (classId in scope) → `buildCohortReport(records)` | `LineChart` (tiến độ TB theo cohort), `BarChart` (trạng thái HV: hoàn thành \| đang học \| rút) |
+| **Doanh thu vs mục tiêu** | `/admin/bao-cao/doanh-thu` | `payments:manage` | `scopedDb(actor)` → Payment (`accountantStatus=CONFIRMED`) + RevenueTarget → `buildRevenueTargetReport / revenueTargetSummary` | `BarChart` (thực vs mục tiêu theo kỳ), `LineChart` (% đạt mục tiêu theo kỳ) |
+| **Hiệu suất GV** | `/admin/bao-cao/hieu-suat-gv` | `classes:view-all` HOẶC `training:manage` | `scopedDb(actor)` → Class + ClassSession + Attendance + Enrollment + ReportCard + ReportCardScore + User → `buildTeacherPerformanceReport(...)` | `BarChart` (số buổi đã dạy theo GV, top 12) |
+
+> **Lưu ý ESLint:** `components/charts/*` bị **block trong `app/(public)/`** — Recharts chỉ được dùng ở admin. Xem `.claude/rules/ui-libraries.md`.
+
+---
+
+## 2. Kiến trúc báo cáo
+
+```mermaid
+flowchart TD
+    subgraph RSC["Server Component (page.tsx)"]
+        A["auth() + can()"] --> B["scopedDb(actor)"]
+        B --> C["Prisma groupBy / aggregate / findMany"]
+        C --> D["Helper thuần\n(buildLeadReport / computeTrainingReport / ...)"]
+        D --> E[Props: plain data arrays]
+    end
+
+    subgraph Client["Client Component ('use client')"]
+        F["LineChart\n(components/charts/line-chart.tsx)"]
+        G["BarChart\n(components/charts/bar-chart.tsx)"]
+        H["FunnelChart\n(components/charts/funnel-chart.tsx)"]
+    end
+
+    E -->|serialise qua Server→Client boundary| F
+    E --> G
+    E --> H
+
+    note1["animationDuration = 300ms\n(bắt buộc — admin rule)"]
+    F -.-> note1
+    G -.-> note1
+    H -.-> note1
+```
+
+**Nguyên tắc:**
+- Toàn bộ logic tổng hợp (groupBy, aggregate, filter scope cơ sở) nằm ở Server Component — zero client-side fetch.
+- Data truyền xuống Chart là **plain array** (JSON-safe), không có Prisma object.
+- `scopedDb(actor)` cách ly cơ sở tự động — SUPER\_ADMIN thấy tất cả, CENTER\_MANAGER chỉ thấy centerId của mình.
+
+---
+
+## 3. Đào sâu: Query tổng hợp báo cáo Trung tâm
+
+File `app/(admin)/admin/bao-cao/trung-tam/page.tsx` — đây là báo cáo phức tạp nhất, kết hợp tài chính + hài lòng + tái tục:
+
+```ts
+// Fetch song song để giảm latency
+const [payments, classes, evalRounds, centers] = await Promise.all([
+  db.payment.findMany({
+    where: { centerId: { in: visibleCenterIds } },
+    take: 5_000,
+    include: { order: { select: { totalAmount: true, status: true } } },
+  }),
+  db.class.findMany({
+    where: { centerId: { in: visibleCenterIds } },
+    include: { enrollments: { select: { status: true, studentId: true } } },
+  }),
+  db.evaluationRound.findMany({
+    where: {
+      scope: "CENTER_SURVEY",
+      centerId: { in: visibleCenterIds },
+    },
+    include: { answers: { select: { score: true, centerId: true } } },
+  }),
+  db.center.findMany({ where: { id: { in: visibleCenterIds } } }),
+]);
+
+// Tổng hợp tài chính (reduce trên payments)
+const finance = summarizeFinance(payments);          // tổng đã xác nhận / chờ / công nợ / hoàn
+
+// Doanh thu theo tháng (LineChart)
+const revenueByMonthData = revenueByMonth(payments); // [{month:"2025-01", revenue:X}, ...]
+
+// Doanh thu + công nợ theo cơ sở (BarChart)
+const revenueByCenterData = revenueByCenter(payments, centers);
+
+// Hài lòng + tái tục (từ enrollment)
+const satisfaction = summarizeSatisfaction(evalRounds);
+const retention    = summarizeRetention(classes);
+```
+
+Hàm `summarizeFinance` reduce theo `order.status`:
+- `CONFIRMED` \| `COMPLETED` → `totalConfirmed`
+- `PENDING_PAYMENT` → `totalPending`
+- `DEBT` → `totalDebt`
+- `REFUNDED` → `totalRefund`
+
+---
+
+## 4. Đào sâu: Phễu Lead (FunnelChart)
+
+File `app/(admin)/admin/bao-cao/lead/page.tsx` — query lấy lead theo scope rồi build funnel:
+
+```ts
+const actor = await getActor();           // từ session + DB roles
+const db    = scopedDb(actor);            // tự động filter centerId
+
+const leads = await db.lead.findMany({
+  take: 20_000,
+  include: { center: { select: { id: true, name: true } } },
+});
+
+// Gọi helper thuần (không Prisma)
+const report = buildLeadReport(leads, centerNames);
+// report.funnelData: [{name:"L1 Tiếp cận", value:1200}, {name:"L2 Quan tâm", value:430}, ...]
+// report.bySource:   [{source:"Messenger", count:X, enrolled:Y}, ...]
+// report.byCenter:   [{centerId, name, total, enrolled, rate}, ...]
+// report.byMonth:    [{month:"2025-01", count:X}, ...]
+```
+
+`buildLeadReport` dùng `Array.reduce` — không thêm query DB, chạy trong RSC memory.
+
+---
+
+## 5. Đào sâu: Báo cáo Đào tạo — chuyên cần
+
+File `app/(admin)/admin/bao-cao/dao-tao/page.tsx`:
+
+```ts
+const [classes, attendances, sessions, homeworks, lessons] = await Promise.all([
+  db.class.findMany({
+    where:   { centerId: { in: visibleCenterIds } },
+    take:    300,
+    include: { center: { select: { name: true } }, teacher: { select: { name: true } } },
+  }),
+  db.attendance.findMany({ where: { classId: { in: classIds } } }),
+  db.classSession.findMany({ where: { classId: { in: classIds } } }),
+  db.homeworkAssignment.findMany({ where: { classId: { in: classIds } } }),
+  db.lesson.findMany({ where: { classId: { in: classIds } } }),
+]);
+
+const report = computeTrainingReport({ classes, attendances, sessions, homeworks, lessons });
+// report.avgAttendance:    number (%)
+// report.homeworkRate:     number (%)
+// report.missedExamSessions: number
+// report.makeupSessions:   number
+// report.classRows:        [{className, teacherName, attendance, homeworkRate, ...}] (BarChart top12)
+```
+
+---
+
+## 6. Chart wrappers (`components/charts/`)
+
+Ba wrapper dùng chung cùng pattern `"use client"` + Recharts + `animationDuration={300}`:
+
+### `LineChart` (`line-chart.tsx`)
+
+```ts
+// Props
+interface LineChartProps {
+  data:        Record<string, unknown>[];
+  xKey:        string;           // key làm trục X (vd "month")
+  lines:       { key: string; name: string; color?: string }[];
+  height?:     number;           // default 300
+  showLegend?: boolean;          // default true
+}
+// animationDuration={300}
+// Tooltip: white bg, border #E5E7EB, borderRadius 8
+```
+
+### `BarChart` (`bar-chart.tsx`)
+
+```ts
+interface BarChartProps {
+  data:    Record<string, unknown>[];
+  xKey:    string;
+  bars:    { key: string; name: string; color?: string }[];
+  height?: number;               // default 300
+  layout?: "horizontal" | "vertical";
+}
+// Bar radius={[4, 4, 0, 0]}
+// animationDuration={300}
+```
+
+### `FunnelChart` (`funnel-chart.tsx`)
+
+```ts
+interface FunnelChartProps {
+  data:    { name: string; value: number; fill?: string }[];
+  height?: number;               // default 400
+}
+// Màu fallback (nếu không truyền fill):
+// ["#F97316","#FB923C","#FDBA74","#FED7AA","#7C3AED"]
+// LabelList position="right" dataKey="name"
+// animationDuration={300}
+```
+
+---
+
+## 7. Dashboard tổng (`/admin/dashboard`)
+
+`app/(admin)/admin/dashboard/page.tsx` là Server Component — lấy `getEffectiveRoles(session.user)`, render đúng **dashboard panel theo vai trò**:
+
+| Vai trò | Panel | File |
+|---|---|---|
+| `SUPER_ADMIN`, `CENTER_MANAGER` | `ManagerDashboard` | `_components/manager-dashboard.tsx` |
+| `TEACHER` | `TeacherDashboard` | `_components/teacher-dashboard.tsx` |
+| `SALES_CSM` | `SalesDashboard` | `_components/sales-dashboard.tsx` |
+| `ACCOUNTANT` | `AccountantDashboard` | `_components/accountant-dashboard.tsx` |
+| `MARKETING` | `MarketingDashboard` | `_components/marketing-hr-dashboards.tsx` |
+| `HR` | `HrDashboard` | `_components/marketing-hr-dashboards.tsx` |
+| Fallback | `ManagerDashboard` | — |
+
+Multi-role: mỗi panel được render riêng với badge tên vai trò; `PendingTasksSection` hiển thị **chung ở trên cùng** cho mọi vai trò.
+
+### KPI theo panel
+
+**ManagerDashboard** — 10 query parallel (raw `db`, không `scopedDb`):
+
+| KPI | Nguồn |
+|---|---|
+| Tổng lead, lead mới tháng này \| tháng trước | `db.lead.count` (filter date) |
+| Lead đã đăng ký | `db.lead.count({ where: { status: "ENROLLED" } })` |
+| Tổng học viên | `db.student.count` |
+| Tổng bài viết | `db.post.count` |
+| 8 lead gần nhất | `db.lead.findMany({ take: 8, orderBy: { createdAt: "desc" } })` |
+| Lead 14 ngày qua | `db.lead.groupBy` theo ngày → LineChart |
+| Phân bố trạng thái | `db.lead.groupBy({ by: ["status"] })` → BarChart |
+| Việc cá nhân hôm nay | `myTasksToday` (task model) |
+
+**SalesDashboard:**
+
+| KPI | Nguồn |
+|---|---|
+| Lead của tôi (pipeline) | `db.lead.groupBy({ by: ["status"], where: { assignedToId: userId } })` |
+| Chốt tháng này | filter `ENROLLED` + `updatedAt >= startOfMonth` |
+| Task quá hạn | `db.task.count({ where: { assignedToId, dueAt: { lt: now }, status: { not: "DONE" } } })` |
+| Học thử hôm nay | `db.trialEnrollment.findMany({ where: { date: today } })` |
+| Gần hết khóa | `db.enrollment.findMany({ where: { endAt: { lte: +30days } } })` |
+
+**AccountantDashboard:**
+
+| KPI | Nguồn |
+|---|---|
+| Tổng đã thu | `db.payment.aggregate({ _sum: { amount: true }, where: { status: "CONFIRMED\|COMPLETED" } })` |
+| Còn nợ | `db.payment.aggregate(_sum, where: { status: "PENDING_PAYMENT" })` |
+| Doanh thu tháng | filter `confirmedAt >= startOfMonth` |
+| Công nợ theo cơ sở | `db.payment.groupBy({ by: ["centerId"], where: { status: "PENDING_PAYMENT" } })` |
+| Hóa đơn quá hạn | `db.order.findMany({ where: { status: "PENDING_PAYMENT", createdAt: { lt: -7days } }, take: 12 })` |
+
+**TeacherDashboard:**
+
+| KPI | Nguồn |
+|---|---|
+| Lớp tôi dạy | `db.class.findMany({ where: { teacherId: userId, status: in ["PLANNED","RECRUITING","ACTIVE"] } })` |
+| Buổi học hôm nay | `db.classSession.findMany({ where: { date: today, classId: { in: myClassIds } } })` |
+| Bài chờ chấm | `db.assignmentSubmission.count({ where: { gradedAt: null, classId: { in: myClassIds } } })` |
+| Xung đột giờ | `buildWeeklySchedule(sessions)` (phát hiện overlap) |
+
+**MarketingDashboard** — dùng **CSS bar thuần** (không Recharts):
+
+| KPI | Nguồn |
+|---|---|
+| Lead mới tuần | `db.lead.count({ where: { createdAt: { gte: startOfWeek } } })` |
+| Tổng lead | `db.lead.count()` |
+| Tỷ lệ chuyển đổi | `enrolledTotal / total * 100` |
+| Phân bố theo nguồn | `db.lead.groupBy({ by: ["source"] })` → custom CSS bars |
+
+**HrDashboard:**
+
+| KPI | Nguồn |
+|---|---|
+| Nhân viên đang làm | `db.employee.count({ where: { status: "ACTIVE" } })` |
+| Vị trí tuyển dụng mở | `db.jobPosting.count({ where: { status: "OPEN" } })` |
+| Đăng ký ca tuần | `db.shiftRegistration.count` (filter tuần hiện tại) |
+| Xin nghỉ khẩn | `db.leaveRequest.count({ where: { status: "PENDING", isUrgent: true } })` |
+
+### `PendingTasksSection`
+
+```ts
+// _components/pending-tasks-section.tsx
+const groups = await getPendingTasks(user);       // lib/pending-tasks
+const summary = summarizePendingTasks(groups);
+// Render: grid 2 cột, mỗi nhóm { label, count, overdueCount, href }
+// Rose border nếu overdueCount > 0
+```
+
+---
+
+## 8. UI components — danh sách file
+
+### `_components/` của dashboard
+
+| File | Vai trò | Chart dùng |
+|---|---|---|
+| `manager-dashboard.tsx` | KPI SUPER\_ADMIN / CENTER\_MANAGER | `LineChart`, `BarChart` |
+| `sales-dashboard.tsx` | Pipeline sales | không dùng Recharts |
+| `accountant-dashboard.tsx` | Tài chính kế toán | không dùng Recharts |
+| `teacher-dashboard.tsx` | Lớp dạy + chấm bài | không dùng Recharts |
+| `marketing-hr-dashboards.tsx` | MarketingDashboard + HrDashboard | CSS bar (marketing) |
+| `pending-tasks-section.tsx` | Việc tồn đọng (dùng chung) | không dùng Recharts |
+
+### Chart wrappers dùng trong `bao-cao/`
+
+| File | Báo cáo nào dùng |
+|---|---|
+| `components/charts/funnel-chart.tsx` | Lead (phễu CĐ), Trial (phễu học thử) |
+| `components/charts/bar-chart.tsx` | Lead (nguồn, cơ sở), Trial (3 tỷ lệ), Đào tạo (top 12 lớp), LMS (giáo viên, cohort), Trung tâm (cơ sở), Churn (rời lớp theo cơ sở), Cohort (trạng thái HV), Doanh thu (thực vs mục tiêu), Hiệu suất GV (buổi dạy) |
+| `components/charts/line-chart.tsx` | Lead (theo tháng), LMS (doanh thu vs mục tiêu), Trung tâm (xu hướng tháng), Churn (xu hướng theo tháng), Cohort (tiến độ TB), Doanh thu (% đạt mục tiêu) |
+
+---
+
+---
+
+## 9. Báo cáo mới — Churn, Cohort, Doanh thu, Hiệu suất GV
+
+### 9.1 Churn / rời lớp (`/bao-cao/churn`)
+
+Đo tỉ lệ học viên rút khoá (`WITHDREW`) — mẫu số là số **đang học ở đầu kỳ**. Cách ly cơ sở qua scope Class.
+
+Chỉ số tổng quan:
+- Tổng ghi danh · Đang học · Đã rời lớp (+ tỉ lệ churn) · Đã hoàn thành.
+
+Drilldown:
+- Xu hướng rời lớp theo tháng (`LineChart` — "Đang học đầu kỳ" vs "Rời lớp").
+- Rời lớp theo cơ sở (`BarChart` — tổng ghi danh + rời lớp + % churn per center).
+
+Nguồn helper: `lib/reports/churn.ts` → `buildChurnReport(records: ChurnEnrollmentRecord[], centerNames)`.
+
+### 9.2 Cohort (`/bao-cao/cohort`)
+
+Nhóm ghi danh theo **kỳ bắt đầu** (`startedAt ?? enrolledAt`), theo dõi tiến độ và tỉ lệ hoàn thành / đang học / rút theo nhóm đầu vào.
+
+Drilldown:
+- Tiến độ trung bình theo cohort (`LineChart` — "Tiến độ TB (%)").
+- Trạng thái HV theo cohort (`BarChart` — Hoàn thành / Đang học / Rút).
+- Bảng chi tiết: kỳ bắt đầu · ghi danh · tiến độ TB · hoàn thành · đang học · rút (kèm %).
+
+Nguồn helper: `lib/reports/cohort.ts` → `buildCohortReport(records: CohortEnrollmentRecord[])`.
+Tiến độ mỗi ghi danh tính từ ClassSession: `completedSessions / totalSessions × 100`.
+
+### 9.3 Doanh thu vs mục tiêu (`/bao-cao/doanh-thu`)
+
+So sánh doanh thu thực (`Payment.accountantStatus=CONFIRMED`) với mục tiêu tháng đặt trước (`RevenueTarget`), có bộ lọc cơ sở và chức năng **đặt / cập nhật mục tiêu** ngay trên trang.
+
+Chỉ số tổng quan: Doanh thu thực · Tổng mục tiêu · % đạt · Số kỳ đạt mục tiêu.
+
+Drilldown:
+- Doanh thu thực vs mục tiêu theo kỳ (`BarChart` — "Thực" vs "Mục tiêu").
+- Tỉ lệ % đạt mục tiêu theo kỳ (`LineChart`).
+- Bảng chi tiết: kỳ · doanh thu thực · mục tiêu · chênh lệch · % đạt · trạng thái.
+
+**Đặt mục tiêu** (`RevenueTargetForm` + `_actions.ts`): lưu theo `(centerId, period)` — upsert nếu trùng. Quyền: `payments:manage`.
+
+Nguồn helper: `lib/reports/revenue-target.ts` → `buildRevenueTargetReport / revenueTargetSummary`.
+Chống IDOR: chỉ chấp nhận `?center=` thuộc `visibleCenters` của actor hoặc `"ALL"` khi isGlobalAllowed.
+
+### 9.4 Hiệu suất giáo viên (`/bao-cao/hieu-suat-gv`)
+
+Tổng hợp theo GV: số buổi đã dạy · chuyên cần lớp phụ trách · số học viên · điểm học bạ trung bình.
+Cách ly cơ sở qua scope Class; lớp không scoped (ClassSession/Attendance/ReportCard) lọc thủ công qua `classIds`.
+
+GV trong báo cáo = GV phụ trách lớp (`class.teacherId`) UNION GV dạy thực tế buổi (`classSession.actualTeacherId`).
+
+Drilldown:
+- Số buổi đã dạy theo GV (`BarChart`, top 12).
+- Bảng chi tiết: GV · buổi đã dạy · chuyên cần (%) · học viên · điểm học bạ TB (`/4`).
+
+Nguồn helper: `lib/reports/teacher-performance.ts` → `buildTeacherPerformanceReport({ teachers, sessions, attendances, enrollments, scores })`.
+
+---
+
+:::caution[Điểm cần chú ý khi mở rộng]
+- **`animationDuration` luôn là 300ms** — đây là rule cứng admin site (xem `.claude/rules/admin-site.md`). Không tăng lên.
+- Báo cáo LMS (`/bao-cao/lms`) phụ thuộc `lib/reports/lms-extra-queries` — khi thêm chỉ số mới, thêm export vào file đó thay vì viết inline trong page.
+- `scopedDb(actor)` cách ly cơ sở; Dashboard chính (`manager-dashboard.tsx`) hiện dùng raw `db` (không scopedDb) — là known gap (xem tài liệu `Document/3-hien-trang/C1-scopedDb.md`).
+:::

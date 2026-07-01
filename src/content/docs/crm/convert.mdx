@@ -1,0 +1,443 @@
+---
+title: "CRM chi tiết — Convert Lead → Enrollment"
+description: Luồng chốt lead thành học viên + đăng ký khóa học — guard thanh toán, idempotency SHA-256, dedupe phụ huynh, và DomainEvent hậu convert.
+sidebar:
+  order: 6
+---
+
+> Đào sâu điểm giao **CRM ↔ SIS/Finance**: chuyển `Lead` (trạng thái `ENROLLED`) thành `Student` + `Enrollment` trong một transaction atomic. Mọi mô tả lấy thẳng từ `lib/crm/convert-lead-v2.ts`, `app/(admin)/admin/leads/[id]/convert/actions.ts`, và `lib/crm/_handlers/lead-converted.ts`.
+
+## 1. Vị trí code
+
+| File | Vai trò |
+|---|---|
+| `lib/crm/convert-lead-v2.ts` | Service chính v2 — logic nghiệp vụ, transaction, idempotency, dedupe |
+| `lib/crm/convert-lead.ts` | Service legacy v1 — giữ để regression (v1 tạo Order/Invoice trong transaction) |
+| `app/(admin)/admin/leads/[id]/convert/actions.ts` | Server Action `submitConvertV2` — cổng vào từ UI |
+| `lib/crm/_handlers/lead-converted.ts` | Handler DomainEvent `lead.converted` — side-effect sau commit |
+| `app/(admin)/admin/convert-conflicts/` | Màn Admin xử lý xung đột dedupe phụ huynh |
+| `lib/crm/dedupe.ts` | Logic phân loại parent match (3 nhánh) + student dedupe |
+| `lib/flags.ts` | Feature flag `isConvertV2Enabled()` |
+
+### Feature flag `CONVERT_V2_ENABLED`
+
+Convert v2 được bảo vệ bởi flag môi trường. Mặc định **OFF** — hệ thống giữ flow convert v1:
+
+```ts
+// lib/flags.ts
+export function isConvertV2Enabled(): boolean {
+  return process.env.CONVERT_V2_ENABLED === "true"; // mặc định OFF
+}
+```
+
+Flag được kiểm tra ở **cả server** trong `submitConvertV2` (chống bypass khi flag OFF):
+
+```ts
+if (!isConvertV2Enabled()) {
+  return { ok: false, error: 'Convert v2 chưa được bật (CONVERT_V2_ENABLED)' }
+}
+```
+
+---
+
+## 2. Convert v2 — luồng `submitConvertV2` → `convertLeadV2`
+
+### 2.1 Tổng quan sequence
+
+```mermaid
+sequenceDiagram
+    actor Sale as Sale/CSM
+    participant UI as Convert Form (UI)
+    participant SA as submitConvertV2 (Server Action)
+    participant DB as scopedDb
+    participant Svc as convertLeadV2
+    participant Evt as publishEvent
+
+    Sale->>UI: Điền thông tin PH + học viên
+    UI->>SA: submitConvertV2(leadId, input)
+    SA->>SA: auth() + flag gate + can() check
+    SA->>DB: scopedDb — tìm lead, đọc giá lớp/discount từ DB
+    SA->>SA: Tính idempotencyKey = SHA-256(payload)
+    SA->>Svc: convertLeadV2(actor, { leadId, parent, students, idempotencyKey })
+    Svc->>DB: IdempotencyKey.findUnique — trùng? trả kết quả cũ
+    Svc->>DB: Lead.findUnique — kiểm tra status + centerId
+    Svc->>DB: Payment.count(RECORDED) — guard payment
+    Svc->>DB: findParentMatch(email, phone) — 3 nhánh dedupe
+    alt conflict (email∈A, phone∈B khác nhau)
+        Svc->>DB: ConvertConflict.upsert (OPEN)
+        Svc-->>SA: { ok: false, code: "PARENT_CONFLICT" }
+    else ok (none / reuse)
+        Svc->>DB: $transaction bắt đầu
+        DB->>DB: Lead.updateMany(status=ENROLLED) — CLAIM atomic
+        DB->>DB: User.upsert (Parent PENDING_ACTIVATION)
+        loop mỗi học viên
+            DB->>DB: findExistingStudent (same-parent, tên+DOB)
+            DB->>DB: Student.create (nếu chưa tồn tại)
+            DB->>DB: Enrollment.create
+            DB->>DB: StudentConsent.upsert (nếu consentMedia=true)
+            DB->>DB: writeAudit (CONSENT_GRANTED_AT_CONVERT)
+        end
+        DB->>DB: writeAudit (Lead STATUS_CHANGE → ENROLLED)
+        DB->>DB: IdempotencyKey.create (cùng transaction)
+        Svc->>Evt: publishEvent("lead.converted", {...})
+        Svc->>Evt: publishEvent("consent.granted", {...})
+        Svc-->>SA: { ok: true, studentIds, enrollmentIds, deduped }
+    end
+    SA->>SA: revalidatePath (leads, students, enrollments, convert-conflicts, dashboard)
+    SA-->>UI: SubmitConvertV2Result
+```
+
+### 2.2 Bước kiểm tra trong `submitConvertV2`
+
+Trước khi gọi service, Server Action thực hiện các bước bảo vệ:
+
+```ts
+// app/(admin)/admin/leads/[id]/convert/actions.ts
+export async function submitConvertV2(
+  leadId: string,
+  input: unknown,
+): Promise<SubmitConvertV2Result> {
+  const session = await auth()
+  if (!session?.user) return { ok: false, error: 'Chưa đăng nhập' }
+
+  // 1. Flag gate ở server — chống bypass khi CONVERT_V2_ENABLED=false
+  if (!isConvertV2Enabled()) {
+    return { ok: false, error: 'Convert v2 chưa được bật (CONVERT_V2_ENABLED)' }
+  }
+
+  // 2. Quyền kép: tạo học viên + tạo đăng ký (loại MARKETING ra)
+  if (!can(session.user, 'students:create') || !can(session.user, 'enrollments:create')) {
+    return { ok: false, error: 'Không có quyền chuyển đổi (tạo học viên + đăng ký)' }
+  }
+
+  // 3. Validate form bằng Zod
+  const parsed = convertSchema.safeParse(input)
+  if (!parsed.success) { ... }
+
+  // 4. scopedDb — SALE chỉ thấy lead của mình
+  const sdb = scopedDb(await resolveActor(session.user.id))
+  const lead = await sdb.lead.findFirst({ where: { id: leadId, deletedAt: null }, ... })
+  if (!can(session.user, 'leads:view-all') && lead.assignedToId !== session.user.id) {
+    return { ok: false, error: 'Chỉ chuyển được lead của bạn' }
+  }
+
+  // 5. Đọc giá thật từ DB — KHÔNG tin giá client gửi lên
+  const [classes, discounts] = await Promise.all([
+    sdb.class.findMany({ where: { id: { in: classIds }, deletedAt: null }, ... }),
+    sdb.courseDiscount.findMany({ where: { id: { in: discountIds }, active: true }, ... }),
+  ])
+
+  // 6. Tính idempotencyKey SHA-256
+  const idempotencyKey = `convert:${leadId}:${createHash('sha256')
+    .update(fingerprint).digest('hex').slice(0, 16)}`
+
+  return convertLeadV2(actor, { leadId, ..., idempotencyKey })
+}
+```
+
+---
+
+## 3. Chặn convert nếu chưa thanh toán
+
+Convert v2 áp dụng guard `PAYMENT_REQUIRED` (AC1/C1/C3 của SRS R7-05). Điều kiện cho phép convert:
+
+**Điều kiện A** — Đã có ít nhất 1 `Payment` với `saleStatus = "RECORDED"` trên order của lead.
+
+**Điều kiện B** — Tổng `finalPrice` của tất cả học viên = 0 (học bổng toàn phần). Trường hợp này ghi `scholarshipFull: true` vào audit.
+
+Nếu không thỏa điều kiện nào → trả về `{ ok: false, code: "PAYMENT_REQUIRED" }`.
+
+```ts
+// lib/crm/convert-lead-v2.ts
+export function evaluatePaymentGuard(input: {
+  hasRecordedPayment: boolean;
+  totalFinalPrice: number;
+}): { ok: true; scholarshipFull: boolean } | { ok: false } {
+  if (input.hasRecordedPayment) return { ok: true, scholarshipFull: false };
+  if (input.totalFinalPrice === 0) return { ok: true, scholarshipFull: true };
+  return { ok: false };
+}
+```
+
+Guard được gọi trước khi vào transaction:
+
+```ts
+const recordedCount = await db.payment.count({
+  where: { saleStatus: "RECORDED", order: { leadId: lead.id } },
+});
+const guard = evaluatePaymentGuard({ hasRecordedPayment: recordedCount > 0, totalFinalPrice });
+if (!guard.ok) {
+  return { ok: false, error: { code: "PAYMENT_REQUIRED", message: "Cần ghi nhận khoản thanh toán trước khi chốt" } };
+}
+```
+
+Ngoài ra, lead phải ở trạng thái `REGISTERED` (đã qua bước ghi nhận đăng ký ở R7-04) mới được convert:
+
+```ts
+if (lead.status !== "REGISTERED") {
+  return { ok: false, error: { code: "NOT_REGISTERED", message: "Lead phải ở trạng thái 'Đã đăng ký'" } };
+}
+```
+
+---
+
+## 4. Idempotency — chống double-submit
+
+### 4.1 Tính idempotency key
+
+Key được tính **ở `submitConvertV2`** (Server Action) từ fingerprint của payload, dùng SHA-256, lấy 16 ký tự hex đầu:
+
+```ts
+// app/(admin)/admin/leads/[id]/convert/actions.ts
+const fingerprint = JSON.stringify({
+  parentEmail: d.parentEmail.trim().toLowerCase(),
+  parentPhone: d.parentPhone.replace(/\D/g, ''),
+  students: students.map((s) => ({
+    name: s.name.trim().toLowerCase(),
+    classId: s.classId,
+    courseId: s.courseId,
+  })),
+})
+const idempotencyKey = `convert:${leadId}:${createHash('sha256')
+  .update(fingerprint)
+  .digest('hex')
+  .slice(0, 16)}`
+```
+
+Key có dạng: `convert:<leadId>:<16-char-hex>`. Cùng `leadId` + cùng danh sách học viên/lớp/phụ huynh → cùng key.
+
+### 4.2 Bảng lưu và hành vi khi trùng
+
+Key được lưu vào bảng `IdempotencyKey` **bên trong cùng transaction** với dữ liệu chính, đảm bảo atomicity:
+
+```ts
+// lib/crm/convert-lead-v2.ts — bên trong db.$transaction
+await tx.idempotencyKey.create({
+  data: { key: input.idempotencyKey, scope: "convert", result: { studentIds, enrollmentIds } },
+});
+```
+
+Schema bảng:
+
+```prisma
+model IdempotencyKey {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  scope     String?  // "convert" | ...
+  result    Json?    // tham chiếu kết quả (vd enrollmentIds) để trả lại khi trùng
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([scope, createdAt])
+}
+```
+
+Khi nhận request trùng key, service **trả kết quả cũ ngay mà không thực thi lại**:
+
+```ts
+// lib/crm/convert-lead-v2.ts
+const seen = await db.idempotencyKey.findUnique({ where: { key: input.idempotencyKey } });
+if (seen?.result) {
+  const r = seen.result as { studentIds?: string[]; enrollmentIds?: string[] };
+  return { ok: true, studentIds: r.studentIds ?? [], enrollmentIds: r.enrollmentIds ?? [], deduped: true };
+}
+```
+
+Cờ `deduped: true` trong kết quả cho phép UI nhận ra đây là response của lần submit trùng.
+
+### 4.3 Chống race condition 2 Sale song song
+
+Ngoài idempotency key, convert còn dùng **CLAIM atomic** với `updateMany` có điều kiện:
+
+```ts
+// lib/crm/convert-lead-v2.ts — bên trong db.$transaction
+const claim = await tx.lead.updateMany({
+  where: { id: lead.id, status: "REGISTERED", deletedAt: null },
+  data: { status: "ENROLLED", convertedById: actor.id, convertedAt: new Date() },
+});
+if (claim.count === 0) throw new Error("ALREADY_CONVERTED");
+```
+
+Chỉ transaction nào update được (count = 1) mới tiếp tục tạo Student/Enrollment. Transaction thua (count = 0) throw và rollback toàn bộ.
+
+---
+
+## 5. Transaction atomic (nội dung tạo trong 1 lần)
+
+Bên trong `db.$transaction`, convert v2 tạo:
+
+| Bước \| Dữ liệu tạo \| Ghi chú |
+|---|---|---|
+| 1 \| `Lead.status = ENROLLED` \| Qua CLAIM atomic — chống race |
+| 2 \| `User` (Parent) \| `upsert` — reuse nếu đã có tài khoản, tạo mới với `PENDING_ACTIVATION` |
+| 3 \| `Student` (mỗi học viên) \| Dedupe same-parent (tên+DOB): nếu tồn tại → chỉ tạo Enrollment |
+| 4 \| `Enrollment` (mỗi học viên) \| Ghi `listPrice`, `discountType`, `discountAmount`, `finalPrice`, `tuition` |
+| 5 \| `StudentConsent` \| `upsert` type `CLASS_MEDIA` nếu `consentMedia = true` |
+| 6 \| `AuditLog` \| Lead STATUS_CHANGE + consent per học viên |
+| 7 \| `IdempotencyKey` \| Lưu kết quả để trả lại khi trùng |
+
+Lưu ý: convert v2 **không tạo Order/Invoice trong transaction** (khác v1). Thanh toán đã được ghi nhận ở bước trước (R7-04, `Payment.saleStatus = RECORDED`).
+
+---
+
+## 6. Hậu convert — DomainEvent
+
+Sau khi transaction commit thành công, convert v2 phát **2 event không-atomic** (bên ngoài transaction):
+
+```ts
+// lib/crm/convert-lead-v2.ts — SAU commit
+await publishEvent("lead.converted", {
+  leadId: lead.id,
+  studentId: result.studentIds[0],
+  parentUserId: result.parentId,
+});
+await publishEvent("consent.granted", { studentIds: result.studentIds, leadId: lead.id });
+```
+
+### Handler `onLeadConverted` (file `lib/crm/_handlers/lead-converted.ts`)
+
+Handler đăng ký qua `on("lead.converted", onLeadConverted)` và thực hiện:
+
+1. Tải dữ liệu `User` (parent), `Student`, và `Enrollment` mới nhất theo `studentId`.
+2. Gọi `enqueueEnrollmentConfirmation(...)` — đưa email xác nhận đăng ký + mời kích hoạt tài khoản vào hàng đợi (Resend).
+3. Nếu `parent.email` rỗng → bỏ qua an toàn (phụ huynh tự kích hoạt tại `/kich-hoat`).
+
+Handler **idempotent**: mỗi event chỉ enqueue email, không ghi dữ liệu nghiệp vụ.
+
+```ts
+// lib/crm/_handlers/lead-converted.ts
+export async function onLeadConverted(event: DomainEventLite): Promise<void> {
+  const parentUserId = String(event.payload.parentUserId ?? "");
+  const studentId = String(event.payload.studentId ?? "");
+  if (!parentUserId || !studentId) return;
+
+  const [parent, student, enrollment] = await Promise.all([
+    db.user.findUnique({ where: { id: parentUserId }, select: { email: true, name: true } }),
+    db.student.findUnique({ where: { id: studentId }, select: { name: true, studentCode: true } }),
+    db.enrollment.findFirst({
+      where: { studentId, deletedAt: null },
+      orderBy: { createdAt: "desc" },
+      select: { class: { select: { name: true } }, course: { select: { name: true } } },
+    }),
+  ]);
+
+  if (!parent?.email || !student) return;
+
+  await enqueueEnrollmentConfirmation({
+    to: parent.email,
+    parentName: parent.name,
+    studentName: student.name,
+    studentCode: student.studentCode,
+    className: enrollment?.class?.name ?? "—",
+    courseName: enrollment?.course?.name ?? "—",
+  });
+}
+```
+
+---
+
+## 7. Convert conflict — dedupe phụ huynh
+
+### 7.1 Khi nào sinh conflict
+
+Conflict xảy ra khi hệ thống tìm thấy email và SĐT của phụ huynh **khớp 2 hồ sơ `User` khác nhau** trong DB. Logic phân loại trong `lib/crm/dedupe.ts`:
+
+```ts
+// lib/crm/dedupe.ts
+export function classifyParentMatch(
+  byEmailId: string | null,   // User.id tìm qua email
+  byPhoneId: string | null,   // User.id tìm qua Student.parentPhone → parentUserId
+): ParentMatch {
+  if (!byEmailId && !byPhoneId) return { kind: "none" };   // tạo mới
+  if (byEmailId && byPhoneId) {
+    return byEmailId === byPhoneId
+      ? { kind: "reuse", userId: byEmailId }                // cùng 1 hồ sơ → reuse
+      : { kind: "conflict", parentAId: byEmailId, parentBId: byPhoneId }; // 2 hồ sơ khác nhau
+  }
+  return { kind: "reuse", userId: (byEmailId ?? byPhoneId) as string }; // chỉ 1 khớp → reuse
+}
+```
+
+**3 nhánh:**
+
+- `none` — email + SĐT chưa có trong DB → tạo `User` mới.
+- `reuse` — chỉ 1 trong 2 khớp, hoặc cả 2 khớp **cùng 1** hồ sơ → dùng lại.
+- `conflict` — email khớp hồ sơ A, SĐT khớp hồ sơ B (khác nhau) → **khoá convert**.
+
+### 7.2 Ghi conflict và khoá convert
+
+Khi `classifyParentMatch` trả `conflict`, service tạo `ConvertConflict` rồi **trả lỗi ngay** (không vào transaction):
+
+```ts
+// lib/crm/convert-lead-v2.ts
+if (parentMatch.kind === "conflict") {
+  await db.convertConflict.upsert({
+    where: { id: `${lead.id}` },  // 1 conflict OPEN / lead (idempotent)
+    create: {
+      id: lead.id, leadId: lead.id,
+      parentAId: parentMatch.parentAId,
+      parentBId: parentMatch.parentBId,
+      status: "OPEN",
+    },
+    update: { parentAId: parentMatch.parentAId, parentBId: parentMatch.parentBId, status: "OPEN" },
+  });
+  return { ok: false, error: { code: "PARENT_CONFLICT", message: "Email và SĐT khớp 2 hồ sơ khác nhau — cần Admin xử lý" } };
+}
+```
+
+Schema `ConvertConflict`:
+
+```prisma
+enum ConvertConflictStatus {
+  OPEN
+  RESOLVED
+}
+
+model ConvertConflict {
+  id           String                @id @default(cuid())
+  leadId       String
+  parentAId    String  // User.id khớp theo email
+  parentBId    String  // User.id khớp theo phone
+  status       ConvertConflictStatus @default(OPEN)
+  resolvedById String?
+  note         String?               @db.Text
+  createdAt    DateTime              @default(now()) @db.Timestamptz(6)
+  updatedAt    DateTime              @updatedAt @db.Timestamptz(6)
+
+  @@index([leadId, status])
+  @@index([status])
+}
+```
+
+### 7.3 Admin xử lý conflict (`/admin/convert-conflicts`)
+
+Màn `/admin/convert-conflicts` chỉ hiển thị với `SUPER_ADMIN` / `CENTER_MANAGER`. Có 2 cách giải quyết:
+
+**Gộp hồ sơ B → A** (`mergeConflictIntoA`): Chuyển toàn bộ `Student.parentUserId` từ hồ sơ B sang A. Lần convert tiếp theo cả email và SĐT đều trỏ về hồ sơ A → `reuse`, hết conflict. Ghi audit `CONVERT_CONFLICT_MERGED`.
+
+**Đánh dấu đã xử lý** (`dismissConflict`): Đóng conflict `OPEN → RESOLVED` mà không gộp tự động. Bắt buộc ghi lý do (trường `note`). Ghi audit `CONVERT_CONFLICT_DISMISSED`.
+
+Sau khi conflict `RESOLVED`, Sale có thể thử convert lại và hệ thống sẽ tìm đúng 1 hồ sơ (`reuse`).
+
+---
+
+## 8. So sánh v1 và v2
+
+| Điểm khác biệt \| Convert v1 (`convert-lead.ts`) \| Convert v2 (`convert-lead-v2.ts`) |
+|---|---|---|
+| Flag kích hoạt \| Mặc định (không có flag) \| `CONVERT_V2_ENABLED=true` |
+| Guard thanh toán \| Không có \| `PAYMENT_REQUIRED` (có Payment RECORDED \| totalPrice=0) |
+| Guard trạng thái lead \| Bất kỳ (không phải ENROLLED) \| Phải là `REGISTERED` |
+| Số học viên \| 1 học viên / lần convert \| Nhiều học viên trong 1 lần convert |
+| Idempotency \| Không có bảng \| SHA-256 → `IdempotencyKey` (cùng transaction) |
+| Dedupe phụ huynh \| Không có \| 3 nhánh (none/reuse/conflict) qua `findParentMatch` |
+| Dedupe học viên \| Không có \| Same-parent + tên+DOB qua `findExistingStudent` |
+| Consent học viên \| Không có \| `StudentConsent.upsert` per học viên |
+| Order/Invoice \| Tạo trong transaction \| Không tạo (Payment đã RECORDED ở R7-04) |
+
+---
+
+## Liên kết
+
+- [Phiếu Lead (CRM)](/crm/phieu-lead/) — pipeline lead trước khi convert
+- [Học viên (SIS)](/admin/hoc-vien/) — state machine Student sau khi tạo
+- [SIS & Finance — Tổng quan](/sis-finance/tong-quan/) — Enrollment, Order, Payment

@@ -1,0 +1,557 @@
+---
+title: "CMS chi tiết — Sản phẩm & Kho"
+description: Module Sản phẩm & Kho trong Admin — catalog học cụ ZMRobo, danh mục sản phẩm bán/thuê, và hệ thống kho vật lý per-center với movement có transaction; đọc thẳng từ code.
+sidebar:
+  order: 8
+---
+
+> Đào sâu khu vực **Sản phẩm & Kho** gồm 3 phân hệ độc lập: **Học cụ ZMRobo** (`app/(admin)/admin/kits/`) — catalog marketing; **Sản phẩm** (`app/(admin)/admin/products/`) — danh mục bán/thuê có tồn kho toàn cục; **Kho vật lý** (`app/(admin)/admin/inventory/`) — tồn kho per-center với movement, kiểm kê, và Serializable transaction.
+
+## Vị trí code
+
+| Phân hệ | Đường dẫn route | File action chính |
+|---|---|---|
+| Học cụ ZMRobo | `/admin/kits` | `app/(admin)/admin/kits/_actions.ts` |
+| Sản phẩm (bán/thuê) | `/admin/products` | `app/(admin)/admin/products/_actions.ts` |
+| Kho — Item catalog | `/admin/inventory/items` | `app/(admin)/admin/inventory/items/_actions.ts` |
+| Kho — Movement | `/admin/inventory/movements` | `app/(admin)/admin/inventory/movements/_actions.ts` |
+| Kho — Kiểm kê | `/admin/inventory/audit` | `app/(admin)/admin/inventory/audit/_actions.ts` |
+| Kho — Dashboard | `/admin/inventory/dashboard` | *(RSC, đọc qua `lib/inventory-stats`)* |
+
+---
+
+## Phần 1 — Học cụ ZMRobo (`kits`)
+
+### 1.1 Mục đích
+
+`ZMRoboKit` là **catalog marketing** cho trang học cụ công khai (`/hoc-cu`). **Không có tồn kho** — chỉ lưu nội dung hiển thị (tiêu đề, ảnh, thông số kỹ thuật, giá hiển thị). Liên kết tùy chọn sang `Product` (1 kit ↔ 1 sản phẩm bán).
+
+### 1.2 Action surface
+
+Tất cả `"use server"` trong `kits/_actions.ts`. Guard chung: `requireAdmin()` → `auth()` + `can(session.user, "kits:edit")`.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createKit(formData)` | `kits:edit` | Tạo học cụ mới, `isPublished: false` mặc định |
+| `updateKit(id, formData)` | `kits:edit` | Cập nhật nội dung + specs/features/highlights |
+| `deleteKit(id)` | `kits:edit` | Hard delete (không có soft delete) |
+| `toggleKitPublished(id)` | `kits:edit` | Bật/tắt hiển thị public |
+| `toggleKitAvailable(id)` | `kits:edit` | Bật/tắt `isAvailable` (học cụ đang cung cấp) |
+
+**Quyền xem/truy cập trang:** `kits:view` — SUPER_ADMIN, CENTER_MANAGER, SALES_CSM, MARKETING.  
+**Quyền chỉnh sửa:** `kits:edit` — SUPER_ADMIN, CENTER_MANAGER, MARKETING.
+
+### 1.3 Model `ZMRoboKit` (tóm tắt)
+
+| Trường | Kiểu | Ghi chú |
+|---|---|---|
+| `slug` | String (unique) | URL slug trang học cụ |
+| `brand` / `series` / `code` | String? | Phân loại dòng sản phẩm |
+| `title` / `subtitle` | String | Tên hiển thị |
+| `priceDisplay` | String? | Chuỗi giá (không dùng Int) |
+| `isAvailable` | Boolean | Hiện đang cung cấp |
+| `isPublished` | Boolean | Hiện trên public site |
+| `specs` | Json | Bảng thông số kỹ thuật |
+| `features` / `highlights` | Json | Mảng tính năng nổi bật |
+| `mainImage` / `galleryImages` | String / Json | URL ảnh (R2) |
+| `displayOrder` | Int | Sắp xếp hiển thị |
+
+### 1.4 UI components (`kits/_components/`)
+
+`kit-form.tsx` · `kit-list-row.tsx` · `specs-editor.tsx` · `string-array-editor.tsx`
+
+---
+
+## Phần 2 — Sản phẩm bán/thuê (`products`)
+
+### 2.1 Mục đích
+
+Danh mục sản phẩm có tồn kho **toàn cục** (`stockOnHand` trên `Product`). Mọi thay đổi tồn kho đi qua `ProductMovement` — không được sửa trực tiếp trường `stockOnHand`. Mỗi `ProductMovement` lưu snapshot `stockBeforeMovement` / `stockAfterMovement`.
+
+### 2.2 Enum thật (`schema.prisma`)
+
+**`ProductCategory`** — loại sản phẩm:
+
+| Giá trị | Nhãn hiển thị |
+|---|---|
+| `KIT_ROBOT` | Kit Robot |
+| `SENSOR` | Cảm biến |
+| `MISSION_BLOCK` | Khối nhiệm vụ |
+| `ACCESSORY` | Phụ kiện |
+| `BOOK` | Sách/Tài liệu |
+| `CONSUMABLE` | Vật tư tiêu hao |
+| `OTHER` | Khác |
+
+**`ProductStatus`** — trạng thái:
+
+| Giá trị | Nhãn hiển thị |
+|---|---|
+| `DRAFT` | Nháp |
+| `ACTIVE` | Đang bán |
+| `PAUSED` | Tạm ngưng |
+| `DISCONTINUED` | Ngừng KD |
+
+**`ProductMovementType`** — loại movement:
+
+| Giá trị | Nhãn hiển thị | Chiều |
+|---|---|---|
+| `PURCHASE` | Nhập hàng | + |
+| `SALE` | Bán | − |
+| `ADJUSTMENT` | Điều chỉnh | ± |
+| `DAMAGE` | Hỏng | − |
+| `RETURN` | Trả lại | + |
+| `TRANSFER_IN` | Chuyển đến | + |
+| `TRANSFER_OUT` | Chuyển đi | − |
+
+> UI `adjust-stock-button.tsx` chỉ cho phép: PURCHASE, ADJUSTMENT, DAMAGE, RETURN, TRANSFER_IN, TRANSFER_OUT — **loại SALE không mở từ form điều chỉnh thủ công**.
+
+### 2.3 Action surface
+
+Guard chung: `requireProductsManage()` → `auth()` + `can(session.user, "products:manage")`.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createProductAction(input)` | `products:manage` | Tạo Product + ghi movement PURCHASE ban đầu + `logProductAudit("CREATE")` trong 1 transaction |
+| `updateProductAction(id, input)` | `products:manage` | Cập nhật Product + `logProductAudit("UPDATE"\|"STATUS_CHANGE")` trong 1 transaction; **chặn** sửa `stockOnHand` trực tiếp |
+| `deleteProductAction(id)` | `products:manage` | Chặn nếu có movement; xóa + `logProductAudit("DELETE")` trong 1 transaction |
+| `adjustStockAction(input)` | `products:manage` | Tính `newStock = stockOnHand + quantity`, kiểm tra `newStock >= 0`, cập nhật stock + tạo movement trong 1 transaction |
+
+**Quyền xem:** `products:view` — SUPER_ADMIN, CENTER_MANAGER, SALES_CSM, MARKETING, ACCOUNTANT.  
+**Quyền quản lý:** `products:manage` — SUPER_ADMIN, CENTER_MANAGER, ACCOUNTANT.
+
+### 2.4 Mô hình dữ liệu — Sản phẩm
+
+```mermaid
+erDiagram
+    ZMRoboKit {
+        string id PK
+        string slug
+        string title
+        boolean isPublished
+        boolean isAvailable
+    }
+    Product {
+        string id PK
+        string sku
+        string name
+        ProductCategory category
+        ProductStatus status
+        int salePrice
+        int costPrice
+        int rentalPricePerMonth
+        int stockOnHand
+        int minThreshold
+        string zmroboKitId FK
+    }
+    ProductMovement {
+        string id PK
+        string productId FK
+        ProductMovementType type
+        int quantity
+        int stockBeforeMovement
+        int stockAfterMovement
+        string reason
+        string createdByUserId FK
+    }
+    ProductAuditLog {
+        string id PK
+        string productId FK
+        string action
+        json oldValues
+        json newValues
+        string[] changedFields
+    }
+
+    ZMRoboKit ||--o| Product : "zmroboKitId (optional)"
+    Product ||--o{ ProductMovement : "lịch sử movement"
+    Product ||--o{ ProductAuditLog : "audit log"
+```
+
+### 2.5 Đào sâu: `adjustStockAction` (cập nhật tồn kho sản phẩm)
+
+```ts
+// app/(admin)/admin/products/_actions.ts (rút gọn)
+export async function adjustStockAction(input: unknown) {
+  const session = await auth();
+  if (!session?.user) return { ok: false, error: "Chưa đăng nhập" };
+  requireProductsManage(session.user);
+
+  const parsed = productMovementSchema.safeParse(input);
+  if (!parsed.success) return { ok: false, error: parsed.error.issues[0]?.message };
+
+  const { productId, type, quantity, reason } = parsed.data;
+
+  // Read-then-write (không có TOCTOU guard — low-concurrency)
+  const product = await db.product.findUniqueOrThrow({ where: { id: productId } });
+  const newStock = product.stockOnHand + quantity; // quantity có thể âm
+  if (newStock < 0) return { ok: false, error: "Tồn kho không đủ" };
+
+  await db.$transaction(async (tx) => {
+    await tx.product.update({
+      where: { id: productId },
+      data: { stockOnHand: newStock },
+    });
+    await tx.productMovement.create({
+      data: {
+        productId, type, quantity, reason,
+        stockBeforeMovement: product.stockOnHand,
+        stockAfterMovement: newStock,
+        createdByUserId: session.user.id,
+        createdByName: session.user.name ?? "",
+      },
+    });
+  });
+
+  revalidatePath("/admin/products");
+  return { ok: true };
+}
+```
+
+**Lưu ý:** `createProductAction` tương tự nhưng ghi thêm `ProductAuditLog` và `ProductMovement` loại `PURCHASE` với số lượng ban đầu — tất cả trong 1 transaction.
+
+### 2.6 UI components (`products/_components/`)
+
+`product-form.tsx` · `adjust-stock-button.tsx`
+
+---
+
+## Phần 3 — Kho vật lý per-center (`inventory`)
+
+### 3.1 Mục đích
+
+Quản lý tồn kho **vật lý thực tế** tại từng cơ sở (CS1, CS2, HO). Tồn kho lưu ở `StockBalance` (unique theo `itemId × centerId`). Mọi thay đổi số lượng đi qua `StockMovement` — không sửa `StockBalance.quantity` trực tiếp ngoài action. Kiểm kê (`InventoryAudit`) sinh movement tự động khi `submitAudit`.
+
+### 3.2 Enum thật (`schema.prisma`)
+
+**`InventoryCategory`** — danh mục vật tư:
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `MAINBOARD` | Bo mạch chủ |
+| `SENSOR` | Cảm biến |
+| `MOTOR` | Động cơ |
+| `BATTERY` | Pin |
+| `MECHANICAL` | Cơ khí |
+| `WIRE` | Dây/cáp |
+| `TOOL` | Dụng cụ |
+| `CONSUMABLE` | Vật tư tiêu hao |
+| `ROBOSIM` | Linh kiện RoboSim |
+| `OTHER` | Khác |
+
+**`StockMovementType`** — loại movement kho:
+
+| Giá trị | Nhãn | Chiều |
+|---|---|---|
+| `RECEIPT` | Nhập kho từ supplier | + |
+| `ISSUE` | Xuất kho | − |
+| `TRANSFER_OUT` | Chuyển đi cơ sở khác | − |
+| `TRANSFER_IN` | Nhận từ cơ sở khác | + |
+| `ADJUSTMENT_INCREASE` | Kiểm kê thừa | + |
+| `ADJUSTMENT_DECREASE` | Kiểm kê thiếu | − |
+
+**`InventoryAuditStatus`** — trạng thái phiếu kiểm kê:
+
+`DRAFT` (đang nhập) · `COMPLETED` (đã hoàn tất) · `CANCELLED` (hủy)
+
+### 3.3 Quyền kho
+
+| Permission | Roles | Phạm vi |
+|---|---|---|
+| `inventory:view` | SUPER_ADMIN, CENTER_MANAGER, TEACHER, ACCOUNTANT | Xem danh sách, dashboard |
+| `inventory:edit` | SUPER_ADMIN, CENTER_MANAGER | Tạo/sửa/xóa InventoryItem, cập nhật minThreshold |
+| `inventory:movement` | SUPER_ADMIN, CENTER_MANAGER, TEACHER | Ghi nhận RECEIPT/ISSUE/TRANSFER/ADJUSTMENT |
+| `inventory:audit` | SUPER_ADMIN, CENTER_MANAGER, ACCOUNTANT | Tạo/nộp phiếu kiểm kê |
+
+### 3.4 Mô hình dữ liệu — Kho vật lý
+
+```mermaid
+erDiagram
+    InventoryItem {
+        string id PK
+        string itemCode UK
+        string name
+        InventoryCategory category
+        string unit
+        int pricePerUnit
+        string supplier
+        int defaultMinThreshold
+        string[] tags
+        boolean isActive
+    }
+    StockBalance {
+        string id PK
+        string itemId FK
+        string centerId FK
+        string orgUnitId FK
+        int quantity
+        int reserved
+        int minThreshold
+        datetime lastReceiptAt
+        datetime lastIssueAt
+    }
+    StockMovement {
+        string id PK
+        string itemId FK
+        string centerId FK
+        StockMovementType type
+        int quantity
+        string transferPairId FK
+        string referenceType
+        string referenceId
+        int unitPrice
+        int totalCost
+        string performedById FK
+    }
+    InventoryAudit {
+        string id PK
+        string auditCode UK
+        string centerId
+        InventoryAuditStatus status
+        int totalItems
+        int totalAdjusted
+        int totalIncreases
+        int totalDecreases
+        string performedById FK
+    }
+    InventoryAuditItem {
+        string id PK
+        string auditId FK
+        string itemId FK
+        int previousQty
+        int actualQty
+        int delta
+        string reason
+        string movementId FK
+    }
+
+    InventoryItem ||--o{ StockBalance : "tồn theo cơ sở"
+    InventoryItem ||--o{ StockMovement : "lịch sử movement"
+    StockBalance }o--|| StockBalance : "(transferPairId) cặp chuyển kho"
+    InventoryAudit ||--o{ InventoryAuditItem : "dòng kiểm kê"
+    InventoryAuditItem ||--o| StockMovement : "movementId (sau submit)"
+```
+
+### 3.5 Action surface — Movement
+
+Tất cả trong `inventory/movements/_actions.ts`. Guard: `can(session.user, "inventory:movement")`.
+
+| Action | Loại movement tạo ra | Transaction |
+|---|---|---|
+| `recordReceipt(data)` | `RECEIPT` (+) | `db.$transaction` — tạo movement + tăng `StockBalance.quantity` |
+| `recordIssue(data)` | `ISSUE` (−) | `db.$transaction` — guarded `updateMany` (`quantity: { gte: data.quantity }`) — throw `MovementError("STOCK_INSUFFICIENT")` nếu 0 row updated |
+| `recordTransfer(data)` | `TRANSFER_OUT` + `TRANSFER_IN` | `db.$transaction` — tạo cặp movement có `transferPairId`, guarded decrement nguồn |
+| `recordAdjustment(data)` | `ADJUSTMENT_INCREASE` hoặc `ADJUSTMENT_DECREASE` | `runSerializable()` — Serializable isolation, retry P2034 tối đa 3 lần |
+
+### 3.6 Action surface — Item catalog
+
+Trong `inventory/items/_actions.ts`. Guard: `can(session.user, "inventory:edit")`.
+
+| Action | Tác dụng |
+|---|---|
+| `createItem(data)` | Tạo `InventoryItem` + `StockBalance.createMany` (1 dòng/cơ sở đang hoạt động, `quantity=0`) trong 1 transaction |
+| `createItemAndRedirect(data)` | Gọi `createItem` rồi `redirect` |
+| `updateItem(id, data)` | Cập nhật `InventoryItem` |
+| `deleteItem(id)` | Xóa item (chặn nếu có movement) |
+| `deleteItemAndRedirect(id)` | Gọi `deleteItem` rồi `redirect` |
+| `updateMinThreshold(id, centerId, value)` | Cập nhật `StockBalance.minThreshold` tại 1 cơ sở |
+| `syncBalancesForCenter(centerId)` | Tạo `StockBalance` còn thiếu cho cơ sở mới |
+
+### 3.7 Action surface — Kiểm kê (`audit`)
+
+Trong `inventory/audit/_actions.ts`. Guard: `can(session.user, "inventory:audit")`.
+
+| Action | Tác dụng |
+|---|---|
+| `startAudit(data)` | Tạo `InventoryAudit` (DRAFT) + snapshot `previousQty` từ `StockBalance` hiện tại |
+| `startAuditAndRedirect(data)` | Gọi `startAudit` rồi `redirect` |
+| `saveAuditDraft(auditId, lines)` | Lưu nháp: xóa toàn bộ `InventoryAuditItem` cũ rồi `createMany` lại trong 1 transaction |
+| `submitAudit(auditId)` | Hoàn tất kiểm kê (xem đào sâu bên dưới) |
+| `submitAuditAndRedirect(auditId)` | Gọi `submitAudit` rồi `redirect` |
+| `cancelAudit(auditId)` | Đổi status sang CANCELLED |
+| `cancelAuditAndRedirect(auditId)` | Gọi `cancelAudit` rồi `redirect` |
+
+### 3.8 Đào sâu: `runSerializable` + `recordIssue` (chống âm tồn kho)
+
+Pattern cốt lõi bảo vệ tồn kho khỏi race condition:
+
+```ts
+// app/(admin)/admin/inventory/movements/_actions.ts (rút gọn)
+
+class MovementError extends Error {
+  constructor(public code: string, message: string) { super(message); }
+}
+
+async function runSerializable<T>(fn: (tx: PrismaTransactionClient) => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await db.$transaction(fn, {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      });
+    } catch (err) {
+      const isConflict =
+        err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2034";
+      if (isConflict && attempt < 2) continue; // retry tối đa 3 lần
+      throw err;
+    }
+  }
+}
+
+// recordIssue — guarded updateMany chống TOCTOU
+export async function recordIssue(data: IssueInput) {
+  const session = await auth();
+  if (!can(session.user, "inventory:movement")) return { ok: false };
+
+  await db.$transaction(async (tx) => {
+    // Guarded decrement: chỉ update nếu đủ tồn
+    const result = await tx.stockBalance.updateMany({
+      where: { itemId: data.itemId, centerId: data.centerId, quantity: { gte: data.quantity } },
+      data: { quantity: { decrement: data.quantity }, lastIssueAt: new Date() },
+    });
+    if (result.count === 0) throw new MovementError("STOCK_INSUFFICIENT", "Không đủ tồn kho");
+
+    await tx.stockMovement.create({
+      data: {
+        itemId: data.itemId, centerId: data.centerId,
+        type: "ISSUE", quantity: data.quantity,
+        referenceType: data.referenceType, referenceId: data.referenceId,
+        performedById: session.user.employeeId,
+      },
+    });
+  });
+
+  revalidatePath("/admin/inventory");
+  return { ok: true };
+}
+```
+
+**`recordAdjustment`** dùng `runSerializable()` thay vì `db.$transaction` thường — đọc số dư trong transaction, tính delta, tạo movement ADJUSTMENT_INCREASE/DECREASE, set `quantity = newQuantity` trực tiếp.
+
+### 3.9 Đào sâu: `submitAudit` (kiểm kê hoàn tất)
+
+```ts
+// app/(admin)/admin/inventory/audit/_actions.ts (rút gọn)
+export async function submitAudit(auditId: string) {
+  const session = await auth();
+  if (!can(session.user, "inventory:audit")) return { ok: false };
+
+  const audit = await db.inventoryAudit.findUniqueOrThrow({
+    where: { id: auditId, status: "DRAFT" },
+    include: { items: true },
+  });
+
+  let totalAdjusted = 0, totalIncreases = 0, totalDecreases = 0;
+
+  await db.$transaction(async (tx) => {
+    for (const line of audit.items) {
+      if (line.delta === 0) continue;
+      const type = line.delta > 0 ? "ADJUSTMENT_INCREASE" : "ADJUSTMENT_DECREASE";
+
+      // 1. Tạo StockMovement
+      const movement = await tx.stockMovement.create({
+        data: {
+          itemId: line.itemId, centerId: audit.centerId,
+          type, quantity: Math.abs(line.delta),
+          referenceType: "AUDIT", referenceId: auditId,
+          performedById: session.user.employeeId,
+        },
+      });
+
+      // 2. Đặt StockBalance.quantity = actualQty (không dùng increment/decrement)
+      await tx.stockBalance.updateMany({
+        where: { itemId: line.itemId, centerId: audit.centerId },
+        data: { quantity: line.actualQty },
+      });
+
+      // 3. Link movement vào InventoryAuditItem
+      await tx.inventoryAuditItem.update({
+        where: { id: line.id },
+        data: { movementId: movement.id },
+      });
+
+      totalAdjusted++;
+      if (line.delta > 0) totalIncreases++; else totalDecreases++;
+    }
+
+    // 4. Đóng audit + ghi snapshot stats
+    await tx.inventoryAudit.update({
+      where: { id: auditId },
+      data: {
+        status: "COMPLETED",
+        totalItems: audit.items.length,
+        totalAdjusted, totalIncreases, totalDecreases,
+      },
+    });
+  });
+
+  revalidatePath("/admin/inventory/audit");
+  return { ok: true };
+}
+```
+
+### 3.10 Dashboard kho (`inventory/dashboard`)
+
+RSC đọc `getInventoryStats()` từ `lib/inventory-stats`. Hiển thị:
+
+- Tổng số item (`totalItems`), tổng bản ghi tồn (`totalBalances`), tổng giá trị kho (`totalStockValue`).
+- Cảnh báo tồn thấp (`lowStockAlerts`) — severity `CRITICAL` (dưới ngưỡng) / `WARNING` (gần ngưỡng).
+- Movements 7 ngày gần nhất (`recentMovements`).
+- Bảng tóm tắt per-center.
+
+### 3.11 UI components
+
+**`inventory/items/_components/`**
+
+`item-form.tsx` · `movement-actions.tsx`
+
+> `movement-actions.tsx` là Client Component với 4 nút hành động (Nhập / Xuất / Chuyển / Kiểm kê) mở modal tương ứng. Map mã lỗi `STOCK_INSUFFICIENT` → "Không đủ tồn — vui lòng tải lại số liệu và thử lại." rồi `router.refresh()`.
+
+**`inventory/audit/_components/`**
+
+`start-audit-form.tsx` · `bulk-audit-form.tsx`
+
+---
+
+## Tổng hợp — Sơ đồ 3 phân hệ
+
+```mermaid
+flowchart TD
+    subgraph KITS["Học cụ ZMRobo (marketing)"]
+        K[ZMRoboKit\ncatalog công khai]
+    end
+    subgraph PRODUCTS["Sản phẩm (tồn kho toàn cục)"]
+        P[Product\nstockOnHand]
+        PM[ProductMovement\nsnapshot before/after]
+        PA[ProductAuditLog]
+        P -->|adjustStockAction| PM
+        P -->|CRUD actions| PA
+    end
+    subgraph INVENTORY["Kho vật lý (per-center)"]
+        II[InventoryItem\ncatalog vật tư]
+        SB[StockBalance\nitemId × centerId]
+        SM[StockMovement]
+        AU[InventoryAudit\nDRAFT→COMPLETED]
+        AUI[InventoryAuditItem\ndelta = actual - prev]
+        II -->|createItem| SB
+        SB -->|recordIssue\nguarded updateMany| SM
+        SB -->|recordReceipt| SM
+        SB -->|recordTransfer\ntransferPairId| SM
+        AU -->|submitAudit tx| AUI
+        AUI -->|movementId| SM
+    end
+
+    K -.->|zmroboKitId optional| P
+```
+
+---
+
+## Tóm tắt bảo mật & tính nhất quán
+
+| Điểm | Phân hệ | Cơ chế |
+|---|---|---|
+| Chặn âm tồn kho (ISSUE) | Inventory | Guarded `updateMany` (`quantity: { gte: qty }`), throw `MovementError("STOCK_INSUFFICIENT")` |
+| Serializable isolation | Inventory adjustment | `runSerializable()` — retry P2034 tối đa 3 lần |
+| Chặn sửa tồn trực tiếp | Products | `updateProductAction` trả lỗi nếu `stockOnHand` trong payload |
+| Snapshot before/after | Products | `stockBeforeMovement` / `stockAfterMovement` trên `ProductMovement` |
+| Audit log thay đổi | Products | `ProductAuditLog` ghi `changedFields`, `oldValues`, `newValues` |
+| Transfer pair | Inventory | `StockMovement.transferPairId` self-relation nối OUT ↔ IN |
+| Kiểm kê link movement | Inventory | `InventoryAuditItem.movementId` (unique) — tránh double-apply |

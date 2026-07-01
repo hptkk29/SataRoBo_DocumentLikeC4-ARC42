@@ -1,0 +1,24 @@
+---
+title: Bối cảnh hệ thống (C4 Level 1)
+description: Sơ đồ Context — Sata Robo trong mối quan hệ với người dùng và hệ thống ngoài.
+sidebar:
+  order: 4
+---
+
+import C4View from "../../../components/C4View.astro";
+
+C4 **Level 1 — System Context**: hệ thống Sata Robo đặt giữa các **actor** và **hệ thống ngoài**.
+Sơ đồ tương tác (sinh từ `c4/satarobo.c4`):
+
+<C4View view="context" height={480} />
+
+## Actor & hệ thống ngoài
+
+- **Actor:** Khách public, Phụ huynh (PARENT), 7 role nhân viên (SUPER_ADMIN, CENTER_MANAGER, HR, SALES_CSM, TEACHER, MARKETING, ACCOUNTANT).
+- **Hệ thống ngoài:** Resend (email), Meta (Messenger/CAPI/Pixel), GA4, MISA (kế toán), Sentry. Hạ tầng dữ liệu (Postgres/Redis/R2) hiện ở [tầng Container](/kien-truc/c4/#c4-l2--container).
+
+:::tip[External call đi qua một cửa]
+Mọi gọi ra ngoài (Resend/Meta/MISA/GA4) chỉ qua component **Integration** (`modules/integration`) — không rải rác trong code nghiệp vụ.
+:::
+
+→ Xem tiếp [C4 đầy đủ L1→L4](/kien-truc/c4/).

@@ -1,0 +1,407 @@
+---
+title: "Portal chi tiết — Hình ảnh & Consent"
+description: Cơ chế StudentConsent bảo vệ quyền riêng tư ảnh học sinh trong Portal phụ huynh — kiểm tra đồng ý, gắn thẻ, lọc hiển thị, và signed URL chống hotlink.
+sidebar:
+  order: 7
+---
+
+> Đào sâu trang **Hình ảnh** (`app/(portal)/portal/hinh-anh/page.tsx`) và hai thư viện
+> bảo mật quyền riêng tư đi kèm: `lib/lms/media-consent.ts` · `lib/lms/media-key.ts` ·
+> `lib/storage/signed-url.ts`. Mọi mô tả lấy thẳng từ code — không suy diễn.
+
+## Vị trí code
+
+| Vai trò | File |
+|---|---|
+| Trang Portal | `app/(portal)/portal/hinh-anh/page.tsx` |
+| Consent enforcement | `lib/lms/media-consent.ts` |
+| Object key R2 | `lib/lms/media-key.ts` |
+| Signed URL (presigned GET) | `lib/storage/signed-url.ts` |
+| Feature flag | `lib/flags.ts` → `isMediaSignedUrlEnabled()` |
+| Ownership gate | `lib/portal/session.ts` → `requireActiveStudent()` |
+| Schema | `prisma/schema.prisma` — `StudentConsent`, `ClassSessionMedia`, `MediaStudentTag` |
+
+**Nguyên tắc CLAUDE.md (không được thay đổi):**
+- Media phải **tag** học sinh trước khi hiển thị cho phụ huynh.
+- Tôn trọng `StudentConsent` — không hiện ảnh khi consent chưa `GRANTED` hoặc đã bị `REVOKED`.
+- **KHÔNG lưu giấy tờ tùy thân** học sinh. Object key R2 không được nhúng tên học sinh (C6.5).
+- `studentId` **không được lộ trên URL** portal.
+
+---
+
+## 1. StudentConsent — cấu trúc schema
+
+Toàn bộ đồng ý dùng hình ảnh được lưu trong bảng `StudentConsent` (R3-06):
+
+```ts
+// prisma/schema.prisma
+
+enum ConsentType {
+  CLASS_MEDIA        // loại duy nhất hiện tại
+}
+
+enum ConsentStatus {
+  GRANTED            // phụ huynh đã đồng ý
+  REVOKED            // phụ huynh đã thu hồi
+}
+
+model StudentConsent {
+  id        String        @id @default(cuid())
+  studentId String
+  type      ConsentType
+  status    ConsentStatus @default(GRANTED)
+  grantedAt DateTime      @default(now()) @db.Timestamptz(6)
+  revokedAt DateTime?     @db.Timestamptz(6)
+  updatedAt DateTime      @updatedAt @db.Timestamptz(6)
+
+  @@unique([studentId, type])  // 1 bản ghi / (học sinh × loại)
+  @@index([studentId])
+}
+```
+
+Ràng buộc `@@unique([studentId, type])` đảm bảo mỗi học sinh chỉ có **đúng 1 bản ghi** cho
+từng loại consent. Thay đổi trạng thái = `upsert` (không insert thêm dòng).
+
+---
+
+## 2. Enforcement — `lib/lms/media-consent.ts`
+
+File này là **trung tâm kiểm soát quyền riêng tư ảnh**, hiện thực hoá bốn bất biến:
+
+- **C6.1** — khi upload phải tag ≥ 1 học sinh.
+- **C6.2** — ảnh không tag & không phải `isClassWide` → không hiển thị phụ huynh.
+- **C6.3** — chỉ tag được học sinh đã `GRANTED` consent.
+- **C6.4** — thu hồi consent → ảnh có tag học sinh đó ẩn **ngay lập tức**.
+
+### 2.1 Cấp và thu hồi consent
+
+```ts
+// lib/lms/media-consent.ts
+
+/** Phụ huynh cấp đồng ý dùng hình ảnh cho 1 học viên. */
+export async function grantMediaConsent(studentId: string): Promise<void> {
+  await db.studentConsent.upsert({
+    where: { studentId_type: { studentId, type: "CLASS_MEDIA" } },
+    update: { status: "GRANTED", revokedAt: null },
+    create: { studentId, type: "CLASS_MEDIA", status: "GRANTED" },
+  });
+}
+
+/** Phụ huynh thu hồi đồng ý (C6.4). */
+export async function revokeMediaConsent(studentId: string): Promise<void> {
+  await db.studentConsent.upsert({
+    where: { studentId_type: { studentId, type: "CLASS_MEDIA" } },
+    update: { status: "REVOKED", revokedAt: new Date() },
+    create: { studentId, type: "CLASS_MEDIA", status: "REVOKED", revokedAt: new Date() },
+  });
+}
+```
+
+`revokedAt` ghi timestamp thu hồi (audit). Sau `revokeMediaConsent`, `hasMediaConsent`
+trả `false` ngay — trang gallery trả danh sách rỗng mà không cần cron hay cache invalidation.
+
+### 2.2 Kiểm tra consent trước khi hiển thị
+
+```ts
+export async function hasMediaConsent(studentId: string): Promise<boolean> {
+  const c = await db.studentConsent.findUnique({
+    where: { studentId_type: { studentId, type: "CLASS_MEDIA" } },
+    select: { status: true },
+  });
+  return c?.status === "GRANTED";
+}
+```
+
+Hàm trả `false` cả khi **không có bản ghi** lẫn khi status = `REVOKED` — default-deny.
+
+### 2.3 Chặn gắn thẻ học sinh chưa consent (C6.3)
+
+```ts
+export async function tagStudentToMedia(mediaId: string, studentId: string): Promise<void> {
+  if (!(await hasMediaConsent(studentId))) {
+    throw new ConsentError(
+      "NO_CONSENT",
+      "Học viên chưa đồng ý dùng hình ảnh — không thể gắn thẻ.",
+    );
+  }
+  await db.mediaStudentTag.create({ data: { mediaId, studentId } });
+}
+```
+
+`ConsentError` có `code: string` để caller phân biệt lỗi consent với lỗi DB.
+
+### 2.4 Liệt kê học sinh chưa consent trong lớp (cảnh báo GV — R7-09)
+
+```ts
+export async function getNonConsentStudents(
+  classId: string,
+): Promise<{ id: string; name: string }[]> {
+  // Lấy danh sách HV đang học lớp → lọc bỏ những HV đã GRANTED → trả phần còn lại.
+  // Dùng cho banner cảnh báo lúc GV upload: nhắc làm mờ thủ công / loại khỏi khung.
+}
+```
+
+Hàm trả danh sách học sinh **chưa consent** trong lớp (không trả `studentId` ra URL).
+Admin/GV dùng để quyết định che mặt trước khi upload.
+
+### 2.5 Kiểm tra media cụ thể có hiển thị cho học sinh không
+
+```ts
+export async function isMediaVisibleForStudent(
+  mediaId: string,
+  studentId: string,
+): Promise<boolean> {
+  const [media, tag, consent] = await Promise.all([
+    db.classSessionMedia.findUnique({ where: { id: mediaId }, select: { status: true } }),
+    db.mediaStudentTag.findFirst({ where: { mediaId, studentId }, select: { id: true } }),
+    hasMediaConsent(studentId),
+  ]);
+  return media?.status === "APPROVED" && !!tag && consent;
+}
+```
+
+Ba điều kiện **AND** cùng lúc: ảnh đã duyệt + có tag học sinh + học sinh đang `GRANTED`.
+
+---
+
+## 3. Lọc ảnh theo consent — trang gallery Portal
+
+Luồng đầy đủ khi phụ huynh mở `/portal/hinh-anh/`:
+
+```mermaid
+flowchart TD
+    A([Phụ huynh mở /portal/hinh-anh]) --> B[requireActiveStudent\nlấy studentId từ session cookie]
+    B --> C{assertOwnsStudent\nownerId == parentUserId?}
+    C -- Không --> D[redirect /login]
+    C -- Có --> E[hasMediaConsent studentId]
+    E -- REVOKED\nhoặc không có bản ghi --> F[rawMedia = rỗng\nhiển thị 'Chưa có hình ảnh']
+    E -- GRANTED --> G[Lấy classIds\nqua Enrollment CONFIRMED/STUDYING/ACTIVE]
+    G --> H{classIds rỗng?}
+    H -- Có --> F
+    H -- Không --> I[db.classSessionMedia.findMany\nstatus = APPROVED\nOR tags.some studentId\nOR isClassWide = true\ntake 200, orderBy takenAt desc]
+    I --> J[Sort: ảnh có tag con lên trước]
+    J --> K[resolveMediaUrl mỗi fileUrl\nflag MEDIA_SIGNED_URL?]
+    K -- OFF --> L[Dùng fileUrl trần]
+    K -- ON --> M[presigned GET R2\nTTL 600s]
+    L & M --> N[Render grid 2-3 cột]
+```
+
+**Hai loại ảnh được phép hiển thị** (đều yêu cầu status `APPROVED`):
+- **(a) Ảnh gắn thẻ con** — `tags.some({ studentId })`: ưu tiên hiển thị trước (sort lên đầu).
+- **(b) Ảnh chung cả lớp** — `isClassWide: true`: mọi phụ huynh có con đang học lớp này đều thấy.
+
+Ảnh không thuộc (a) hoặc (b) **không bao giờ xuất hiện** dù đã `APPROVED` (bất biến C6.2).
+
+---
+
+## 4. Schema ảnh lớp học
+
+```ts
+// prisma/schema.prisma
+
+enum MediaStatus {
+  PENDING    // GV vừa upload, chờ duyệt
+  APPROVED   // CENTER_MANAGER đã duyệt — PH mới thấy
+  REJECTED   // bị từ chối
+}
+
+model ClassSessionMedia {
+  id             String      @id @default(cuid())
+  classId        String
+  fileUrl        String      // public URL hoặc R2 key
+  fileName       String?
+  caption        String?     @db.Text
+  status         MediaStatus @default(PENDING)
+  isClassWide    Boolean     @default(false)  // ảnh chung cả lớp (C6.2)
+  classSessionId String?     // gắn vào buổi cụ thể (R7-09)
+  takenAt        DateTime?   // ngày chụp (scalar, fallback mức lớp nếu null)
+  uploadedById   String?
+  uploadedByName String?
+  approvedById   String?
+  approvedByName String?
+  approvedAt     DateTime?   @db.Timestamptz(6)
+  createdAt      DateTime    @default(now()) @db.Timestamptz(6)
+
+  tags MediaStudentTag[]
+
+  @@index([classId, status])
+  @@index([status, createdAt])
+  @@index([classSessionId])
+}
+
+model MediaStudentTag {
+  id        String            @id @default(cuid())
+  mediaId   String
+  media     ClassSessionMedia @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+  studentId String
+
+  @@unique([mediaId, studentId])   // 1 tag / (ảnh × học sinh)
+  @@index([studentId])
+}
+```
+
+`onDelete: Cascade` trên `MediaStudentTag` — xóa ảnh → xóa toàn bộ tag.
+
+---
+
+## 5. Object key R2 — `lib/lms/media-key.ts`
+
+Object key **không được nhúng tên học sinh** (quy tắc C6.5, CLAUDE.md):
+
+```ts
+// lib/lms/media-key.ts
+
+/** TTL cho signed URL media (C6.5 — 15 phút, dùng bởi các caller ngoài trang portal). */
+export const MEDIA_SIGNED_URL_TTL_SECONDS = 15 * 60; // = 900 giây
+
+/** Dựng object key R2 cho 1 media buổi học. KHÔNG nhúng tên học sinh (C6.5). */
+export function buildMediaObjectKey(input: {
+  classSessionId: string;
+  mediaId: string;
+  ext: string;
+}): string {
+  const ext = input.ext.replace(/[^a-z0-9]/gi, "").toLowerCase() || "bin";
+  return `class-media/${input.classSessionId}/${input.mediaId}.${ext}`;
+}
+
+/** Kiểm tra key không lộ tên học sinh (defensive cho test/lint). */
+export function keyContainsName(key: string, studentName: string): boolean {
+  if (!studentName.trim()) return false;
+  const norm = (s: string) => s.toLowerCase().replace(/\s+/g, "");
+  return norm(key).includes(norm(studentName));
+}
+```
+
+Pattern key: `class-media/{classSessionId}/{mediaId}.{ext}` — định danh **phiên học** và **ID media**, không bao giờ chứa tên hay mã học sinh. `keyContainsName` được dùng trong unit test để kiểm tra phòng thủ.
+
+---
+
+## 6. Signed URL — `lib/storage/signed-url.ts`
+
+Khi bật flag `MEDIA_SIGNED_URL=true`, mỗi `fileUrl` được ký thành **presigned GET** R2 có thời hạn. Link chia sẻ ra ngoài hoặc URL bị đoán sai ID → R2 trả `403`.
+
+```ts
+// lib/storage/signed-url.ts
+
+/** Tách object key từ public URL (strip prefix R2_PUBLIC_URL). */
+export function keyFromPublicUrl(fileUrl: string): string | null { ... }
+
+/**
+ * Ký URL GET cho 1 object key.
+ * Default TTL: 600 giây (10 phút). Hết hạn / sai chữ ký → R2 trả 403.
+ */
+export async function signedMediaUrl(key: string, ttlSeconds = 600): Promise<string> {
+  const command = new GetObjectCommand({ Bucket: getR2Bucket(), Key: key });
+  return getSignedUrl(getR2Client(), command, { expiresIn: ttlSeconds });
+}
+
+/**
+ * Quy đổi fileUrl để hiển thị: flag ON → presigned GET; OFF → fileUrl trần.
+ * Fail-safe: lỗi ký / không tách được key → trả fileUrl gốc (không vỡ trang).
+ */
+export async function resolveMediaUrl(fileUrl: string, ttlSeconds = 600): Promise<string> {
+  if (!isMediaSignedUrlEnabled()) return fileUrl;
+  const key = keyFromPublicUrl(fileUrl);
+  if (!key) return fileUrl;
+  try {
+    return await signedMediaUrl(key, ttlSeconds);
+  } catch {
+    return fileUrl; // fail-safe: không vỡ trang nếu R2 lỗi
+  }
+}
+```
+
+**Hai TTL khác nhau theo ngữ cảnh:**
+
+| Ngữ cảnh | TTL | Hàm |
+|---|---|---|
+| Trang Portal & Admin (render trực tiếp) | 600 giây (10 phút) | `resolveMediaUrl` mặc định |
+| Caller ngoài (ví dụ: xuất PDF) | 900 giây (15 phút) | `MEDIA_SIGNED_URL_TTL_SECONDS` từ `media-key.ts` |
+
+**Feature flag** (`lib/flags.ts`):
+
+```ts
+export function isMediaSignedUrlEnabled(): boolean {
+  return process.env.MEDIA_SIGNED_URL === "true"; // mặc định OFF
+}
+```
+
+Mặc định **OFF** — URL trần như cũ. Bật dần để siết quyền truy cập mà không cần deploy code.
+
+---
+
+## 7. Ownership — gallery scope theo học sinh đang chọn
+
+Mỗi request gallery đi qua `requireActiveStudent()` (`lib/portal/session.ts`):
+
+```ts
+export async function requireActiveStudent(): Promise<{ ctx: PortalContext; studentId: string }> {
+  const ctx = await getPortalContext();
+  if (!ctx) redirect("/login");           // chưa login
+  if (!ctx.activeStudent) redirect("/");  // chưa chọn con
+  return { ctx, studentId: ctx.activeStudent.id };
+}
+```
+
+`studentId` lấy từ **session cookie** (do phụ huynh chọn con ở trang chủ portal), **không bao giờ
+đọc từ URL** — đây là cơ chế chống IDOR (một phụ huynh không thể xem ảnh con phụ huynh khác
+bằng cách thay `studentId` trên query string).
+
+Hàm `assertOwnsStudent(studentId)` kiểm tra `student.parentUserId == session.user.id` — được
+dùng trong các Server Action khi cần thao tác write (cập nhật consent).
+
+---
+
+## 8. Luồng duyệt ảnh (Admin → Portal)
+
+```mermaid
+sequenceDiagram
+    actor GV as Giáo viên
+    actor CM as Center Manager
+    actor PH as Phụ huynh
+
+    GV->>Admin: Upload ảnh buổi học
+    Note over GV,Admin: buildMediaObjectKey → key không có tên HS
+    Admin-->>DB: ClassSessionMedia status=PENDING
+
+    GV->>Admin: Gắn thẻ học sinh (tagStudentToMedia)
+    Admin->>DB: hasMediaConsent(studentId)?
+    DB-->>Admin: GRANTED
+    Admin-->>DB: MediaStudentTag create
+
+    CM->>Admin: Duyệt ảnh
+    Admin-->>DB: ClassSessionMedia status=APPROVED
+
+    PH->>Portal: Mở /portal/hinh-anh
+    Portal->>DB: hasMediaConsent(studentId)
+    DB-->>Portal: GRANTED
+    Portal->>DB: classSessionMedia WHERE status=APPROVED AND (tag=con OR isClassWide)
+    DB-->>Portal: Danh sách ảnh
+    Portal->>R2: resolveMediaUrl (flag ON → presigned GET 600s)
+    R2-->>Portal: Signed URL
+    Portal-->>PH: Gallery ảnh
+```
+
+---
+
+## 9. Các trường hợp đặc biệt
+
+**Thu hồi consent giữa chừng (C6.4):** Phụ huynh gọi `revokeMediaConsent` → `status = REVOKED`
++ `revokedAt` ghi timestamp. Lần sau mở gallery: `hasMediaConsent` trả `false` → `rawMedia = []`
+→ hiển thị "Chưa có hình ảnh". Không cần xóa `MediaStudentTag` — tag vẫn tồn tại trong DB
+nhưng filter ở tầng query.
+
+**Ảnh `isClassWide` vẫn cần consent của con:** Ngay cả ảnh "chung cả lớp", nếu phụ huynh chưa
+`GRANTED` consent (hoặc đã `REVOKED`), `consentGranted = false` → `rawMedia = []` — không hiện
+bất kỳ ảnh nào.
+
+**Ảnh chưa tag & không phải `isClassWide`:** Dù đã `APPROVED`, ảnh này **không bao giờ**
+xuất hiện trong gallery phụ huynh (bất biến C6.2 — trực tiếp trong điều kiện `WHERE` của query).
+
+---
+
+## Cross-links
+
+- [Bảo mật truy cập Portal](/portal/bao-mat-truy-cap/) — `requireActiveStudent`, `assertOwnsStudent`, ownership pattern.
+- [Admin — Lớp & Lịch học](/admin/lop-lich-hoc/) — GV upload ảnh, CENTER_MANAGER duyệt `MediaStatus`.
+- [Admin — Học viên (vòng đời)](/admin/hoc-vien/) — `StudentConsent` tạo khi phụ huynh đăng ký, liên kết con.

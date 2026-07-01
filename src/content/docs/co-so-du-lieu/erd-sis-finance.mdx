@@ -1,0 +1,539 @@
+---
+title: "ERD — SIS & Finance"
+description: Sơ đồ thực thể-quan hệ cho domain Học viên, Ghi danh, Đơn hàng, Thanh toán, Voucher và SataCoin của hệ thống Sata Robo.
+sidebar:
+  order: 4
+---
+
+Tài liệu này mô tả cấu trúc DB cho các domain **Học viên (SIS)** và **Tài chính (Finance)** dựa trực tiếp trên `prisma/schema.prisma`.
+
+Xem tổng quan luồng nghiệp vụ tại [SIS & Finance — Tổng quan](/sis-finance/tong-quan/).
+
+---
+
+## Danh sách model & vai trò
+
+| Model | Vai trò |
+|---|---|
+| **Student** | Hồ sơ học viên — thông tin cá nhân, phụ huynh, sức khoẻ, trạng thái |
+| **StudentConsent** | Đồng ý sử dụng hình ảnh (CLASS\_MEDIA) — privacy-first |
+| **StudentReserve** | Lịch sử bảo lưu học viên (nhiều kỳ, per-enrollment hoặc toàn phần) |
+| **StudentCenterHistory** | Lịch sử chuyển cơ sở của học viên |
+| **StudentAuditLog** | Audit trail mọi thay đổi hồ sơ học viên |
+| **StudentTransferRequest** | Yêu cầu chuyển lớp / chuyển cơ sở (có workflow duyệt) |
+| **Enrollment** | Ghi danh học viên vào lớp — snapshot giá 4 thành phần, soft-delete |
+| **EnrollmentAuditLog** | Audit trail chuyển trạng thái Enrollment |
+| **Order** | Đơn hàng tổng hợp (COURSE / PACKAGE / EXAM / PRODUCT), soft-delete |
+| **OrderItem** | Dòng đơn hàng — polymorphic (Enrollment / CoursePackage / ExamAttempt / Product) |
+| **OrderInstallment** | Lịch thanh toán tối đa 2 đợt cho 1 Order |
+| **OrderStatusHistory** | Audit trail chuyển trạng thái Order |
+| **Payment** | Khoản thanh toán 2 tầng (Sale ghi nhận ↔ Kế toán xác nhận), sổ cái bất biến |
+| **Receipt** | Phiếu thu per-Enrollment, sinh khi kế toán CONFIRMED |
+| **PaymentMethod** | Cấu hình phương thức thanh toán (CASH / BANK\_TRANSFER / VNPAY / TINGEE) |
+| **PaymentMethodAuditLog** | Audit trail thay đổi PaymentMethod |
+| **Voucher** | Mã giảm giá (PERCENT / FIXED, có giới hạn số lần dùng và thời hạn) |
+| **VoucherRedemption** | Bản ghi sử dụng voucher — 1 đơn chỉ dùng tối đa 1 voucher |
+| **VoucherAuditLog** | Audit trail thay đổi Voucher |
+| **Promotion** | Ưu đãi/khuyến mãi hiển thị trang khoá học (PRIMARY / SECONDARY) |
+| **RefundRequest** | Yêu cầu hoàn tiền theo lifecycle (rút/chuyển/hủy lớp); PENDING → APPROVED/REJECTED → PAID |
+| **IdempotencyKey** | Chống double-submit cho thao tác nhạy cảm (convert, thanh toán) |
+| **Counter** | Sinh mã định danh tuần tự (mã học viên, mã lớp — key = `HV:CS1:26`) |
+| **CourseCompletion** | Bản ghi hoàn thành khoá + mã chứng chỉ (unique per student×course) |
+| **CourseDiscount** | Ưu đãi/học bổng cấu hình theo Course (áp toàn hệ thống) |
+| **SataCoinRule** | Quy tắc cộng coin (code, amount, per-center hoặc toàn cơ sở) |
+| **SataCoinTransaction** | Sổ cái điểm thưởng bất biến — EARN / SPEND / ADJUST / REVERSAL |
+| **CoinRuleConfig** | Cấu hình quy tắc SataCoin động trong DB (schema-only, chưa runtime) |
+
+---
+
+## ERD — Học viên & Enrollment
+
+```mermaid
+erDiagram
+    Student {
+        String id PK
+        String name
+        String studentCode "unique, mã HV"
+        DateTime dateOfBirth
+        String parentName
+        String parentPhone
+        StudentStatus status "ACTIVE/PAUSED/GRADUATED/INACTIVE"
+        String centerId FK
+        String parentUserId FK
+        DateTime deletedAt "soft-delete"
+        DateTime createdAt
+    }
+
+    StudentConsent {
+        String id PK
+        String studentId FK
+        ConsentType type "CLASS_MEDIA"
+        ConsentStatus status "GRANTED/REVOKED"
+        DateTime grantedAt
+        DateTime revokedAt
+    }
+
+    StudentReserve {
+        String id PK
+        String studentId FK
+        String enrollmentId FK "nullable — null=toàn phần"
+        String reason
+        DateTime startedAt
+        DateTime expectedEndAt
+        DateTime endedAt
+        Boolean isActive "denorm flag"
+    }
+
+    StudentCenterHistory {
+        String id PK
+        String studentId FK
+        String centerId
+        DateTime fromDate
+        DateTime toDate "null=đang ở đây"
+        String reason
+    }
+
+    StudentAuditLog {
+        String id PK
+        String studentId FK
+        String action "CREATE/UPDATE/DELETE"
+        String changedByName
+        Json oldValues
+        Json newValues
+        DateTime createdAt
+    }
+
+    StudentTransferRequest {
+        String id PK
+        String studentId FK
+        String fromClassId
+        String fromCenterId
+        String toClassId
+        String toCenterId
+        TransferRequestStatus status "PENDING/APPROVED/REJECTED/WAITLISTED"
+        DateTime decidedAt
+    }
+
+    Enrollment {
+        String id PK
+        String studentId FK
+        String classId FK
+        String courseId FK
+        EnrollmentStatus status "PENDING/CONFIRMED/STUDYING/PAUSED/COMPLETED/WITHDREW"
+        Int listPrice "giá niêm yết snapshot"
+        String discountType "snapshot loại giảm"
+        Int discountAmount "số tiền giảm"
+        Int finalPrice "phải thu, clamp ≥ 0"
+        DateTime enrolledAt
+        DateTime confirmedAt
+        DateTime deletedAt "soft-delete"
+    }
+
+    EnrollmentAuditLog {
+        String id PK
+        String enrollmentId FK
+        String fromStatus
+        String toStatus
+        String changedByName
+        String reason
+        DateTime createdAt
+    }
+
+    CourseCompletion {
+        String id PK
+        String studentId FK
+        String courseId FK
+        String classId
+        DateTime completedAt
+        String finalGrade
+        String certificateCode "unique CERT-YYMMDD-XXXX"
+    }
+
+    StudentTransferRequest ||--o{ Student : "studentId"
+    StudentConsent }o--|| Student : "studentId"
+    StudentReserve }o--|| Student : "studentId"
+    StudentReserve }o--o| Enrollment : "enrollmentId"
+    StudentCenterHistory }o--|| Student : "studentId"
+    StudentAuditLog }o--|| Student : "studentId"
+    Student ||--o{ Enrollment : "studentId"
+    Enrollment }o--o{ EnrollmentAuditLog : "enrollmentId"
+    CourseCompletion }o--|| Student : "studentId"
+```
+
+---
+
+## ERD — Đơn hàng & Thanh toán
+
+```mermaid
+erDiagram
+    Order {
+        String id PK
+        String code "unique ORD-YYMMDD-SEQ"
+        OrderType type "COURSE/PACKAGE/EXAM/PRODUCT/COMBO"
+        OrderStatus status "DRAFT/PENDING_PAYMENT/CONFIRMED/COMPLETED/CANCELLED/REFUNDED"
+        String customerName "snapshot"
+        String customerPhone "snapshot"
+        String studentId FK
+        String leadId FK
+        String centerId FK
+        String paymentMethodId FK
+        Int subtotal
+        Int discountAmount
+        Int totalAmount
+        String voucherCode
+        DateTime paidAt
+        DateTime deletedAt "soft-delete"
+    }
+
+    OrderItem {
+        String id PK
+        String orderId FK
+        OrderItemType type "COURSE_ENROLLMENT/COURSE_PACKAGE/EXAM_REGISTRATION/PRODUCT"
+        String enrollmentId FK "nullable"
+        String packageId FK "nullable"
+        String examAttemptId FK "nullable"
+        String productId FK "nullable"
+        String itemName "snapshot"
+        Int unitPrice
+        Int totalPrice
+    }
+
+    OrderInstallment {
+        String id PK
+        String orderId FK
+        Int soDot "1 hoặc 2"
+        Int amount
+        InstallmentStatus status "PENDING/PAID"
+        DateTime dueDate
+        DateTime paidAt
+    }
+
+    OrderStatusHistory {
+        String id PK
+        String orderId FK
+        OrderStatus fromStatus
+        OrderStatus toStatus
+        String changedByName
+        DateTime createdAt
+    }
+
+    PaymentMethod {
+        String id PK
+        String code "unique CASH/BANK_TRANSFER/VNPAY/TINGEE"
+        PaymentMethodType type
+        Boolean canBuyCourse
+        Boolean canBuyPackage
+        Boolean isActive
+    }
+
+    PaymentMethodAuditLog {
+        String id PK
+        String paymentMethodId FK
+        String action "CREATE/UPDATE/ENABLE/DISABLE"
+        String changedByName
+        DateTime createdAt
+    }
+
+    Payment {
+        String id PK
+        String orderId FK
+        String enrollmentId FK "nullable"
+        Int amount
+        String method "nhãn/id phương thức"
+        DateTime paidDate
+        PaymentSaleStatus saleStatus "RECORDED/COLLECT_CONFIRMED"
+        PaymentAccountantStatus accountantStatus "PENDING/CONFIRMED/REJECTED/REFUNDED/ADJUSTED"
+        String adjustmentOfId FK "nullable — sổ cái bất biến"
+        String centerId
+        DateTime deletedAt "soft-delete"
+    }
+
+    Receipt {
+        String id PK
+        String code "unique RCP-{CENTER}-{YY}-{SEQ}"
+        String enrollmentId FK
+        String paymentId FK
+        ReceiptStatus status "ACTIVE/VOID"
+        DateTime issuedAt
+        DateTime deletedAt "soft-delete"
+    }
+
+    IdempotencyKey {
+        String id PK
+        String key "unique hash payload"
+        String scope "convert/..."
+        Json result "enrollmentIds..."
+        DateTime createdAt
+    }
+
+    Counter {
+        String id PK
+        String key "unique HV:CS1:26"
+        Int lastValue
+        DateTime updatedAt
+    }
+
+    RefundRequest {
+        String id PK
+        String enrollmentId FK
+        String centerId
+        RefundTrigger trigger "WITHDRAW\|TRANSFER\|CLASS_CANCELLED\|MANUAL"
+        String reason
+        Int sessionsTotal
+        Int sessionsLearned
+        Int approvedAmount
+        RefundStatus status "PENDING\|APPROVED\|REJECTED\|PAID"
+    }
+
+    Order ||--o{ OrderItem : "orderId"
+    Order ||--o{ OrderInstallment : "orderId"
+    Order ||--o{ OrderStatusHistory : "orderId"
+    Order }o--|| PaymentMethod : "paymentMethodId"
+    Order ||--o{ Payment : "orderId"
+    PaymentMethod ||--o{ PaymentMethodAuditLog : "paymentMethodId"
+    Payment ||--o{ Receipt : "paymentId"
+    Payment }o--o| Payment : "adjustmentOfId"
+    Receipt }o--|| Enrollment : "enrollmentId"
+    Payment }o--o| Enrollment : "enrollmentId"
+    OrderItem }o--o| Enrollment : "enrollmentId"
+    Enrollment ||--o{ RefundRequest : "enrollmentId"
+```
+
+---
+
+## ERD — Voucher & SataCoin
+
+```mermaid
+erDiagram
+    Voucher {
+        String id PK
+        String code "unique OPENING2026"
+        VoucherType type "COURSE/PACKAGE/KIT_ROBOT/SENSOR/ALL"
+        VoucherDiscountKind discountKind "PERCENT/FIXED"
+        Int discountPercent "1-100 khi PERCENT"
+        Int discountAmount "VND khi FIXED"
+        Int maxDiscount "trần VND khi PERCENT"
+        Int minOrderValue
+        Int quantity "null=không giới hạn"
+        Int usedCount
+        Int usageLimitPerUser
+        DateTime validFrom
+        DateTime validUntil
+        Boolean isActive
+    }
+
+    VoucherRedemption {
+        String id PK
+        String voucherId FK
+        String orderId FK "unique — 1 order tối đa 1 voucher"
+        String customerPhone "snapshot per-user limit"
+        Int discountApplied "VND snapshot thực tế"
+        DateTime redeemedAt
+    }
+
+    VoucherAuditLog {
+        String id PK
+        String voucherId FK
+        String action "CREATE/UPDATE/ENABLE/DISABLE"
+        String changedByName
+        DateTime createdAt
+    }
+
+    Promotion {
+        String id PK
+        String slug "unique"
+        PromotionKind kind "PRIMARY/SECONDARY"
+        String title
+        String highlight
+        String courseSlug "null=chung"
+        DateTime startsAt
+        DateTime endsAt
+        Boolean isActive
+    }
+
+    CourseDiscount {
+        String id PK
+        String courseId FK
+        CourseDiscountType type "AMOUNT/PERCENT/SCHOLARSHIP/PROGRAM"
+        Int value
+        Boolean active
+        DateTime validFrom
+        DateTime validTo
+    }
+
+    SataCoinRule {
+        String id PK
+        String code "unique ATTENDANCE/..."
+        String label
+        Int amount "coin cộng"
+        Boolean isActive
+        String centerId "null=áp mọi cơ sở"
+    }
+
+    SataCoinTransaction {
+        String id PK
+        String studentId FK
+        Int amount "dương=cộng, âm=trừ"
+        SataCoinTxType type "EARN/SPEND/ADJUST/REVERSAL"
+        String reason "ATTENDANCE/REDEEM_GIFT..."
+        String ruleCode "rule áp dụng"
+        String reversedTxId "unique — điều chỉnh đảo bút toán"
+        String centerId
+        DateTime createdAt
+    }
+
+    CoinRuleConfig {
+        String id PK
+        String behaviorKey "unique HOMEWORK_PASSED..."
+        Int points
+        Int dailyCap "null=không trần"
+        Int totalCap "null=không trần"
+        CoinRuleSource source "HOMEWORK_RESULT/TEACHER_EVAL_DONE/CENTER_SURVEY_DONE"
+        Boolean active "false=chưa kích hoạt"
+    }
+
+    Voucher ||--o{ VoucherRedemption : "voucherId"
+    Voucher ||--o{ VoucherAuditLog : "voucherId"
+    VoucherRedemption ||--|| Order : "orderId"
+    SataCoinTransaction }o--|| Student : "studentId"
+    CourseDiscount }o--|| Course : "courseId"
+```
+
+---
+
+## Enum domain
+
+### EnrollmentStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `PENDING` | Mới tạo, chờ xác nhận |
+| `CONFIRMED` | Đã xác nhận (staff duyệt) |
+| `STUDYING` | Đang học |
+| `PAUSED` | Bảo lưu |
+| `COMPLETED` | Hoàn thành khoá |
+| `WITHDREW` | Nghỉ học |
+| `TRANSFERRED` | Đã chuyển (link `transferredToId`) |
+| `ACTIVE` *(legacy)* | Giữ back-compat, row cũ |
+| `CANCELLED` *(legacy)* | Giữ back-compat, row cũ |
+
+### OrderType
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `COURSE` | Đăng ký lớp học offline |
+| `PACKAGE` | Mua CoursePackage (Sata 1-8) |
+| `EXAM` | Đăng ký thi |
+| `PRODUCT` | Mua sản phẩm vật lý (kit/sensor) |
+| `COMBO` | Gói bundle (defer) |
+
+### OrderStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `DRAFT` | Chờ hoàn tất |
+| `PENDING_PAYMENT` | Đã tạo, chờ thanh toán |
+| `CONFIRMED` | Đã thanh toán, chờ thực hiện |
+| `COMPLETED` | Hoàn tất (học viên đi học, kit giao) |
+| `CANCELLED` | Huỷ trước khi COMPLETED |
+| `REFUNDED` | Hoàn tiền sau COMPLETED |
+
+### OrderItemType
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `COURSE_ENROLLMENT` | Link tới Enrollment |
+| `COURSE_PACKAGE` | Link tới CoursePackage |
+| `EXAM_REGISTRATION` | Link tới ExamAttempt |
+| `PRODUCT` | Link tới Product |
+
+### PaymentSaleStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `RECORDED` | Sale vừa ghi nhận đã thu |
+| `COLLECT_CONFIRMED` | Sale xác nhận thực thu, chuẩn bị bàn giao kế toán |
+
+### PaymentAccountantStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `PENDING` | Chờ kế toán xem xét |
+| `CONFIRMED` | Kế toán xác nhận → giảm công nợ, sinh Receipt |
+| `REJECTED` | Từ chối (bắt buộc rejectReason) |
+| `REFUNDED` | Đã hoàn (bút toán âm, không xoá gốc) |
+| `ADJUSTED` | Bản điều chỉnh (adjustmentOfId trỏ khoản gốc) |
+
+### PaymentMethodType
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `CASH` | Tiền mặt |
+| `BANK_TRANSFER` | Chuyển khoản ngân hàng |
+| `VNPAY` | Cổng VNPay |
+| `TINGEE` | Cổng Tingee |
+| `COD` | Thu khi giao hàng |
+| `WALLET` | Ví nội bộ (reserved, chưa dùng) |
+
+### ConsentType
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `CLASS_MEDIA` | Đồng ý sử dụng hình ảnh lớp học |
+
+### ConsentStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `GRANTED` | Đã đồng ý |
+| `REVOKED` | Đã thu hồi |
+
+### RefundStatus — Trạng thái yêu cầu hoàn tiền (W3-1)
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `PENDING` | Chờ duyệt |
+| `APPROVED` | Đã duyệt, chờ chi trả |
+| `REJECTED` | Từ chối hoàn tiền |
+| `PAID` | Đã chi trả cho phụ huynh |
+
+### RefundTrigger — Lý do kích hoạt hoàn tiền
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `WITHDRAW` | Học viên rút học |
+| `TRANSFER` | Chuyển sang lớp/cơ sở khác |
+| `CLASS_CANCELLED` | Lớp bị hủy |
+| `MANUAL` | Kế toán tạo thủ công |
+
+---
+
+## Quy ước thiết kế quan trọng
+
+### Snapshot giá trên Enrollment
+
+Trường `listPrice / discountType / discountAmount / finalPrice` được ghi tại thời điểm chốt đăng ký và **không thay đổi** khi bảng giá Course thay đổi sau đó. Helper `computeEnrollmentPrice()` fallback về trường `tuition` legacy khi các trường mới là null (2-phase migration).
+
+### Sổ cái Payment bất biến
+
+`Payment` **không bao giờ bị xoá hoặc sửa số tiền**. Điều chỉnh = ghi khoản `Payment` mới với `adjustmentOfId` trỏ khoản gốc và `accountantStatus = ADJUSTED`. Soft-delete (`deletedAt`) chỉ dùng khi rollback giao dịch lỗi kỹ thuật.
+
+### IdempotencyKey
+
+`IdempotencyKey.key` là hash ổn định của payload hành động (ví dụ: `convert:${leadId}:${contentHash}`). Khi gọi trùng, server trả về `result` đã lưu thay vì thực thi lại — đảm bảo an toàn cho thanh toán và convert.
+
+### Counter sinh mã
+
+`Counter` lưu `lastValue` theo khoá dạng `HV:CS1:26`. Cập nhật bằng `UPDATE ... SET lastValue = lastValue + 1 RETURNING lastValue` trong transaction để đảm bảo không trùng mã giữa nhiều request đồng thời.
+
+### Soft-delete tài chính
+
+`Order`, `Enrollment`, `Payment`, `Receipt` đều có `deletedAt`. Mọi query đọc phải thêm `WHERE deletedAt IS NULL`. Không hard-delete để giữ nguyên tính toàn vẹn sổ cái.
+
+### VoucherRedemption
+
+`orderId` là `@unique` — 1 đơn hàng chỉ được dùng tối đa 1 voucher. Trường `customerPhone` snapshot để kiểm tra `usageLimitPerUser` mà không cần FK tới User (phụ huynh chưa có tài khoản vẫn mua được).
+
+### SataCoinTransaction — sổ cái bất biến
+
+Số dư = `SUM(amount)` toàn bộ giao dịch của `studentId`. Sửa nhầm = ghi `REVERSAL` mới với `reversedTxId` trỏ giao dịch gốc. Không UPDATE/DELETE giao dịch đã ghi.

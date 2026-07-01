@@ -1,0 +1,406 @@
+---
+title: "Portal chi tiết — Học tập (bài giảng, bài tập, bài thi)"
+description: Luồng học tập trên Portal phụ huynh — bài giảng, nộp bài tập, làm bài thi có tính giờ và xem kết quả, đọc thẳng từ code.
+sidebar:
+  order: 3
+---
+
+> Tài liệu này mô tả module **Học tập** trong Portal phụ huynh (`app/(portal)/portal/`). Mọi mô tả lấy từ code thật: `bai-giang/page.tsx`, `bai-tap/actions.ts`, `bai-thi/actions.ts`, `ket-qua/page.tsx`, và `lib/portal/learning.ts`.
+
+## Vị trí code
+
+| Tính năng | Route | Server Action / Helper |
+|---|---|---|
+| Bài giảng | `app/(portal)/portal/bai-giang/page.tsx` | `getStudentLessons()` |
+| Danh sách bài tập | `app/(portal)/portal/bai-tap/page.tsx` | `getStudentAssignments()` · `getParentHomeworkSummary()` |
+| Chi tiết bài tập | `app/(portal)/portal/bai-tap/[assignmentId]/page.tsx` | `getAssignmentDetail()` |
+| Nộp bài tập | `app/(portal)/portal/bai-tap/actions.ts` | `submitAssignment()` |
+| Làm bài kiểm tra giao từ buổi học | `app/(portal)/portal/bai-tap/lam-bai/[homeworkId]/page.tsx` | `getStudentHomeworkDetail()` |
+| Danh sách bài thi | `app/(portal)/portal/bai-thi/page.tsx` | `getStudentExams()` |
+| Phòng thi | `app/(portal)/portal/bai-thi/[examId]/page.tsx` | (RSC load) + `ExamTaking` client |
+| Bắt đầu / lưu / nộp bài thi | `app/(portal)/portal/bai-thi/actions.ts` | `startAttempt()` · `saveAnswer()` · `submitAttempt()` |
+| Kết quả | `app/(portal)/portal/ket-qua/page.tsx` | `getStudentExamResults()` · `getStudentAssignmentResults()` |
+| Data helpers dùng chung | `lib/portal/learning.ts` | tất cả helper `getStudent*` |
+| Quản lý session portal | `lib/portal/session.ts` | `requireActiveStudent()` · `assertOwnsStudent()` |
+
+---
+
+## 1. Cơ chế xác thực ownership — `requireActiveStudent()`
+
+**Không có tài khoản riêng cho học sinh.** Phụ huynh đăng nhập (role `PARENT`) rồi chọn "con đang xem" (activeSite). `studentId` lưu trong cookie `portal_active_site` ký HMAC — không nhận từ URL hay body.
+
+```ts
+// lib/portal/session.ts
+export async function requireActiveStudent(): Promise<{
+  ctx: PortalContext;
+  studentId: string;
+}> {
+  const ctx = await getPortalContext();
+  if (!ctx) redirect("/login");
+  if (!ctx.activeStudent) redirect("/");
+  return { ctx, studentId: ctx.activeStudent.id };
+}
+```
+
+Mọi page và Server Action trong module học tập đều gọi `requireActiveStudent()` đầu tiên. Kết quả là `studentId` đã được verify là con của phụ huynh đang đăng nhập — không có path nào để học sinh hoặc phụ huynh khác xem data chéo.
+
+---
+
+## 2. Bài giảng (`/portal/bai-giang`)
+
+### Phụ huynh/con xem được gì
+
+Trang hiển thị các **bài học đã được giáo viên dạy** (buổi `ClassSession` có `lessonId` và `date <= now`). Không có SCORM, không có video streaming — chỉ tài liệu tĩnh tải về.
+
+Mỗi bài giảng hiển thị:
+- Tiêu đề + ngày dạy (`taughtAt`)
+- Mô tả, nội dung văn bản (`content`), mục tiêu (`objectives[]`), dụng cụ/vật liệu (`materials[]`)
+- Danh sách tài liệu đính kèm (`documents[]`) — nút tải về trỏ `fileUrl` (Cloudflare R2)
+
+### Quyền truy cập
+
+Helper `getStudentLessons(studentId)` trong `lib/portal/learning.ts` chỉ trả bài học của các lớp học sinh đang ghi danh (`CONFIRMED / STUDYING / ACTIVE`) và `deletedAt: null`. Nếu giáo viên chưa gắn `lessonId` vào buổi học, bài giảng không xuất hiện.
+
+```ts
+// lib/portal/learning.ts — getStudentLessons (lược bỏ)
+const taught = await db.classSession.findMany({
+  where: { classId: { in: classIds }, lessonId: { not: null }, date: { lte: new Date() } },
+  // ...
+});
+```
+
+---
+
+## 3. Bài tập (`/portal/bai-tap`)
+
+### Hai tầng hiển thị (R7-14)
+
+Trang bài tập có **hai chế độ** chọn qua cookie `portal_view` (mặc định `parent`):
+
+- **Chế độ phụ huynh (`parent`)**: chỉ tổng quan tiến độ — số bài được giao, đã làm, đã chấm. Tuyệt đối không trả nội dung câu hỏi hay đáp án.
+- **Chế độ học viên (`student`)**: liệt kê bài để vào làm; link sang `/portal/bai-tap/lam-bai/[homeworkId]` (bài kiểm tra giao từ buổi) hoặc `/portal/bai-tap/[assignmentId]` (bài tập trên lớp / về nhà).
+
+Chuyển chế độ qua `setPortalViewAction(view)` — Server Action ghi cookie `portal_view` httpOnly, không truyền `studentId` từ client.
+
+### 3.1. Bài tập trên lớp / về nhà (`Assignment`)
+
+**Enum trạng thái `SubmissionStatus`:**
+
+| Giá trị | Nhãn hiển thị | Ý nghĩa |
+|---|---|---|
+| `NOT_SUBMITTED` | Chưa nộp | Chưa có bản nộp |
+| `SUBMITTED` | Đã nộp | Nộp đúng hạn |
+| `LATE` | Nộp trễ | Nộp sau `dueAt` |
+| `GRADED` | Đã chấm | Giáo viên đã cho điểm |
+
+**Enum loại bài `AssignmentKind`:** `CLASSWORK` (bài trên lớp) · `HOMEWORK` (bài về nhà) — nhãn hiển thị thuần, không drive logic.
+
+#### Luồng nộp bài tập
+
+```mermaid
+sequenceDiagram
+    participant PH as Phụ huynh (PARENT)
+    participant UI as SubmitForm (client)
+    participant R2 as Cloudflare R2
+    participant SA as submitAssignment (Server Action)
+    participant DB as PostgreSQL
+
+    PH->>UI: Nhập text / chọn file
+    alt allowFile = true
+        UI->>R2: POST /api/portal/upload-url → PUT signed URL
+        R2-->>UI: publicUrl
+    end
+    UI->>SA: submitAssignment({ assignmentId, textAnswer, fileUrl, ... })
+    SA->>SA: requireActiveStudent() → studentId từ cookie HMAC
+    SA->>DB: findUnique Assignment (status PUBLISHED?)
+    SA->>DB: findFirst Enrollment (studentId + classId + ACTIVE + deletedAt null)
+    alt không enrolled
+        SA-->>UI: { ok: false, error: "Bài tập không thuộc lớp của con" }
+    end
+    SA->>DB: findUnique AssignmentSubmission (kiểm tra đã GRADED?)
+    alt đã GRADED
+        SA-->>UI: { ok: false, error: "Bài đã được chấm — không thể nộp lại" }
+    end
+    SA->>SA: Tính late = Date.now() > dueAt
+    SA->>DB: upsert AssignmentSubmission (status: SUBMITTED hoặc LATE)
+    SA->>SA: revalidatePath /portal/bai-tap, /portal/ket-qua
+    SA-->>UI: { ok: true, status: "SUBMITTED" | "LATE" }
+```
+
+**Trích Server Action:**
+
+```ts
+// app/(portal)/portal/bai-tap/actions.ts
+export async function submitAssignment(input: {
+  assignmentId: string;
+  textAnswer?: string | null;
+  fileUrl?: string | null;
+  fileName?: string | null;
+  fileSize?: number | null;
+  mimeType?: string | null;
+}): Promise<{ ok: boolean; status?: string; error?: string }> {
+  const { studentId } = await requireActiveStudent(); // verify ownership
+
+  // Guard 1: bài tập PUBLISHED
+  const assignment = await db.assignment.findUnique({ where: { id: input.assignmentId }, ... });
+  if (assignment.status !== "PUBLISHED") return { ok: false, error: "..." };
+
+  // Guard 2: học sinh đang học lớp có bài tập này (FIX-C3: deletedAt: null)
+  const enrolled = await db.enrollment.findFirst({
+    where: { studentId, classId: assignment.classId, status: { in: ENROLLMENT_ACTIVE_STATUS_LIST }, deletedAt: null },
+  });
+  if (!enrolled) return { ok: false, error: "Bài tập không thuộc lớp của con" };
+
+  // Guard 3: chưa GRADED (không cho nộp lại bài đã chấm)
+  const existing = await db.assignmentSubmission.findUnique({ ... });
+  if (existing?.status === "GRADED") return { ok: false, error: "Bài đã được chấm — không thể nộp lại" };
+
+  // Nộp trễ vẫn cho nhưng đánh dấu LATE
+  const late = !!assignment.dueAt && Date.now() > assignment.dueAt.getTime();
+  const status = late ? "LATE" : "SUBMITTED";
+
+  await db.assignmentSubmission.upsert({ ... });
+  revalidatePath("/portal/bai-tap");
+  return { ok: true, status };
+}
+```
+
+### 3.2. Bài kiểm tra giao từ buổi học (`HomeworkAssignment`)
+
+Model `HomeworkAssignment` được auto-tạo khi giáo viên "Hoàn tất buổi" (R7-14). Một bản ghi / (buổi × bài thi × học viên), unique để idempotent.
+
+**Enum `HomeworkAssignmentStatus`:** `ASSIGNED` · `SUBMITTED` · `GRADED` · `MISSED`
+
+Trang `/portal/bai-tap/lam-bai/[homeworkId]` chỉ mở khi:
+1. Cookie `portal_view` = `"student"` (chế độ học viên — nếu phụ huynh gọi thẳng: trả `null` → `notFound()`).
+2. `HomeworkAssignment.studentId` khớp `studentId` từ cookie (ownership check tầng query).
+
+```ts
+// lib/portal/learning.ts — getStudentHomeworkDetail (lược bỏ)
+export async function getStudentHomeworkDetail(studentId, homeworkAssignmentId) {
+  if ((await getPortalView()) !== "student") return null; // AC5: PH gọi thẳng → 404
+
+  const hw = await db.homeworkAssignment.findUnique({ where: { id: homeworkAssignmentId }, ... });
+  if (!hw || hw.studentId !== studentId) return null; // AC4: không xem bài lớp khác
+
+  // select câu hỏi + lựa chọn nhưng BỎ isCorrect — không lộ đáp án
+  const exam = await db.exam.findFirst({
+    select: { examQuestions: { select: { question: { select: { choices: {
+      select: { id: true, text: true, imageUrl: true }, // isCorrect không có ở đây
+    }}}}}}
+  });
+}
+```
+
+---
+
+## 4. Bài thi (`/portal/bai-thi`)
+
+### Trạng thái bài thi
+
+**Enum `ExamStatus`:** `DRAFT` · `PUBLISHED` · `CLOSED` · `ARCHIVED`
+
+**Enum `AttemptStatus`:** `IN_PROGRESS` · `SUBMITTED` · `GRADED` · `REVIEWED`
+
+### Luồng làm bài thi đầy đủ
+
+```mermaid
+sequenceDiagram
+    participant PH as Phụ huynh
+    participant ListPage as /portal/bai-thi (RSC)
+    participant SA_start as startAttempt()
+    participant ExamPage as /portal/bai-thi/[examId] (RSC)
+    participant ExamUI as ExamTaking (client)
+    participant SA_save as saveAnswer()
+    participant SA_submit as submitAttempt()
+    participant DB as PostgreSQL
+
+    PH->>ListPage: Mở trang bài thi
+    ListPage->>DB: getStudentExams(studentId) — chỉ lớp đang học
+    ListPage-->>PH: Danh sách đề + trạng thái attempt
+
+    PH->>SA_start: startAttempt(examId)
+    SA_start->>SA_start: requireActiveStudent()
+    SA_start->>DB: findUnique Exam (PUBLISHED? openAt/closeAt? có câu hỏi?)
+    SA_start->>DB: studentOwnsExam — Enrollment ACTIVE + deletedAt null
+    SA_start->>DB: findMany ExamAttempt (đang dở? hết lượt?)
+    alt IN_PROGRESS tồn tại
+        SA_start-->>PH: { ok: true, attemptId: existingId } — tiếp tục
+    else còn lượt
+        SA_start->>DB: create ExamAttempt (status IN_PROGRESS, attemptNo++)
+        SA_start-->>PH: { ok: true, attemptId: newId }
+    end
+
+    PH->>ExamPage: GET /portal/bai-thi/[examId]
+    ExamPage->>DB: findUnique Exam + examQuestions (shuffle nếu bật)
+    ExamPage->>DB: Enrollment check (redirect nếu không sở hữu)
+    ExamPage->>DB: findFirst ExamAttempt IN_PROGRESS (redirect nếu không có)
+    ExamPage->>DB: findMany ExamAnswer (đáp án đã lưu)
+    ExamPage-->>ExamUI: Render giao diện phòng thi + đồng hồ đếm ngược
+
+    loop Mỗi lần thay đổi đáp án (debounce 800ms)
+        ExamUI->>SA_save: saveAnswer({ attemptId, examQuestionId, selectedChoiceIds, textAnswer })
+        SA_save->>SA_save: requireActiveStudent() + verify attempt.studentId
+        SA_save->>SA_save: Kiểm tra hết giờ (server-authoritative deadline)
+        SA_save->>DB: upsert ExamAnswer
+    end
+
+    alt Hết giờ (countdown = 0)
+        ExamUI->>SA_submit: submitAttempt(attemptId) — auto-submit
+    else PH bấm "Nộp bài"
+        ExamUI->>SA_submit: submitAttempt(attemptId)
+    end
+
+    SA_submit->>DB: findUnique ExamAttempt + answers + examQuestions
+    SA_submit->>SA_submit: Tính submittedAt = clamp(now, deadline) — nộp trễ không ghi đúng giờ
+    SA_submit->>SA_submit: Phát hiện câu tự luận (ESSAY/CODE)?
+    alt Chỉ trắc nghiệm / đúng-sai / ngắn
+        SA_submit->>DB: $transaction — chấm từng ExamAnswer + update ExamAttempt GRADED
+        SA_submit-->>ExamUI: { ok: true, graded: true }
+    else Có câu tự luận
+        SA_submit->>DB: $transaction — update ExamAttempt SUBMITTED (chờ GV chấm)
+        SA_submit-->>ExamUI: { ok: true, graded: false }
+    end
+    ExamUI->>PH: router.push("/portal/ket-qua")
+```
+
+### 4.1. Bắt đầu attempt — `startAttempt()`
+
+```ts
+// app/(portal)/portal/bai-thi/actions.ts
+export async function startAttempt(examId: string): Promise<ActionResult<{ attemptId: string }>> {
+  const { studentId } = await requireActiveStudent();
+
+  // Guard 1: đề thi tồn tại + PUBLISHED + có câu hỏi
+  const exam = await db.exam.findUnique({ where: { id: examId }, ... });
+  if (exam.status !== "PUBLISHED") return { ok: false, error: "Đề thi chưa mở" };
+  if (exam._count.examQuestions === 0) return { ok: false, error: "Đề thi chưa có câu hỏi" };
+
+  // Guard 2: ownership — học sinh đang học lớp được giao đề
+  if (!(await studentOwnsExam(studentId, exam.classId))) {
+    return { ok: false, error: "Đề thi không thuộc lớp của con" };
+  }
+
+  // Guard 3: cửa sổ thời gian
+  if (exam.openAt && exam.openAt.getTime() > now) return { ok: false, error: "Chưa đến giờ mở đề" };
+  if (exam.closeAt && exam.closeAt.getTime() < now) return { ok: false, error: "Đề thi đã đóng" };
+
+  // LMS-12: thi lại đến maxAttempts (null/0 → 1 lần)
+  const inProgress = attempts.find((a) => a.status === "IN_PROGRESS");
+  if (inProgress) return { ok: true, attemptId: inProgress.id }; // tiếp tục bài dở
+
+  const maxAttempts = exam.maxAttempts && exam.maxAttempts > 0 ? exam.maxAttempts : 1;
+  if (attempts.length >= maxAttempts) return { ok: false, error: `Con đã dùng hết ${maxAttempts} lượt` };
+
+  const created = await db.examAttempt.create({
+    data: { examId, studentId, attemptNo: nextNo, status: "IN_PROGRESS" },
+  });
+  return { ok: true, attemptId: created.id };
+}
+```
+
+### 4.2. Lưu đáp án tự động — `saveAnswer()`
+
+Giao diện `ExamTaking` (client component) debounce 800ms mỗi lần thay đổi, gọi `saveAnswer()`. Server kiểm tra:
+1. `attempt.studentId === studentId` (ownership).
+2. `attempt.status === "IN_PROGRESS"` (chưa nộp).
+3. Deadline server-authoritative: `min(startedAt + durationMinutes, exam.closeAt)` — nếu hết giờ trả lỗi và `saveAnswer` không ghi vào DB (đáp án sau giờ không được tính điểm).
+4. `examQuestion.examId === attempt.exam.id` (chống chèn câu từ đề khác).
+
+### 4.3. Nộp và chấm — `submitAttempt()`
+
+**Chấm tự động (trắc nghiệm):**
+
+| Loại câu (`QuestionType`) | Logic chấm |
+|---|---|
+| `MULTIPLE_CHOICE` | So sánh sorted `selectedChoiceIds` vs sorted `correctIds` (tất cả đúng mới full điểm) |
+| `TRUE_FALSE` | Như MULTIPLE_CHOICE (1 lựa chọn) |
+| `SHORT_ANSWER` | So sánh `textAnswer.trim().toLowerCase()` vs `correctAnswer` |
+| `ESSAY` / `CODE` | `isCorrect = null`, `score = 0` — giáo viên chấm tay sau |
+
+**Sau khi chấm:** nếu chỉ có câu tự động → `ExamAttempt.status = GRADED`, ghi `totalScore`, `passed` (`totalScore >= passingScore`), `gradedAt`. Nếu có câu tự luận → `status = SUBMITTED` (chờ GV).
+
+**Xử lý nộp trễ (LMS-5):** server không chặn nộp trễ (chặn sẽ kẹt `IN_PROGRESS`). Thay vào đó `submittedAt = min(now, deadline)` — đảm bảo không ghi nhận là nộp đúng giờ. Đáp án sau deadline đã bị `saveAnswer` từ chối từ trước, nên điểm chỉ tính trên đáp án trong giờ.
+
+```ts
+// submitAttempt — transaction chấm + cập nhật
+await db.$transaction(async (tx) => {
+  for (const ans of attempt.answers) {
+    // chấm từng câu ...
+    await tx.examAnswer.update({ where: { id: ans.id }, data: { isCorrect, score } });
+    totalScore += score;
+  }
+  await tx.examAttempt.update({
+    where: { id: attemptId },
+    data: hasSubjective
+      ? { status: "SUBMITTED", submittedAt }
+      : { status: "GRADED", submittedAt, totalScore, passed: totalScore >= attempt.exam.passingScore, gradedAt: new Date() },
+  });
+});
+```
+
+### 4.4. Giao diện phòng thi — `ExamTaking` (client)
+
+File `app/(portal)/portal/bai-thi/[examId]/_components/exam-taking.tsx`. Các tính năng đáng chú ý:
+- Đồng hồ đếm ngược `remaining` (giây), chuyển đỏ khi ≤ 60 giây.
+- Auto-submit khi `remaining = 0` qua `doSubmit(true)`.
+- Trạng thái lưu hiển thị "Đang lưu…" / "Đã lưu tự động" (đếm `savingCount` pending requests).
+- Câu `MULTIPLE_CHOICE`: checkbox nhiều lựa chọn. Câu `TRUE_FALSE`: radio 1 lựa chọn. Câu `SHORT_ANSWER`: input text. Câu `ESSAY`/`CODE`: textarea.
+- Shuffle câu hỏi / đáp án bằng `seededShuffle(seed = attemptId)` — thứ tự ổn định qua reload.
+
+---
+
+## 5. Kết quả (`/portal/ket-qua`)
+
+Trang tổng hợp tất cả kết quả học tập của con đang chọn:
+
+### 5.1. Năng lực robotics
+
+Lấy `StudentSkillAssessment` gần nhất theo từng `RoboticsSkill`, hiển thị `SkillLevel` với màu badge từ `LEVEL_COLOR`.
+
+### 5.2. Kết quả theo lớp
+
+Mỗi lớp đang học hiển thị 5 chỉ số (qua `getStudentProgress()`):
+
+| Chỉ số | Nguồn |
+|---|---|
+| Điểm danh | `attendedSessions / totalSessions` + `attendanceRate%` |
+| Bài học | `coveredLessons / totalLessons` |
+| Bài tập nộp | `submittedAssignments / totalAssignments` |
+| Điểm TB | `averageScore / 10` |
+| Đề thi đạt | `passedExams / examAttempts` |
+
+### 5.3. Kết quả bài thi (`getStudentExamResults`)
+
+Lấy `ExamAttempt` có status `SUBMITTED / GRADED / REVIEWED`. Hiển thị:
+- Điểm: `totalScore / totalPoints` — chỉ khi `gradedAt !== null`.
+- Badge "Đạt" (emerald) hoặc "Chưa đạt" (rose) dựa vào `passed`.
+- Badge "Chờ giáo viên chấm" (amber) khi có câu tự luận chưa chấm.
+- Nhận xét giáo viên (`feedback`) khi đã chấm.
+
+### 5.4. Kết quả bài tập (`getStudentAssignmentResults`)
+
+Lấy `AssignmentSubmission` có status `SUBMITTED / LATE / GRADED`. Hiển thị badge trạng thái + điểm + nhận xét khi `GRADED`.
+
+### 5.5. Báo cáo tiến độ gần nhất
+
+`getLatestProgressReport(studentId)` lấy `ProgressReportLog` mới nhất — tiêu đề, lớp, ngày tạo. Hiển thị banner tím nếu có.
+
+---
+
+## 6. Bảo mật — các lớp kiểm soát
+
+1. **Cookie HMAC**: `portal_active_site` ký `NEXTAUTH_SECRET` — không thể giả `studentId`.
+2. **Ownership check ở tầng query**: mọi helper chỉ lấy data của `studentId` đã verify; không có param từ client.
+3. **Enrollment check**: bài tập / bài thi phải thuộc lớp học sinh đang ghi danh (`ENROLLMENT_ACTIVE_STATUS_LIST`, `deletedAt: null` — FIX-C3).
+4. **Không lộ đáp án**: `getStudentHomeworkDetail` và `ExamTakingPage` select `Choice` **không có `isCorrect`**.
+5. **Portal view gate**: `getStudentHomeworkDetail` trả `null` nếu `portal_view !== "student"` — phụ huynh không thể xem nội dung đề bằng cách gọi thẳng URL.
+6. **Deadline server-authoritative**: `saveAnswer` và `submitAttempt` tính deadline độc lập phía server — client không thể gia hạn.
+
+---
+
+## 7. Liên kết liên quan
+
+- [Bảo mật truy cập Portal](/portal/bao-mat-truy-cap/) — `requireActiveStudent`, cookie HMAC, assertOwnsStudent
+- [Bài tập kỹ năng (LMS)](/lms/bai-tap-ky-nang/) — quản lý Assignment từ phía admin
+- [SCORM (LMS)](/lms/scorm/) — module SCORM runtime (tách biệt với bài giảng portal)

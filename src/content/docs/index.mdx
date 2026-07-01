@@ -1,0 +1,43 @@
+---
+title: Tài liệu kiến trúc Sata Robo VN
+description: Hệ thống Sata Robo trình bày theo mô hình C4 + arc42 — bắt đầu từ luồng tổng quát, đi dần vào từng tính năng.
+template: splash
+hero:
+  tagline: Brand hub + Admin CMS + Portal phụ huynh — một app Next.js, ba tên miền. Tài liệu theo C4 + arc42.
+  actions:
+    - text: Luồng tổng quát hệ thống
+      link: /tong-quan/luong-tong-quat/
+      icon: right-arrow
+      variant: primary
+    - text: Bản đồ tính năng
+      link: /tong-quan/ban-do-tinh-nang/
+      icon: open-book
+      variant: minimal
+---
+
+import { Card, CardGrid } from "@astrojs/starlight/components";
+
+## Đọc theo thứ tự từ tổng quát → chi tiết
+
+<CardGrid>
+  <Card title="🏠 Tổng quan" icon="puzzle">
+    Luồng tổng quát toàn hệ thống, bản đồ tính năng, bối cảnh C4.
+    [Bắt đầu tại đây →](/tong-quan/luong-tong-quat/)
+  </Card>
+  <Card title="🔐 Đăng nhập & Phân quyền" icon="approve-check">
+    Login chung, định tuyến theo host, 8 roles, RBAC động.
+    [Xem →](/auth/login-routing/)
+  </Card>
+  <Card title="📞 CRM — Tuyển sinh" icon="rocket">
+    Phễu lead Messenger-first SR.QD.217 (L1→L2→L3).
+    [Xem →](/crm/tong-quan/)
+  </Card>
+  <Card title="🎓 LMS — Đào tạo" icon="open-book">
+    Lớp học offline, điểm danh, học bù, SCORM runtime.
+    [Xem →](/lms/tong-quan/)
+  </Card>
+</CardGrid>
+
+:::note[Trạng thái tài liệu]
+Đây là **khung (skeleton)** đã dựng xong. Nội dung chi tiết từng tính năng đang được bổ sung dần theo thứ tự: Tổng quan → Login/Role → Admin → CRM → LMS → Portal.
+:::

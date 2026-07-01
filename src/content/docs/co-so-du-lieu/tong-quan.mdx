@@ -1,0 +1,41 @@
+---
+title: Tổng quan ERD — Cơ sở dữ liệu
+description: Bản đồ cơ sở dữ liệu Sata Robo — 170 model chia theo bounded context, kèm quy ước thiết kế chung.
+sidebar:
+  order: 1
+---
+
+> ERD sinh từ `prisma/schema.prisma` THẬT (PostgreSQL/Supabase, Prisma 5) — đồng bộ main `bfd2ca3`. Toàn DB hiện có **170 model · 120 enum**, chia theo **5 bounded context**. Mỗi context có trang ERD riêng (Mermaid `erDiagram`).
+
+:::note[Cập nhật theo main mới nhất]
+So với bản tài liệu trước, main thêm 5 model — `AssignmentTemplate`(+`AssignmentTemplateQuestion`), `ConversationMessage`, `LeadTrialHistory`, `RefundRequest` — và 4 enum: `ConversationSide`, `RefundStatus`, `RefundTrigger`, `ScormCompletion`. Đã bổ sung vào các trang ERD tương ứng.
+:::
+
+## 5 bounded context
+
+| Context | Số model | Trang ERD |
+|---|---|---|
+| **Người dùng, Tổ chức & Nhân sự** | ~31 | [→](/co-so-du-lieu/erd-auth-org/) |
+| **CRM** (Lead, Trial, Commission, Messenger) | ~30 | [→](/co-so-du-lieu/erd-crm/) |
+| **SIS & Finance** (Học viên, Enrollment, Order, Payment) | ~28 | [→](/co-so-du-lieu/erd-sis-finance/) |
+| **LMS** (Curriculum, Lớp/Buổi, Bài tập/Thi, SCORM, Học bạ) | ~37 | [→](/co-so-du-lieu/erd-lms/) |
+| **Vận hành & Hệ thống** (Kho, Web, CSKH, Email, Audit) | ~36 | [→](/co-so-du-lieu/erd-vanhanh-hethong/) |
+
+## Quy ước thiết kế chung (áp cho toàn DB)
+
+- **Soft-delete**: phần lớn entity nghiệp vụ có `deletedAt` / `isActive`; truy vấn luôn lọc `deletedAt IS NULL` (xem [scopedDb](/auth/scoped-db/)).
+- **Cách ly cơ sở**: model có `centerId` đi qua `scopedDb` (CS1 ≠ CS2). Model mới có `centerId` phải vào `SCOPED_MODELS` hoặc `SCOPE_EXEMPT` (test CI bắt buộc).
+- **Sinh mã tuần tự**: model `Counter` (`upsert` atomic `ON CONFLICT increment`) cấp 11 loại mã (HV, ORD, RCP, INV, ENR…). Xem [Học viên & Sinh mã](/sis-finance/hoc-vien-codegen/).
+- **Audit kép**: bảng `AuditLog` hợp nhất (A0-06) + nhiều bảng audit riêng còn song song (`LeadAuditLog`, `StudentAuditLog`, `EnrollmentAuditLog`, `RbacAuditLog`…).
+- **Idempotency**: bảng `IdempotencyKey` cho webhook + confirm payment + convert.
+- **Sổ cái bất biến**: `Payment` không sửa — điều chỉnh/hoàn tạo bản ghi mới `adjustmentOfId`.
+- **Snapshot bất biến**: giá ghi vào `Enrollment` lúc convert; học bạ ghi `publishedSnapshot` lúc PUBLISHED.
+- **Outbox**: `DomainEvent` tách side-effect (handler idempotent qua `dedupeKey`).
+- **RBAC động (chưa bật)**: `OrgUnit` / `RoleDef` / `RolePermission` / `UserOrgRole` tồn tại nhưng `RBAC_V2_ENABLED` OFF (chạy shadow → `RbacShadowDiff`).
+
+## Lưu ý
+
+- ERD chỉ vẽ **field then chốt** (PK, FK, field nghiệp vụ quan trọng) để diagram đọc được — không phải mọi cột. Nguồn đầy đủ là `schema.prisma`.
+- Một số bảng để back-compat 2-phase migration (vd `TrialClass` v1 đọc-only bên cạnh `TrialClassV2`).
+
+→ Bắt đầu với [ERD Người dùng & Tổ chức](/co-so-du-lieu/erd-auth-org/).

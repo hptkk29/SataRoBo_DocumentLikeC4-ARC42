@@ -1,0 +1,427 @@
+---
+title: "Portal chi tiết — Học bạ, Nhận xét & Tiến độ"
+description: Cơ chế đọc học bạ từ publishedSnapshot bất biến, nhận xét GV theo buổi, dashboard 5 chỉ số điểm danh, bài tập và SataCoin trên Portal phụ huynh.
+sidebar:
+  order: 4
+---
+
+> Trang này đào sâu ba khu vực học thuật của Portal phụ huynh: **Học bạ** (`/portal/hoc-ba`), **Nhận xét giáo viên** (`/portal/nhan-xet`) và **Dashboard tổng** (`/portal/`). Mọi mô tả lấy trực tiếp từ code (`app/(portal)/portal/`, `lib/portal/dashboard.ts`, `lib/lms/report-card.ts`, `lib/lms/report-card-core.ts`, `lib/satacoin/service.ts`).
+
+## Vị trí code
+
+| Trang | File |
+|---|---|
+| Dashboard tổng (trang chủ portal) | `app/(portal)/portal/page.tsx` |
+| Học bạ | `app/(portal)/portal/hoc-ba/page.tsx` |
+| Nhận xét giáo viên | `app/(portal)/portal/nhan-xet/page.tsx` |
+| SataCoin | `app/(portal)/portal/satacoin/page.tsx` |
+| Data dashboard | `lib/portal/dashboard.ts` |
+| Data học bạ (DB layer) | `lib/lms/report-card.ts` |
+| Logic thuần (máy trạng thái, snapshot) | `lib/lms/report-card-core.ts` |
+| SataCoin service | `lib/satacoin/service.ts` |
+| Component hiển thị học bạ | `components/report-card/report-card-view.tsx` |
+
+Tất cả page trong portal là **Server Component** (`dynamic = "force-dynamic"`). Mọi truy cập đều bắt đầu bằng `requireActiveStudent()` từ `lib/portal/session.ts` để lấy `studentId` đã xác thực.
+
+---
+
+## 1. Cơ chế xác thực phiên — `requireActiveStudent()`
+
+Trước khi đọc bất kỳ data học sinh nào, page gọi:
+
+```ts
+// app/(portal)/portal/hoc-ba/page.tsx
+const { studentId } = await requireActiveStudent();
+```
+
+Hàm này (`lib/portal/session.ts`) thực hiện chuỗi kiểm tra:
+
+1. `auth()` → xác nhận session hợp lệ + role `PARENT`.
+2. Đọc cookie `portal_active_site` (httpOnly, ký HMAC bằng `AUTH_SECRET`) → giải mã `studentId`.
+3. Đối chiếu `studentId` với danh sách con thật của parent trong DB (`Student.parentUserId`). Nếu `studentId` cookie không khớp → fallback con đầu tiên (không lỗi để tránh lock-out).
+4. Trả `{ ctx: PortalContext, studentId }` → chỉ `studentId` này được phép đọc data.
+
+**Chống IDOR:** `studentId` KHÔNG bao giờ đến từ URL query param. Chỉ đến từ cookie đã ký và được xác minh ownership server-side.
+
+---
+
+## 2. Học bạ — đọc `publishedSnapshot`
+
+### 2.1 Logic page
+
+```ts
+// app/(portal)/portal/hoc-ba/page.tsx
+const { studentId } = await requireActiveStudent();
+
+// Nguồn chính: ReportCard PUBLISHED — đọc snapshot đóng băng.
+// DRAFT / PENDING_REVIEW / RECALLED → PH không thấy.
+const published = await getPublishedReportCards(studentId);
+
+if (published.length > 0) {
+  // Hiển thị ReportCardView (đọc snapshot)
+} else {
+  // Fallback 2-phase: transcript tổng hợp cũ + PDF
+  const t = await getStudentTranscript(studentId);
+  return <TranscriptView t={t} pdfHref="/api/portal/transcript" />;
+}
+```
+
+**Chiến lược 2-phase**: trong thời gian chuyển dịch sang học bạ mới (`ReportCard`), nếu học sinh chưa có bản PUBLISHED nào, portal fallback sang `getStudentTranscript` (hệ thống cũ). Khi có bản PUBLISHED đầu tiên, transcript cũ biến mất.
+
+### 2.2 `getPublishedReportCards` — truy vấn DB
+
+```ts
+// lib/lms/report-card.ts
+export async function getPublishedReportCards(studentId: string): Promise<PublishedReportCardView[]> {
+  // Bước 1: tìm tất cả enrollmentId của học sinh.
+  const enrollments = await db.enrollment.findMany({
+    where: { studentId },
+    select: { id: true },
+  });
+  const ids = enrollments.map((e) => e.id);
+  if (ids.length === 0) return [];
+
+  // Bước 2: tìm ReportCard PUBLISHED theo enrollmentId.
+  const cards = await db.reportCard.findMany({
+    where: { enrollmentId: { in: ids }, status: "PUBLISHED" },
+    orderBy: { publishedAt: "desc" },
+    select: { id: true, enrollmentId: true, publishedSnapshot: true },
+  });
+
+  // Bước 3: parse snapshot JSON an toàn → null nếu hỏng shape.
+  return cards
+    .map((c) => parsePublishedSnapshot(c.id, c.enrollmentId, c.publishedSnapshot))
+    .filter((x): x is PublishedReportCardView => x !== null);
+}
+```
+
+**Chống IDOR bổ sung (PDF endpoint):** `getPublishedReportCardForStudent(reportCardId, studentId)` tại `lib/lms/report-card.ts` dùng cho API tải PDF. Nó xác minh `enrollment.studentId === studentId` trước khi trả dữ liệu — ngay cả khi caller cung cấp `reportCardId` hợp lệ của học sinh khác, kết quả vẫn là `null`.
+
+### 2.3 Cấu trúc `publishedSnapshot` (field `Json?` trong schema)
+
+`publishedSnapshot` là blob JSON **đóng băng tại thời điểm phát hành** (`PUBLISHED`). Portal KHÔNG tính lại từ data live — số liệu không thay đổi dù GV sửa điểm sau đó.
+
+```ts
+// lib/lms/report-card-core.ts
+export interface ReportCardSnapshot {
+  version: 1;
+  metrics: ReportCardMetrics;        // Số liệu điểm danh + bài thi + bài tập + kỹ năng
+  finalComment: string | null;       // Nhận xét tổng kết
+  completionStatus: string | null;   // Kết quả hoàn thành khoá (text tự do)
+  periodComments: PeriodComment[];   // Nhận xét theo giai đoạn [{period, comment}]
+  scores: ReportCardSnapshotScore[]; // Đánh giá năng lực [{criterionId, name, level, note}]
+  student: { name: string; studentCode: string | null };
+  course: { name: string };
+  className: string;
+  publishedAt: string; // ISO
+}
+
+export interface ReportCardMetrics {
+  attendance: AttendanceSummary & { rate: number }; // total/attended/absent/needMakeup/madeUp + %
+  exams: { count: number; passed: number; averageScore: number | null };
+  assignments?: { count: number; graded: number; averageScore: number | null }; // LMS-13
+  skills?: {                                                                      // LMS-13
+    count: number;
+    averageLevel: number | null;
+    items: { skill: string; level: number }[];
+  };
+  computedAt: string; // ISO — thời điểm tính số liệu khi phát hành
+}
+```
+
+`assignments` và `skills` là **optional** để snapshot cũ (trước LMS-13) vẫn parse được.
+
+**Thang đánh giá năng lực:** `level` 1–4, hiển thị trong `ReportCardView`:
+
+| level | Nhãn |
+|---|---|
+| 1 | Cần cố gắng |
+| 2 | Đạt |
+| 3 | Khá |
+| 4 | Tốt |
+
+### 2.4 Luồng dữ liệu học bạ
+
+```mermaid
+sequenceDiagram
+    participant PH as Phụ huynh
+    participant Page as hoc-ba/page.tsx
+    participant Session as requireActiveStudent()
+    participant RCLib as getPublishedReportCards()
+    participant DB as Supabase DB
+    participant View as ReportCardView
+
+    PH->>Page: GET /portal/hoc-ba
+    Page->>Session: requireActiveStudent()
+    Session-->>Page: { studentId } (đã xác minh ownership)
+    Page->>RCLib: getPublishedReportCards(studentId)
+    RCLib->>DB: enrollment.findMany({ studentId })
+    DB-->>RCLib: enrollmentIds[]
+    RCLib->>DB: reportCard.findMany({ enrollmentId: in [...], status: "PUBLISHED" })
+    DB-->>RCLib: [{id, enrollmentId, publishedSnapshot}]
+    RCLib->>RCLib: parsePublishedSnapshot() × N
+    RCLib-->>Page: PublishedReportCardView[]
+    Page->>View: <ReportCardView card={...} />
+    View-->>PH: Hiển thị snapshot (KHÔNG tính lại live)
+```
+
+### 2.5 Trạng thái học bạ — chỉ PUBLISHED hiển thị
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT: GV tạo
+    DRAFT --> PENDING_REVIEW: GV nộp (capability=manage)
+    PENDING_REVIEW --> PUBLISHED: QL/Đào tạo duyệt (capability=review)\n→ đóng băng publishedSnapshot
+    PENDING_REVIEW --> DRAFT: Trả lại + lý do (capability=review)
+    PUBLISHED --> RECALLED: Thu hồi + lý do (capability=review)\n→ PH thấy 404 ngay lập tức
+    RECALLED --> PENDING_REVIEW: Nộp lại (capability=manage)
+```
+
+**Phụ huynh chỉ thấy trạng thái `PUBLISHED`**. Khi QL thu hồi (`RECALLED`), portal trả `null` từ `getPublishedReportCardForStudent` và endpoint PDF cũng trả 404 — phụ huynh đang xem PDF sẽ thấy lỗi ngay.
+
+---
+
+## 3. Nhận xét giáo viên — `StudentSessionFeedback`
+
+### 3.1 Query
+
+```ts
+// app/(portal)/portal/nhan-xet/page.tsx
+const { studentId } = await requireActiveStudent();
+
+const feedbacks = await db.studentSessionFeedback.findMany({
+  where: { studentId },           // scope chính xác theo con đang chọn
+  orderBy: { createdAt: "desc" },
+  take: 100,                       // giới hạn 100 bản gần nhất
+  select: {
+    id: true,
+    comment: true,
+    rating: true,
+    createdAt: true,
+    classSession: {
+      select: {
+        date: true,
+        class: {
+          select: { name: true, classCode: true, teacher: { select: { name: true } } },
+        },
+      },
+    },
+  },
+});
+```
+
+### 3.2 Hiển thị mỗi nhận xét
+
+Mỗi bản ghi `StudentSessionFeedback` hiển thị:
+
+- **Tên lớp + mã lớp** (`classSession.class.classCode · class.name`)
+- **Ngày buổi học** (`classSession.date`, định dạng vi-VN: thứ DD/MM/YYYY)
+- **Tên GV** (`classSession.class.teacher.name`)
+- **Đánh giá sao** (`rating` — thang 1–5, render `★` × rating + `☆` × (5-rating); chỉ hiển thị khi `rating != null`)
+- **Nội dung nhận xét** (`comment`, `whitespace-pre-wrap`)
+
+Nhận xét được scope theo `studentId` của con đang chọn — chuyển sang con khác (đổi cookie `portal_active_site`) sẽ load lại page với `studentId` mới và chỉ thấy nhận xét của con đó.
+
+---
+
+## 4. Dashboard tổng — `portal/page.tsx`
+
+### 4.1 Kiến trúc dữ liệu
+
+Page gọi 3 hàm song song:
+
+```ts
+// app/(portal)/portal/page.tsx
+const { ctx, studentId } = await requireActiveStudent();
+
+const [parent, student, classes] = await Promise.all([
+  getParentDashboard(ctx.parentUserId), // cấp phụ huynh — gộp TẤT CẢ các con
+  getStudentDashboard(studentId),       // cấp học viên — CON ĐANG CHỌN
+  getStudentClasses(studentId),         // danh sách lớp đang học
+]);
+```
+
+**Tách biệt hai cấp dữ liệu:**
+- `getParentDashboard(parentUserId)` → công nợ, học bù, thông báo tổng hợp của **tất cả các con** dưới tài khoản PH.
+- `getStudentDashboard(studentId)` → điểm danh + bài tập của **con đang chọn** (`portal_active_site` cookie). Đây là điểm phòng regression R4 — không được trộn data hai hàm.
+
+### 4.2 Dashboard phụ huynh — `getParentDashboard`
+
+```ts
+// lib/portal/dashboard.ts
+export type ParentDashboard = {
+  /** Σ công nợ các con: (finalPrice ?? tuition) − Σ Payment CONFIRMED. */
+  totalDebt: number;
+  /** Ngày đến hạn OrderInstallment PENDING gần nhất (ISO). */
+  nearestDueDate: string | null;
+  /** ParentRequest type=MAKEUP, status=PENDING. */
+  openMakeupRequests: number;
+  /** Thông báo 7 ngày gần nhất. */
+  notificationCount: number;
+};
+```
+
+**Logic tính công nợ (`computeEnrollmentDebt`):**
+- Chỉ tính enrollment đã chốt giá (`finalPrice ?? tuition != null`).
+- Chỉ trừ Payment có `accountantStatus === "CONFIRMED"` (AC1 — kế toán xác nhận).
+- Nếu tổng đóng > học phí (đóng thừa), phần thừa KHÔNG được trừ vào công nợ enrollment khác.
+
+Hiển thị trên 3 card:
+
+| Card | Giá trị | Tone |
+|---|---|---|
+| Công nợ còn lại | `totalDebt` VND \| "Đã thanh toán đủ" | amber nếu > 0, green nếu = 0 |
+| Yêu cầu học bù đang mở | `openMakeupRequests` | violet nếu > 0 |
+| Thông báo mới (7 ngày) | `notificationCount` | orange nếu > 0 |
+
+### 4.3 Dashboard học viên — `getStudentDashboard`
+
+```ts
+// lib/portal/dashboard.ts
+export type StudentDashboard = {
+  /** 5 chỉ số điểm danh gộp toàn bộ lớp đang học. */
+  attendance: AttendanceSummary; // { total, attended, absent, needMakeup, madeUp }
+  classCount: number;
+  homeworkDone: number;  // SUBMITTED hoặc GRADED
+  homeworkTotal: number;
+};
+```
+
+**5 chỉ số điểm danh:**
+
+```ts
+export async function getStudentDashboard(studentId: string): Promise<StudentDashboard> {
+  const [summaries, homework] = await Promise.all([
+    getStudentAttendanceSummaries(studentId), // R7-08 — per enrollment
+    db.homeworkAssignment.findMany({
+      where: { studentId },
+      select: { status: true },
+    }),
+  ]);
+
+  // Gộp (reduce) AttendanceSummary từ tất cả enrollment đang học.
+  const attendance = summaries.reduce<AttendanceSummary>(
+    (acc, s) => ({
+      total: acc.total + s.total,
+      attended: acc.attended + s.attended,
+      absent: acc.absent + s.absent,
+      needMakeup: acc.needMakeup + s.needMakeup,
+      madeUp: acc.madeUp + s.madeUp,
+    }),
+    { total: 0, attended: 0, absent: 0, needMakeup: 0, madeUp: 0 },
+  );
+
+  // Bài tập hoàn thành = SUBMITTED hoặc GRADED.
+  const homeworkDone = homework.filter(
+    (h) => h.status === "SUBMITTED" || h.status === "GRADED",
+  ).length;
+
+  return { attendance, classCount: summaries.length, homeworkDone, homeworkTotal: homework.length };
+}
+```
+
+Hiển thị dưới dạng grid 5 ô (click → `/portal/lich-hoc`):
+
+| Chỉ số | Tone |
+|---|---|
+| Tổng buổi | neutral |
+| Đã học | green |
+| Vắng | red |
+| Chờ học bù | amber |
+| Đã học bù | violet `#7C3AED` |
+
+**Bài tập về nhà:** hiển thị `homeworkDone / homeworkTotal` (click → `/portal/bai-tap`).
+
+### 4.4 Truy cập nhanh và lớp đang học
+
+Dashboard hiển thị thêm:
+
+- **Truy cập nhanh:** 3 ô icon → `/portal/hoc-ba` (Học bạ), `/portal/hinh-anh` (Hình ảnh), `/portal/danh-gia` (Đánh giá).
+- **Lớp đang học:** danh sách từ `getStudentClasses(studentId)` — enrollment có status `CONFIRMED`, `STUDYING`, hoặc `ACTIVE` và `deletedAt = null`. Hiển thị `name`, `classCode`, `courseName`, `centerName`.
+
+---
+
+## 5. SataCoin — điểm thưởng học viên
+
+### 5.1 Cơ chế sổ cái bất biến
+
+SataCoin dùng mô hình **append-only ledger**: KHÔNG sửa/xoá giao dịch; điều chỉnh = ghi giao dịch `REVERSAL` đối ngược. Số dư = tổng `amount` của mọi giao dịch.
+
+```ts
+// lib/satacoin/service.ts
+export async function getBalance(studentId: string): Promise<number> {
+  const agg = await db.sataCoinTransaction.aggregate({
+    where: { studentId },
+    _sum: { amount: true },
+  });
+  return agg._sum.amount ?? 0;
+}
+```
+
+### 5.2 Loại giao dịch (`SataCoinTxType`)
+
+| Type | Ý nghĩa | `amount` |
+|---|---|---|
+| `EARN` | Thưởng coin (điểm danh, thành tích...) | dương |
+| `SPEND` | Đổi quà | âm |
+| `ADJUST` | Điều chỉnh thủ công | dương hoặc âm |
+| `REVERSAL` | Đảo 1 giao dịch trước | ngược dấu gốc |
+
+### 5.3 Trang `/portal/satacoin`
+
+```ts
+// app/(portal)/portal/satacoin/page.tsx
+const { studentId } = await requireActiveStudent();
+const [balance, txns] = await Promise.all([
+  getBalance(studentId),
+  listTransactions(studentId, 100), // 100 giao dịch gần nhất
+]);
+```
+
+Hiển thị:
+- **Số dư hiện tại** — badge amber (`{balance} coin`).
+- **Lịch sử giao dịch** — danh sách: type label, note/reason, ngày, amount (xanh nếu ≥ 0, đỏ nếu âm).
+
+**Ràng buộc nghiệp vụ trong `recordTransaction`:**
+- `amount` phải là số nguyên khác 0.
+- Khi trừ coin: kiểm tra số dư không âm (`bal + amount >= 0`).
+- `REVERSAL` chỉ tạo được 1 lần cho mỗi giao dịch gốc (constraint `@unique reversedTxId`). Không đảo được giao dịch `REVERSAL`.
+
+---
+
+## 6. Mối quan hệ snapshot — data pipeline đầy đủ
+
+```mermaid
+flowchart TD
+    A[GV nhập học bạ DRAFT] --> B[Nộp → PENDING_REVIEW]
+    B --> C{QL/Đào tạo duyệt}
+    C -->|Phát hành| D[PUBLISHED\n+ buildPublishedSnapshot chạy]
+    C -->|Trả lại| A
+    D --> E[publishedSnapshot lưu vào DB\nJSON đóng băng: metrics + scores + comments]
+    E --> F[Portal đọc snapshot\ngetPublishedReportCards\nKHÔNG tính lại]
+    F --> G[ReportCardView hiển thị]
+    D -->|Thu hồi| H[RECALLED\nportal trả null / 404]
+```
+
+`buildPublishedSnapshot` (`lib/lms/report-card-core.ts`) thực hiện `JSON.parse(JSON.stringify(metrics))` để deep-copy số liệu, tránh tham chiếu bị thay đổi sau. Mọi số liệu (`attendance`, `exams`, `assignments`, `skills`) đều đóng băng tại đây.
+
+---
+
+## 7. Tóm tắt bảo mật
+
+| Cơ chế | Áp dụng ở đâu |
+|---|---|
+| Cookie `portal_active_site` ký HMAC | `requireActiveStudent()` — HMAC bằng `AUTH_SECRET` |
+| Ownership check `parentUserId` | `getPortalContext()` — đối chiếu children trong DB |
+| IDOR check `enrollment.studentId` | `getPublishedReportCardForStudent()` — cho PDF endpoint |
+| `studentId` không lộ trên URL | Tất cả route portal — chỉ đến từ cookie |
+| Scope nhận xét theo `studentId` | `StudentSessionFeedback.findMany({ where: { studentId } })` |
+| Scope điểm danh theo enrollment | `getStudentAttendanceSummaries` → `attendanceSummary(enrollmentId)` |
+
+---
+
+## Tài liệu liên quan
+
+- [Đánh giá & Học bạ (Admin LMS)](/lms/danh-gia-hoc-ba/) — luồng GV nhập / QL duyệt / `buildPublishedSnapshot`.
+- [Hoàn thành & Tiến độ (LMS)](/lms/hoan-thanh-tien-do/) — `getStudentClassProgress`, `attendanceSummary`, `NEAR_END_THRESHOLD`.
+- [Bảo mật truy cập Portal](/portal/bao-mat-truy-cap/) — `requireActiveStudent`, `assertOwnsStudent`, cookie HMAC chi tiết.

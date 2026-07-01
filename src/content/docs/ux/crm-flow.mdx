@@ -1,0 +1,450 @@
+---
+title: "UI/UX — Luồng CRM (Admin)"
+description: Mô tả tương tác thực tế trên màn hình CRM — danh sách lead, đổi trạng thái, chi tiết, chuyển đổi học viên và Messenger inbox — đọc thẳng từ code component.
+sidebar:
+  order: 3
+---
+
+> Tài liệu này mô tả **những gì người dùng (Sale/CSM) thực sự thao tác** trên màn hình CRM của Admin. Mọi tên field, toast, cột bảng đều lấy từ code component thật trong `app/(admin)/admin/leads/` và `app/(admin)/admin/crm/messenger/`.
+
+## 1. Màn hình danh sách Leads (`/leads`)
+
+### 1.1 Header & toggle view
+
+Tiêu đề "Danh sách Lead" kèm số đếm tổng. Góc phải có nhóm nút:
+
+| Nút | Điều kiện hiện | Hành động |
+|---|---|---|
+| **Bảng** \| **Kanban** | Luôn hiện | Chuyển chế độ xem (GET param `view=table\|kanban`) |
+| **Tải file mẫu** | `leads:create` | Download `/templates/mau-lead.xlsx` |
+| **Import Excel** | `leads:create` | Chuyển sang `/leads/import` |
+| **+ Thêm lead** | `leads:create` | Chuyển sang `/leads/new` (màu tím `#7C3AED`) |
+
+### 1.2 Bộ lọc (GET form — filter bar)
+
+Filter bar render phía server, submit bằng GET:
+
+| Field | Kiểu | Mô tả |
+|---|---|---|
+| **Tìm** | text | Tìm theo tên PH / SĐT / tên con (placeholder: "Tên / SĐT / tên con") |
+| **Cơ sở** | select | Danh sách center đang hoạt động (chỉ hiện khi `leads:view-all`) |
+| **Sale** | select | Danh sách SALES_CSM (chỉ hiện khi `leads:view-all`) |
+| **Nguồn** | text | Ví dụ: `sata1`, `lien-he` |
+| **Từ ngày / Đến ngày** | date | Khoảng ngày tạo lead |
+| **Lọc** | submit | Áp dụng filter |
+| **Xoá lọc** | link | Reset về `/leads?view=…` |
+
+> SALES_CSM chỉ thấy lead được gán cho mình (`scopeToSelf`) — bộ lọc Cơ sở/Sale không hiện.
+
+> MARKETING role: số điện thoại bị che `09xxxxxx09` (giữ 2 ký tự đầu + cuối).
+
+### 1.3 Bảng (Table view — 20 lead/trang)
+
+Cột bảng (đọc từ `leads-table.tsx`):
+
+| Cột | Nội dung |
+|---|---|
+| **Phụ huynh / học sinh** | Tên PH (đậm) + dòng phụ "Con: \{tên\} · \{tuổi\} tuổi" |
+| **Số điện thoại** | SĐT (có thể bị che với MARKETING) |
+| **Khóa quan tâm** | Tên khóa (dòng phụ: nguồn rút gọn) |
+| **Trạng thái** | Badge màu hoặc dropdown đổi status (xem §2) |
+| **Cơ sở** | Tên center |
+| **Sale phụ trách** | Tên sale; "Chưa phân công" (màu amber) nếu trống |
+| **Ngày đăng ký** | dd/mm/yyyy |
+| **Hành động** | Nút "Chuyển Đã đăng ký" (xanh lá) + nút "Xoá" (xem §2) |
+
+Ngoài ra có nút **Xuất CSV** (icon Download) ở góc phải filter.
+
+**Click vào row** → mở `LeadDrawer` (slide-over từ phải) hiện thông tin lead + tracking UTM + ô ghi chú inline.
+
+### 1.4 Kanban view (tối đa 500 lead)
+
+12 cột trạng thái hiển thị theo thứ tự phễu SR.QD.217:
+
+**Mới → Đã phân công → Đã liên hệ → Không nghe máy → Đang tư vấn → Đã hẹn học thử → Đã học thử → Chờ quyết định → Đã ghi danh → Đang nuôi dưỡng → Đã mất → Trùng lặp**
+
+Mỗi card kanban hiển thị: tên PH (link sang `/leads/[id]`), SĐT (tel: link màu cam), khóa, nguồn, sale phụ trách. Lead có task quá hạn → viền trái đỏ + badge **"Quá hạn"**.
+
+**Kéo thả** (desktop): drag card sang cột khác → optimistic update ngay → server action → toast. Trên mobile: select dropdown thay thế.
+
+**Nút "Phân công"** (amber): hiện khi lead chưa có sale + user có `leads:assign` → gọi `autoAssignLeadAction` → toast `"Đã phân công lead (round-robin)"`.
+
+---
+
+## 2. Đổi trạng thái lead — tương tác chi tiết
+
+### 2.1 Trên bảng (StatusCell)
+
+```mermaid
+sequenceDiagram
+    participant Sale
+    participant StatusCell
+    participant Server
+
+    Sale->>StatusCell: Chọn giá trị mới trong <select>
+    StatusCell->>StatusCell: startTransition() — nút disabled + Loader2 spin
+    StatusCell->>Server: updateLeadStatus(leadId, newStatus)
+    Server-->>StatusCell: { ok: true }
+    StatusCell-->>Sale: (trang tự refresh)
+```
+
+- **Inline**: không mở dialog — dropdown thay đổi trực tiếp trong ô.
+- Nếu user không có `leads:edit` → hiển thị badge tĩnh (không thể click).
+
+### 2.2 Trên Kanban (kéo thả hoặc select)
+
+```mermaid
+sequenceDiagram
+    participant Sale
+    participant Kanban
+    participant Server
+
+    Sale->>Kanban: Kéo card sang cột mới
+    Kanban->>Kanban: Optimistic update (setItems ngay)
+    Kanban->>Server: updateLeadStatus(leadId, to)
+    alt ok
+        Server-->>Kanban: { ok: true }
+        Kanban-->>Sale: toast.success("Đã chuyển sang \"{tên trạng thái}\"")
+        Kanban->>Kanban: router.refresh()
+    else lỗi
+        Server-->>Kanban: { ok: false, error }
+        Kanban->>Kanban: Rollback setItems(prev)
+        Kanban-->>Sale: toast.error(res.error ?? "Không đổi được trạng thái")
+    end
+```
+
+**Đặc biệt — kéo sang cột "Đã ghi danh" (ENROLLED)**: không gọi `updateLeadStatus` trực tiếp mà mở `CloseDealDialog` (§3).
+
+### 2.3 Xoá lead (DeleteCell — 2-click confirm)
+
+1. Click lần 1 → nút đổi thành màu đỏ "Xác nhận?" (timeout 4 giây tự reset).
+2. Click lần 2 → gọi `deleteLead(id)` → nếu lỗi dùng `alert(res.error)`.
+
+---
+
+## 3. Chốt deal — CloseDealDialog (v1)
+
+Mở từ: nút "Chuyển Đã đăng ký" trên row table, card kanban, hoặc `CloseDealButton` trên trang chi tiết (khi flag `CONVERT_V2_ENABLED` = OFF).
+
+**Modal** (`fixed inset-0`, backdrop đen): fetch options ngay khi mở (`getLeadCloseDealOptions`).
+
+| Field | Bắt buộc | Ghi chú |
+|---|---|---|
+| Tên học viên | Không | Prefill từ `lead.childName` |
+| Lớp đăng ký | **Bắt buộc** | Select lớp đang mở (PLANNED/RECRUITING/ACTIVE) cùng cơ sở lead |
+| Học phí (VNĐ) | Không | Tự điền theo `Course.price` khi chọn lớp; sale có thể sửa |
+| Đã thanh toán | Không | Checkbox |
+| Cấp tài khoản phụ huynh | Không | Checkbox — khi tick hiện thêm field "Email đăng nhập" |
+
+**Guard**: nút "Xác nhận chốt" bị `disabled` khi chưa chọn lớp hoặc đang pending.
+
+**Cảnh báo thiếu email**: khi tick "Cấp tài khoản" nhưng email trống → `toast.warning("Chưa có email PH — vẫn chốt deal, cấp tài khoản portal sau khi bổ sung email ở hồ sơ HV.")`.
+
+**Toast success** (nội dung động):
+```
+Đã chuyển sang Đã đăng ký — tạo học viên{studentCode}{orderCode}{parentNote}
+```
+Kèm action button "Đơn & QR thanh toán" (→ `/orders/[orderId]`) hoặc "Xem hồ sơ" (→ `/students/[studentId]`).
+
+**Toast error**: `toast.error("Vui lòng chọn lớp")` nếu submit thiếu lớp.
+
+---
+
+## 4. Màn hình chi tiết Lead (`/leads/[id]`)
+
+### 4.1 Anatomy trang
+
+```
+[ ← Quay lại danh sách ]
+
+Header: Tên PH (h1) · Badge trạng thái
+        SĐT (tel: link màu cam) · Email
+        Nút: [Sửa] [Gán sale → AssignSelect] [Chuyển lead] [Chia lại lead]
+
+[Banner bàn giao] (màu amber — hiện nếu lead.handoverNote có giá trị)
+
+Info grid (2×4):
+  Tên con | Tuổi | Khoá quan tâm | Cơ sở
+  Nguồn   | Sale | Ngày tạo      | Ghi chú
+
+[LeadChildrenManager] — quản lý danh sách con (R7-01)
+[TrialEnrollWidget]   — xếp con vào lớp trải nghiệm (R7-02)
+[CloseDealButton hoặc Link "Chuyển đổi → Ghi danh (v2)"]
+[Danh sách buổi học thử]
+[LeadActivityPanel]   — timeline + task (2/3 + 1/3 layout)
+```
+
+### 4.2 Gán sale (AssignSelect)
+
+Dropdown select → `useTransition` → `assignLeadToSaleAction` → toast:
+- Success: `"Đã gán lead"`
+- Error: `toast.error(res.error ?? "Lỗi gán")` + rollback giá trị select.
+
+### 4.3 Chia lại lead (ReassignButton)
+
+Nút "Chia lại lead" → `autoAssignNewLeadAction` → toast `"Đã chia lại lead theo cấu hình cơ sở"`.
+
+### 4.4 Chuyển lead (TransferDialog)
+
+Mở modal khi click "Chuyển lead":
+
+| Field | Bắt buộc | Ghi chú |
+|---|---|---|
+| Cơ sở đích | Không | Select center; để trống = giữ nguyên |
+| Sale nhận | Không | Filter theo cơ sở đích; để trống = chia theo chế độ cơ sở mới |
+| Note bàn giao — đã tư vấn gì cho KH | **Bắt buộc** | Tối thiểu 5 ký tự (placeholder: "Tóm tắt nội dung đã tư vấn để sale mới không hỏi lại…") |
+| Lý do chuyển | Không | Text input |
+
+**Guard**: `handoverNote.trim().length < 5` → `toast.error("Bắt buộc ghi đã tư vấn gì cho khách")`.
+
+**Toast success**: `"Đã chuyển lead"`. **Toast error**: `res.error ?? "Lỗi chuyển lead"`.
+
+Banner bàn giao (`handoverNote`) sẽ nổi bật ở đầu trang sau khi chuyển.
+
+### 4.5 Xếp con vào lớp trải nghiệm (TrialEnrollWidget)
+
+Hiện khi user có `trials:manage` và lead có ít nhất 1 con. Mỗi dòng con gồm:
+- Tên con (text)
+- Select lớp trải nghiệm đang OPEN (hiện `{name} ({used}/{capacity})`)
+- Nút "Xếp vào lớp"
+
+Toast: `"Đã xếp con vào lớp trải nghiệm"` / `"Chọn lớp trải nghiệm trước"`.
+
+Khi vượt sĩ số và user có `trials:override-capacity` → `window.confirm(...)` để xác nhận.
+
+---
+
+## 5. Panel hoạt động & task (LeadActivityPanel)
+
+Layout: 2/3 bên trái (timeline) — 1/3 bên phải (task).
+
+### 5.1 Ghi nhanh hoạt động
+
+Chọn loại hoạt động (toggle button row):
+
+| Nút | Icon | Label |
+|---|---|---|
+| CALL | Phone | Gọi điện |
+| MESSAGE | MessageSquare | Nhắn tin |
+| NOTE | StickyNote | Ghi chú |
+| EMAIL | Mail | Email |
+
+Nút đang chọn: viền cam + nền `orange-50`.
+
+Nhập nội dung vào textarea (placeholder: "Nội dung cuộc gọi / tin nhắn / ghi chú...") → click **"Ghi hoạt động"** → `useTransition` → `addLeadActivity` → toast:
+- `"Đã ghi hoạt động"` (success)
+- `"Nhập nội dung hoạt động"` (validation)
+- `res.error ?? "Lỗi"` (server error)
+
+### 5.2 Timeline hoạt động
+
+Danh sách hoạt động (mới nhất trên đầu, tối đa 100 mục). Mỗi mục:
+- Icon tròn theo loại (CALL/MESSAGE/NOTE/EMAIL/STATUS_CHANGE)
+- Tiêu đề: tên loại + tên người ghi + thời gian `dd/mm hh:mm`
+- Nội dung: `whitespace-pre-line`
+
+Loại `STATUS_CHANGE` (icon RefreshCw) tự động sinh khi đổi trạng thái.
+
+### 5.3 Việc cần làm (Task)
+
+Thêm task: nhập tiêu đề (placeholder: "VD: Gọi lại tư vấn") + chọn `datetime-local` → click **"Thêm việc"** → toast `"Đã thêm việc"`.
+
+Mỗi task hiện:
+- Checkbox đánh dấu hoàn thành (toggle `completeLeadTask`)
+- Tiêu đề (gạch ngang khi DONE)
+- "Hạn: dd/mm hh:mm" + badge đỏ **"Quá hạn"** nếu `dueAt < now && status === OPEN`
+- Task quá hạn: nền đỏ nhạt + viền đỏ
+
+---
+
+## 6. Convert lead → học viên
+
+### 6.1 Đường v1 — CloseDealButton (flag OFF)
+
+Xem §3. Form mở inline trên trang chi tiết, không navigate.
+
+### 6.2 Đường v2 — ConvertForm (`/leads/[id]/convert`, flag ON)
+
+Trang hiện khi `isConvertV2Enabled()` = true. Trên trang chi tiết thay CloseDealButton bằng link **"Chuyển đổi → Ghi danh (v2)"** (màu xanh lá).
+
+**Phần Phụ huynh** (prefill từ lead):
+
+| Field | Bắt buộc |
+|---|---|
+| Họ tên | Bắt buộc |
+| Email | Bắt buộc |
+| SĐT | Bắt buộc |
+
+**Phần Học viên** (mỗi con trong `lead.children` sinh 1 block; có thể thêm/xóa):
+
+| Field | Bắt buộc | Ghi chú |
+|---|---|---|
+| Tên học viên | Bắt buộc | Prefill từ `LeadChild.fullName` |
+| Ngày sinh | Không | date picker |
+| Lớp đăng ký | Bắt buộc | Select; hiện `{tên lớp} · {tên khóa} ({giá}đ)` |
+| Ưu đãi | Không | Chọn `CourseDiscount` theo khóa của lớp (disable khi không có ưu đãi) |
+| Đồng ý hình ảnh/video (NĐ 13/2023) | Không | Checkbox; ai tick + thời điểm ghi audit |
+
+Nút **"+ Thêm học viên"**: thêm block mới (dạng đường viền nét đứt).
+
+**Guard validation client**:
+- Thiếu tên/email/SĐT PH → `toast.error("Nhập đủ tên / email / SĐT phụ huynh")`
+- Học viên thiếu tên hoặc lớp → `toast.error("Mỗi học viên cần tên + lớp")`
+- Chưa có lớp đang mở → nút disabled + cảnh báo amber
+
+**Nút "Xác nhận chuyển đổi"** → `useTransition` → `submitConvertV2` (idempotency key = sha256 của email+phone+students; server đọc giá từ DB, không tin client):
+
+**Toast success**: `"Đã chuyển đổi: {N} học viên · {M} đăng ký"` (kèm `" (đã xử lý trùng / idempotent)"` nếu trùng).
+
+**Lỗi nghiệp vụ**:
+- `PARENT_CONFLICT` → hiện banner đỏ "Xung đột hồ sơ phụ huynh" + link `/convert-conflicts` + `toast.error("Xung đột hồ sơ phụ huynh — chuyển Admin xử lý")`
+- `PAYMENT_REQUIRED` → `toast.error("Chưa đủ điều kiện: cần ghi nhận thanh toán trước khi chốt (PAYMENT_REQUIRED)")`
+
+---
+
+## 7. Tạo lead thủ công (`/leads/new`)
+
+Form `LeadForm` (không có `initial`):
+
+| Field | Bắt buộc | Ghi chú |
+|---|---|---|
+| Tên phụ huynh | Bắt buộc | |
+| SĐT | Bắt buộc | Placeholder: "09xxxxxxxx" |
+| Email | Không | |
+| Tên con | Không | Field phẳng (legacy) |
+| Tuổi con | Không | 3–18 |
+| Đơn vị | Không | Select OrgUnit (placeholder: "Chưa xác định — tự chia đều theo cơ sở") |
+| Khoá quan tâm | Không | Select với `<optgroup>` theo category |
+| Nguồn | Không | Placeholder: "Sự kiện, walk-in…" |
+| Ghi chú | Không | textarea |
+
+**Section "Con của phụ huynh"** (chỉ ở chế độ tạo mới): Nút "+ Thêm con" → mỗi con có đầy đủ ChildFields (xem §8). Lỗi lưu 1 con không chặn tạo lead: `toast.error("Đã tạo lead, nhưng {N} con lưu lỗi — kiểm tra lại")`.
+
+**Toast success**: `"Đã tạo lead"` → navigate `/leads/[newId]`.
+
+---
+
+## 8. Quản lý thông tin con (LeadChildrenManager / ChildFields)
+
+Hiện trên trang chi tiết lead. Mỗi con (ChildFields) gồm:
+
+| Field | Ghi chú |
+|---|---|
+| Họ tên con | Bắt buộc |
+| Ngày sinh | date |
+| Tuổi | số |
+| Giới tính | select |
+| Lớp/Khối | text |
+| Trường | text |
+| Khoá quan tâm | select (isTeachable courses) |
+| Cơ sở quan tâm | select centers |
+| Ghi chú | textarea |
+
+Toast CRUD:
+- Lưu sửa: `"Đã lưu thông tin con"`
+- Thêm mới: `"Đã thêm con"`
+- Xóa (2-click confirm): `"Đã xoá con"`
+- Validation: `"Nhập họ tên con"`
+
+---
+
+## 9. Nhập Excel (`/leads/import`)
+
+Dùng component `ExcelImporter`:
+
+1. Tải file mẫu `/templates/mau-lead.xlsx`
+2. Upload file Excel → parse từng row → preview kết quả validate
+3. POST `/api/admin/import/leads` với payload JSON
+
+**Cột cố định** (đúng thứ tự):
+
+| # | Tên cột | Bắt buộc |
+|---|---|---|
+| 1 | Tên phụ huynh | Bắt buộc |
+| 2 | SĐT | Bắt buộc (09xx / +84) |
+| 3 | Email | Không |
+| 4 | Tên con | Không |
+| 5 | Tuổi con | Không (3–18) |
+| 6 | Cơ sở (mã CS, để trống) | Không |
+| 7 | Khoá quan tâm | Không |
+| 8 | Nguồn | Không |
+| 9 | Ghi chú | Không |
+
+**Luật**: SĐT trùng → bỏ qua (không tạo mới). Cơ sở phải khớp center đang hoạt động. Khóa quan tâm phải khớp khóa có thật.
+
+---
+
+## 10. Messenger Inbox (`/crm/messenger`)
+
+Danh sách hội thoại Messenger (50 mục gần nhất, scope theo quyền cơ sở của actor qua `scopedDb`).
+
+Mỗi card hội thoại:
+- Tên phụ huynh (hoặc `PSID {8 ký tự đầu}` nếu chưa có tên) + SĐT
+- Badge trạng thái (`QUALIFIED` = default, các trạng thái khác = secondary)
+- Tin nhắn cuối (dòng text `c.messages[0].text`)
+- Component `ReplyBox`
+
+### ReplyBox
+
+```
+[ Input "Nhập trả lời..." ] [ Nút "Gửi" ]
+[ Quick reply chip 1 ]  [ Quick reply chip 2 ]
+```
+
+**2 quick reply có sẵn**:
+1. `"Dạ anh/chị cho em xin SĐT để tư vấn lộ trình phù hợp cho bé ạ."`
+2. `"Dạ Sata Robo có lớp thử miễn phí, anh/chị cho bé qua trải nghiệm nhé."`
+
+Gửi: nhập text + click "Gửi" (hoặc Enter) → `useTransition` → `replyAction(conversationId, value)` → toast:
+- `"Đã gửi"` (success)
+- `res.error` (error — string từ server)
+
+Nút "Gửi" disabled khi text trống hoặc đang pending.
+
+---
+
+## 11. Trạng thái UI & phản hồi hệ thống
+
+### Loading states
+
+- **`useTransition` pending**: nút disabled + `Loader2` spin icon (Lucide)
+- **Dialog fetch options**: spinner "Đang tải…" trong modal trước khi form hiện
+- **Optimistic update** (Kanban): card di chuyển ngay, rollback nếu lỗi
+
+### Toast patterns (sonner)
+
+| Tình huống | Toast |
+|---|---|
+| Đổi trạng thái kanban thành công | `toast.success("Đã chuyển sang \"{tên trạng thái}\"")` |
+| Đổi trạng thái kanban thất bại | `toast.error(res.error ?? "Không đổi được trạng thái")` |
+| Phân công round-robin | `toast.success("Đã phân công lead (round-robin)")` |
+| Gán sale | `toast.success("Đã gán lead")` |
+| Chuyển lead | `toast.success("Đã chuyển lead")` |
+| Ghi hoạt động | `toast.success("Đã ghi hoạt động")` |
+| Thêm task | `toast.success("Đã thêm việc")` |
+| Chốt deal (v1) | `toast.success("Đã chuyển sang Đã đăng ký — tạo học viên…")` |
+| Convert v2 | `toast.success("Đã chuyển đổi: N học viên · M đăng ký")` |
+| PARENT_CONFLICT | `toast.error("Xung đột hồ sơ phụ huynh — chuyển Admin xử lý")` |
+| PAYMENT_REQUIRED | `toast.error("Chưa đủ điều kiện: cần ghi nhận thanh toán trước khi chốt (PAYMENT_REQUIRED)")` |
+| Gửi Messenger | `toast.success("Đã gửi")` |
+
+### Empty states
+
+- Bảng rỗng: "Chưa có lead nào" (text xám giữa bảng)
+- Kanban cột rỗng: "Trống" (text xám giữa cột)
+- Timeline chưa có hoạt động: "Chưa có hoạt động nào." (text xám giữa panel)
+- Task rỗng: "Chưa có việc nào." (text xám)
+- Messenger không có hội thoại: "Chưa có hội thoại nào trong phạm vi của bạn."
+- Chưa có lớp trải nghiệm: "Chưa có lớp trải nghiệm đang mở (cùng cơ sở). Tạo lớp ở mục 'Lớp trải nghiệm'."
+
+---
+
+## 12. Cross-links
+
+- Phiếu lead: `/admin/leads/[id]`
+- Form convert v2: `/admin/leads/[id]/convert` → xem [Convert lead](/crm/convert/)
+- Lịch sử phiếu lead: `/admin/crm-tuyen-sinh/`
+- Xử lý xung đột phụ huynh: `/admin/convert-conflicts`
+- Đơn thanh toán sau chốt deal: `/admin/orders/[orderId]`
+- Hồ sơ học viên mới: `/admin/students/[studentId]`
+- Quản lý lớp trải nghiệm: `/admin/trial-classes`

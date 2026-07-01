@@ -1,0 +1,124 @@
+---
+title: Tổng quan Admin (CMS)
+description: Phân hệ quản trị — bản đồ 13 nhóm module, cổng bảo vệ 4 lớp, và pattern Server Action thật từ code.
+sidebar:
+  order: 1
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> Trang này mô tả **đúng theo code hiện tại** (`app/(admin)/admin/`, `components/admin/sidebar.tsx`, `app/(admin)/admin/layout.tsx`). Không phải mô tả lý thuyết.
+
+Admin chạy tại `admin.satarobo.vn`, route group `app/(admin)/admin/` — **196 `page.tsx`** (đồng bộ main `bfd2ca3`). Vị trí component trong sơ đồ C4:
+
+<C4View view="components" height={560} />
+
+Drill-down vào Admin CMS — 11 khu vực chức năng (mỗi khu vực điều khiển một module nghiệp vụ):
+
+<C4View view="adminDetail" height={600} />
+
+:::tip[Trang chi tiết từng module]
+Mỗi khu vực sẽ có trang đào sâu riêng (state machine + action surface + code thật). Đã có: [Học viên — vòng đời](/admin/hoc-vien/).
+:::
+
+## 1. Cổng vào — 4 lớp bảo vệ (`layout.tsx`)
+
+`app/(admin)/admin/layout.tsx` là Server Component async, chạy **mỗi request** `/admin/*`:
+
+1. `const session = await auth()` → không có user ⇒ `redirect("/login")`.
+2. `hasStaffRole(session.user)` → PARENT-only (không có vai trò nhân viên) ⇒ `redirect("/portal")` (defense-in-depth).
+3. **Real-time invalidation (Phase 5.3.0):** 1 query `db.user.findUnique` lấy `isActive · tokenVersion · deletedAt`:
+   - `deletedAt` hoặc không tìm thấy ⇒ `/login?reason=session-invalidated`
+   - `!isActive` ⇒ `/login?reason=session-disabled`
+   - `tokenVersion` lệch session ⇒ `/login?reason=session-invalidated`
+   → admin disable/xóa user hoặc bump `tokenVersion` thì user bị đá ra **ngay request kế tiếp**.
+4. Render `<Sidebar>` + `<Topbar>` + `<Toaster>`; flags `isEvalV2Enabled()` / `isScormEnabled()` truyền xuống sidebar.
+
+:::caution[Layout gate là CHƯA ĐỦ]
+Layout chỉ chặn truy cập trang. Mọi **Server Action / API route** vẫn phải tự `auth()` + `can(...)` ở đầu hàm (xem §3).
+:::
+
+## 2. Bản đồ module — 13 nhóm (nguồn: `sidebar.tsx`)
+
+Menu được **lọc động theo quyền**: mỗi mục có mảng `perm`, chỉ hiện nếu `it.perm.some(p => can(user, p))`. Menu = **UNION quyền các vai trò** (`User.roles[]`). Mục không có `perm` (Dashboard) luôn hiện. Nhóm rỗng sau lọc ⇒ ẩn.
+
+| Nhóm | Mục (route) → quyền |
+|---|---|
+| **Tổng quan** | Dashboard `/dashboard` (luôn hiện) · CRM `/crm` → `leads:view-all` |
+| **CRM & Tuyển sinh** | Leads `/leads` → `leads:view-all\|view-own` · Cấu hình chia lead `/leads/cau-hinh-chia` → `leads:assign` · Bàn giao lead `/ban-giao-lead` · Chuyển lead liên CS `/leads/bao-cao-chuyen` · Học thử `/trials` → `trials:view` · Lớp trải nghiệm `/trial-classes` |
+| **Học viên & Đăng ký học** | Học viên `/students` → `students:view-all\|view-own-class` · Đăng ký học `/enrollments` → `enrollments:view-all` · Chuyển lớp/cơ sở `/chuyen-lop` → `enrollments:transfer` · Sắp hết khoá `/students/sap-het-khoa` · Hoàn thành khoá & chứng chỉ `/hoan-thanh-khoa` → `completions:manage` · Học bạ `/hoc-ba` · Học bạ năng lực `/report-cards` → `report-cards:manage\|review` · SataCoin `/satacoin` → `satacoin:manage` |
+| **Lớp học & Lịch học** | Lớp học `/classes` → `classes:view-all\|view-own` · Nhóm lớp `/class-groups` · Buổi học `/sessions` → `sessions:view` · Điểm danh `/attendance` → `attendance:view` · Ảnh lớp học `/media` → `media:view` · Học bù `/hoc-bu` → `parent-requests:manage` · Cơ sở `/centers` → `centers:view` · Phòng học `/rooms` → `rooms:view` · Lịch nghỉ `/holidays` → `holidays:view` |
+| **LMS / Học liệu** | Chương trình học `/curriculums` → `curriculum:view` · Khoá học/Gói học `/course-packages` → `course-packages:view` · Khoá tiên quyết `/course-prerequisites` · Tài liệu giảng dạy `/documents` → `documents:view` · Bài tập về nhà `/assignments` → `assignments:view` · **Mẫu bài tập** `/assignments/templates` → `assignments:create` · Khoá dạy `/courses` → `courses:view` · SCORM `/scorm` → `training:manage` 🚩flag `scorm` · **Học liệu giảng dạy** `/teaching-materials` → `teaching-materials:view-own-class` |
+| **CSKH & Phụ huynh** | Yêu cầu phụ huynh `/parent-requests` → `parent-requests:manage` · Đánh giá PH `/parent-feedback` → `parent-feedback:view` · Khảo sát/NPS `/khao-sat` · Đánh giá & Khảo sát `/evaluations` → `evaluations:manage` 🚩flag `eval` · Thông báo PH `/notifications` → `notifications:manage` · Cảnh báo rủi ro `/canh-bao-rui-ro` · Chăm sóc HV `/cham-soc-hv` |
+| **Nhân sự & Giáo viên** | Giáo viên `/teachers` → `employees:view-all` · Nhân sự `/nhan-su` · Chấm công `/cham-cong` → `hr_attendance:view` · Lịch ca của tôi · Yêu cầu chỉnh công · Duyệt chỉnh công → `hr_attendance:adjust` · Tổng hợp công ca · Duyệt ca (Excel) · Tuyển dụng `/jobs` → `jobs:view` · Vinh danh `/honors` → `honors:settings` |
+| **Sản phẩm & Kho** | Học cụ (Kits) `/kits` → `kits:view` · Sản phẩm bán/thuê `/products` → `products:view` |
+| **Tài chính** | Đơn hàng `/orders` → `orders:view` · Thanh toán `/payments` → `payments:manage` · Công nợ `/cong-no` · Mã khuyến mãi `/vouchers` → `vouchers:view` · Phương thức TT `/payment-methods` · **Hoàn tiền** `/hoan-tien` → `payments:manage` (duyệt: `payments:confirm`) |
+| **Website & Marketing** | Tin tức `/news` → `news:view` · Nội dung website `/site-content` → `site-content:view` · Tracking `/marketing` |
+| **Hệ thống & Cấu hình** | Tài khoản `/users` → `users:manage` · Email Templates `/email-templates` → `emails:view` · Email Logs `/email-logs` · Audit Log `/audit-log` → `audit-logs:view` · Tích hợp `/tich-hop` → `settings:view` · Cấu hình vận hành `/cau-hinh-van-hanh` · Cài đặt `/settings` |
+| **Báo cáo** | Báo cáo Lead `/bao-cao/lead` · Báo cáo trải nghiệm `/bao-cao/trial` → `trials:view` · Báo cáo đào tạo `/bao-cao/dao-tao` → `training:manage` · Báo cáo trung tâm `/bao-cao/trung-tam` → `payments:manage` · **Churn** `/bao-cao/churn` → `enrollments:view-all` · **Cohort** `/bao-cao/cohort` → `classes:view-all\|training:manage` · **Doanh thu vs mục tiêu** `/bao-cao/doanh-thu` → `payments:manage` · **Hiệu suất GV** `/bao-cao/hieu-suat-gv` → `classes:view-all\|training:manage` |
+
+🚩 = mục gắn **feature flag**, chỉ hiện khi flag bật (`eval`, `scorm`).
+
+## 3. Pattern Server Action thật (ví dụ `students/_actions.ts`)
+
+Mỗi module có file actions (`_actions.ts` hoặc `actions.ts`) đánh dấu `"use server"`. Pattern thực tế:
+
+```ts
+"use server";
+// students/_actions.ts
+async function requireStudentWrite(action: "create" | "update" | "delete") {
+  const session = await auth();
+  if (!session?.user) redirect("/login");
+
+  const actionMap = {
+    create: "students:create",
+    update: "students:edit",
+    delete: "students:delete",
+  } as const;
+
+  if (!can(session.user, actionMap[action])) {
+    redirect("/dashboard?error=unauthorized");   // chặn ngay đầu hàm
+  }
+  return session;
+}
+```
+
+Một mutation thật kết hợp các mảnh:
+
+- **Validate:** Zod schema từ `lib/validators/student` (`studentCreateSchema` / `studentUpdateSchema`).
+- **Mã định danh:** `genStudentCode()` (`lib/codegen` — mã HV `CSx-YY-RANDOM`).
+- **Audit:** `logStudentAudit` + `detectChangedFields` + `getAuditActor` (`lib/audit/log`).
+- **Email:** `sendEmailForTrigger` (`lib/email/trigger`).
+- **Org scope:** `centerIdForOrgUnit` (`lib/org/org-service`).
+- **Tài chính:** `suggestEnrollmentRefund` (`lib/finance/refund`) khi rút/đổi.
+- Kết thúc: `revalidatePath('/admin/students')` để list cập nhật.
+
+## 4. Pattern trang (RSC → Client table → action)
+
+Cấu trúc thư mục lặp lại cho mỗi resource:
+
+```
+students/
+├── page.tsx          # Server Component: fetch list (db + scope) → truyền plain data
+├── _actions.ts       # "use server": create/update/delete + lifecycle
+├── _components/       # Client: bảng + form + modal (gọi action trong useTransition)
+│   ├── student-form.tsx
+│   ├── delete-student-button.tsx   # confirm-delete 2-click
+│   ├── withdraw-modal.tsx · reserve-modal.tsx · lifecycle-actions.tsx ...
+├── [id]/             # chi tiết / sửa
+├── new/              # tạo mới
+└── import/           # nhập Excel
+```
+
+- **Server Component** fetch trực tiếp (`db.student.findMany`, include `_count` cho badge) → truyền **plain data** xuống.
+- **Client table** trong `_components/` gọi Server Action bên trong `useTransition`.
+- **Xóa:** confirm 2-click (đặt `deleteId` state, click lần 2 để xác nhận).
+- UI: **shadcn/ui** + **Recharts** (admin only) — ESLint chặn Magic UI / Framer Motion.
+
+## 5. Cross-cutting
+
+- **Field-level visibility** (Employee): `getEmployeeFieldVisibility(role)` ẩn lương/contact/personal trong form & table.
+- **Feature flags:** `lib/flags` — `isEvalV2Enabled()`, `isScormEnabled()` (điều khiển 2 mục menu + route).
+- **Audit:** ghi qua `lib/audit/log`, xem tại `/admin/audit-log` (cần `audit-logs:view`).
+
+> 🚧 **Bước tiếp:** mỗi nhóm module có thể tách trang con đi sâu (vd "Học viên" — vòng đời reserve/withdraw/reactivate; "Chấm công" — checkin → duyệt ca → chỉnh công). Báo tôi nhóm nào cần đào trước.

@@ -1,0 +1,328 @@
+---
+title: "CRM chi tiết — Phễu SR.QD.217 & Vòng đời Lead"
+description: Engine Lead CRM Sata Robo — state machine 15 trạng thái, qualify L1→L2→L3, SLA chăm lead, activity & task — đọc thẳng từ code thật.
+sidebar:
+  order: 2
+---
+
+> Đào sâu module **Lead / Phễu tuyển sinh** (`app/(admin)/admin/leads/`) — toàn bộ mô tả lấy từ `lib/leads/status.ts` · `lib/crm/lead-qualify.ts` · `lib/crm/sla.ts` · `app/(admin)/admin/leads/actions.ts` · `prisma/schema.prisma`.
+
+## Vị trí code
+
+| Layer | File |
+|---|---|
+| Trạng thái & nhãn | `lib/leads/status.ts` |
+| Qualify L1→L2 | `lib/crm/lead-qualify.ts` |
+| SLA engine | `lib/crm/sla.ts` |
+| Server Actions (mutation) | `app/(admin)/admin/leads/actions.ts` |
+| Schema enum/model | `prisma/schema.prisma` — `LeadStatus`, `LeadActivityType`, `LeadTaskStatus`, `LeadChildTrialStatus`, `Lead`, `LeadActivity`, `LeadTask` |
+
+Giao diện quản trị: [/admin/crm-tuyen-sinh/](/admin/crm-tuyen-sinh/) · Bàn giao lead: [/crm/chia-ban-giao/](/crm/chia-ban-giao/) · Chuyển đổi HV: [/crm/convert/](/crm/convert/)
+
+---
+
+## 1. LeadStatus — 15 trạng thái
+
+Enum thật trong `prisma/schema.prisma`. Nhãn hiển thị từ `LEAD_STATUS_LABEL` (`lib/leads/status.ts`).
+
+| Giá trị enum | Nhãn hiển thị | Cấp phễu (SR.QD.217) | Ghi chú |
+|---|---|---|---|
+| `NEW` | Mới | **L1 — Hội thoại** | Vừa vào, chưa phân công |
+| `ASSIGNED` | Đã phân công | L1 | Đã gán Sale, chờ gọi |
+| `CONTACTED` | Đã liên hệ | **L2 — Lead** | Sale đã liên lạc được |
+| `NO_ANSWER` | Không nghe máy | L2 | Cần retry |
+| `CONSULTING` | Đang tư vấn | L2 | Đang trao đổi chuyên sâu |
+| `TRIAL_SCHEDULED` | Đã hẹn học thử | L2 | Lịch học thử đã đặt |
+| `TRIAL_IN_PROGRESS` | Đang học thử | L2 | Lớp trải nghiệm đang diễn ra (R7-01, QĐ-O9) |
+| `TRIAL_ATTENDED` | Đã học thử | L2 | Đã hoàn thành buổi thử |
+| `AWAITING_DECISION` | Chờ quyết định | L2→L3 | Đợi PH xác nhận đăng ký |
+| `REGISTERED` | Đã đăng ký | **L3 — Chuyển đổi** | Có khoản Sale ghi nhận, chưa convert (R7-01) |
+| `ENROLLED` | Đã ghi danh | L3 | Đã convert thành Học viên |
+| `NURTURING` | Đang nuôi dưỡng | L2 (hold) | Tiềm năng, chưa sẵn sàng mua |
+| `LOST` | Đã mất | Kết thúc | Không chuyển đổi được |
+| `DUPLICATE` | Trùng lặp | Kết thúc | Bị dedup phone 90 ngày |
+| `DEMO_SCHEDULED` | Đã hẹn demo (cũ) | *(deprecated)* | Giữ back-compat, không dùng mới |
+
+Kanban board hiển thị 12/15 trạng thái (bỏ `TRIAL_IN_PROGRESS`, `REGISTERED`, `DEMO_SCHEDULED`):
+
+```ts
+// lib/leads/status.ts
+export const KANBAN_COLUMNS: LeadStatus[] = [
+  "NEW", "ASSIGNED", "CONTACTED", "NO_ANSWER", "CONSULTING",
+  "TRIAL_SCHEDULED", "TRIAL_ATTENDED", "AWAITING_DECISION",
+  "ENROLLED", "NURTURING", "LOST", "DUPLICATE",
+];
+```
+
+---
+
+## 2. State machine — chuyển trạng thái hợp lệ
+
+Logic guard duy nhất trong code là hàm `canTransitionLeadStatus` (`lib/leads/status.ts`). Chuyển sang `REGISTERED` bị chặn trừ khi từ `AWAITING_DECISION` **và** đã có khoản Sale ghi nhận (`hasRecordedPayment === true`). Các chuyển khác đều được phép.
+
+```mermaid
+stateDiagram-v2
+    [*] --> NEW : lead mới vào (form / Messenger / cron)
+
+    NEW --> ASSIGNED : phân công Sale
+    NEW --> DUPLICATE : dedup phone 90 ngày
+
+    ASSIGNED --> CONTACTED : Sale gọi thành công
+    ASSIGNED --> NO_ANSWER : gọi không nghe máy
+
+    NO_ANSWER --> CONTACTED : retry thành công
+    NO_ANSWER --> NURTURING : đưa vào danh sách nuôi
+    NO_ANSWER --> LOST : bỏ cuộc
+
+    CONTACTED --> CONSULTING : bắt đầu tư vấn
+    CONTACTED --> NURTURING
+
+    CONSULTING --> TRIAL_SCHEDULED : hẹn học thử
+    CONSULTING --> AWAITING_DECISION
+    CONSULTING --> NURTURING
+
+    TRIAL_SCHEDULED --> TRIAL_IN_PROGRESS : buổi thử bắt đầu
+    TRIAL_SCHEDULED --> TRIAL_ATTENDED : đánh dấu hoàn thành
+    TRIAL_IN_PROGRESS --> TRIAL_ATTENDED : buổi thử kết thúc
+
+    TRIAL_ATTENDED --> AWAITING_DECISION : chờ PH quyết định
+    TRIAL_ATTENDED --> NURTURING
+    TRIAL_ATTENDED --> LOST
+
+    AWAITING_DECISION --> REGISTERED : đã có khoản ghi nhận [hasRecordedPayment]
+    AWAITING_DECISION --> NURTURING
+    AWAITING_DECISION --> LOST
+
+    REGISTERED --> ENROLLED : convert → Học viên
+    ENROLLED --> [*]
+
+    NURTURING --> CONSULTING : tái kích hoạt
+    NURTURING --> LOST
+
+    LOST --> [*]
+    DUPLICATE --> [*]
+```
+
+Guard duy nhất trong `canTransitionLeadStatus`:
+
+```ts
+// lib/leads/status.ts
+export function canTransitionLeadStatus(
+  from: LeadStatus,
+  to: LeadStatus,
+  opts: { hasRecordedPayment: boolean },
+): { ok: boolean; reason?: string } {
+  if (from === to) return { ok: true };
+  if (to === "REGISTERED") {
+    if (from === "AWAITING_DECISION" && opts.hasRecordedPayment === true) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      reason: "Chỉ chuyển sang 'Đã đăng ký' từ 'Chờ quyết định' khi đã có khoản ghi nhận",
+    };
+  }
+  return { ok: true };
+}
+```
+
+---
+
+## 3. Qualify L1 → L2 (Messenger → Lead)
+
+**File:** `lib/crm/lead-qualify.ts`
+
+Phễu SR.QD.217 quy định L1 là hội thoại Messenger chưa có SĐT; L2 là Lead có SĐT hợp lệ. Hàm `qualifyConversationToLead` thực hiện bước chuyển này.
+
+### Điều kiện lên L2
+
+- **C4.2** — `canQualify(phone)`: SĐT ≥ 8 chữ số (sau khi chuẩn hóa, bỏ ký tự không phải số).
+- **C4.3** — Dedup phone trong cửa sổ `crm.dedupWindowDays` (SystemSetting, default 90 ngày): nếu đã tồn tại Lead cùng SĐT chưa xóa → nối hội thoại vào Lead cũ, trả `deduped: true`, **không** tạo Lead mới.
+- **C4.4** — `determineCommissionSource`: suy `commissionSource` (`REFERRAL` / `SALE_SELF` / `MARKETING_ADMIN`).
+
+Khi tạo Lead mới, `qualifiedAt` được set bằng `now` — đây là mốc L2 chính thức và là điểm khởi động SLA-1.
+
+```ts
+// lib/crm/lead-qualify.ts
+export async function qualifyConversationToLead(input: {
+  conversationId: string;
+  phone: string;
+  parentName?: string | null;
+  note?: string | null;
+  commissionSource: CommissionSource;
+  adminId?: string | null;
+  now?: Date;
+}): Promise<{ lead: Lead; deduped: boolean }> {
+  if (!canQualify(input.phone)) {
+    throw new LeadQualifyError("NO_PHONE", "Thiếu SĐT hợp lệ — chưa đạt L2.");
+  }
+  // Dedup phone trong cửa sổ cấu hình (C4.3)
+  const dedupWindowDays = await getSetting("crm.dedupWindowDays");
+  const cutoff = new Date(now.getTime() - dedupWindowDays * 86_400_000);
+  const existing = await db.lead.findFirst({
+    where: { phone, deletedAt: null, createdAt: { gte: cutoff } },
+    orderBy: { createdAt: "desc" },
+  });
+
+  if (existing) {
+    lead = existing; deduped = true;
+  } else {
+    lead = await db.lead.create({
+      data: { parentName, phone, note, centerId, qualifiedAt: now, commissionSource, adminId },
+    });
+  }
+
+  // Cập nhật hội thoại → trạng thái QUALIFIED
+  await db.messengerConversation.update({
+    where: { id: conv.id },
+    data: { leadId: lead.id, phone, status: "QUALIFIED" },
+  });
+  return { lead, deduped };
+}
+```
+
+### Mốc thời gian trên model `Lead`
+
+| Field | Ý nghĩa |
+|---|---|
+| `qualifiedAt` | Lead đạt L2 (có SĐT, `qualifyConversationToLead`) |
+| `handedAt` | Lead được bàn giao (Admin HO → CS) |
+| `receivedConfirmedAt` | CS xác nhận đã tiếp nhận |
+| `assignedAt` | Lead được phân công cho Sale cụ thể |
+| `firstContactAt` | Sale liên hệ thành công lần đầu |
+| `convertedAt` | Lead chuyển thành Học viên (L3 hoàn tất) |
+| `lastActivityAt` | Lần hoạt động gần nhất (dùng cho SLA-4 + idle) |
+
+---
+
+## 4. SLA engine
+
+**File:** `lib/crm/sla.ts`
+
+Có 5 rule SLA (+ 1 rule idle R7-01). Ngưỡng mặc định là hằng số trong code; có thể ghi đè qua `SystemSetting` tên `crm.sla.*` (đơn vị: phút).
+
+### 5 rule SLA chuẩn
+
+| Rule | Điều kiện vi phạm | Ngưỡng mặc định | SystemSetting |
+|---|---|---|---|
+| `SLA-0` | Có tin nhắn vào (`firstMessageAt`) nhưng chưa phản hồi (`respondedAt` null) | 5 phút | `crm.sla.respondMinutes` |
+| `SLA-1` | Lead đã L2 (`qualifiedAt`) nhưng chưa bàn giao (`handedAt` null) | 4 giờ | `crm.sla.handoverMinutes` |
+| `SLA-2` | Đã bàn giao/tiếp nhận nhưng chưa phân công (`assignedAt` null) | 30 phút | `crm.sla.assignMinutes` |
+| `SLA-3` | Đã phân công nhưng chưa liên hệ lần đầu (`firstContactAt` null) | 3 giờ | `crm.sla.contactMinutes` |
+| `SLA-4` | Lead chưa xử lý xong (`resolved` false) im lặng quá lâu | 2 ngày | `crm.sla.silentMinutes` |
+
+### Rule idle R7-01
+
+Lead ở trạng thái `NEW` hoặc `ASSIGNED` mà `lastActivityAt` (fallback: `createdAt`) vượt quá `sla.leadIdleHours` giờ → cảnh báo "Lead chưa được xử lý".
+
+```ts
+// lib/crm/sla.ts
+export function isLeadIdle(
+  input: { status: LeadStatus; lastActivityAt: Date | null; createdAt?: Date | null },
+  now: Date,
+  idleHours: number,
+): boolean {
+  if (input.status !== "NEW" && input.status !== "ASSIGNED") return false;
+  const ref = input.lastActivityAt ?? input.createdAt ?? null;
+  if (ref == null) return false;
+  return now.getTime() - ref.getTime() > idleHours * 3_600_000;
+}
+```
+
+### Hàm đánh giá thuần (`evaluateSla`)
+
+Nhận `SlaInput` + `now` + ngưỡng → trả mảng rule bị vi phạm. Không có side-effect, dễ unit-test.
+
+```ts
+// lib/crm/sla.ts
+export function evaluateSla(
+  input: SlaInput,
+  now: Date,
+  thresholds: SlaThresholds = SLA_THRESHOLDS,
+): SlaRule[] {
+  const v: SlaRule[] = [];
+  if (!input.respondedAt && over(input.firstMessageAt, now, thresholds["SLA-0"])) v.push("SLA-0");
+  if (!input.handedAt && over(input.qualifiedAt, now, thresholds["SLA-1"]))       v.push("SLA-1");
+  const handoverBase = input.receivedConfirmedAt ?? input.handedAt;
+  if (!input.assignedAt && over(handoverBase, now, thresholds["SLA-2"]))          v.push("SLA-2");
+  if (!input.firstContactAt && over(input.assignedAt, now, thresholds["SLA-3"])) v.push("SLA-3");
+  if (!input.resolved && over(input.lastActivityAt, now, thresholds["SLA-4"]))   v.push("SLA-4");
+  return v;
+}
+```
+
+### Cron check (`runSlaCheck`)
+
+Quét toàn bộ Lead (`deletedAt: null`, `convertedAt: null`) → gọi `evaluateSla` + `isLeadIdle` → upsert `StaffNotification` với `dedupeKey = "sla:{rule}:{leadId}"` (idempotent, C6.6). Người nhận: `assignedToId` ưu tiên → `adminId`. Không có người nhận → bỏ qua.
+
+---
+
+## 5. Activity & Task
+
+### LeadActivity — nhật ký hoạt động
+
+Model `LeadActivity` ghi mọi tương tác với Lead. Enum `LeadActivityType`:
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `CALL` | Cuộc gọi điện thoại |
+| `MESSAGE` | Tin nhắn (Messenger / Zalo / SMS) |
+| `NOTE` | Ghi chú nội bộ |
+| `STATUS_CHANGE` | Chuyển trạng thái Lead |
+| `EMAIL` | Email gửi cho PH |
+| `HANDOVER` | Bàn giao lead giữa các bộ phận |
+
+Mỗi bản ghi lưu: `leadId`, `actorId` (nullable), `actorName`, `type`, `content` (text), `metadata` (JSON), `createdAt`. Index `[leadId, createdAt]` cho timeline.
+
+Server Action: `addLeadActivity(leadId, type, content, metadata?)` trong `actions.ts` — yêu cầu `auth()` + `assertCan('leads:edit')`.
+
+### LeadTask — nhắc việc / task chăm lead
+
+Model `LeadTask` gắn với một Lead, có người được giao (`assignedToId`/`assignedToName`), tiêu đề, mô tả, deadline (`dueAt`). Enum `LeadTaskStatus`:
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `OPEN` | Chưa xử lý |
+| `DONE` | Đã hoàn thành (set `completedAt`) |
+| `SKIPPED` | Bỏ qua có chủ ý |
+
+Vòng đời task:
+
+```mermaid
+stateDiagram-v2
+    [*] --> OPEN : addLeadTask
+    OPEN --> DONE : completeLeadTask (set completedAt)
+    OPEN --> SKIPPED : bỏ qua
+    DONE --> [*]
+    SKIPPED --> [*]
+```
+
+Index `[assignedToId, status, dueAt]` và `[status, dueAt]` phục vụ dashboard "task sắp đến hạn / quá hạn".
+
+Server Actions liên quan:
+- `addLeadTask(leadId, { title, description, dueAt, assignedToId })` — tạo task mới.
+- `completeLeadTask(taskId)` — chuyển `OPEN → DONE`, set `completedAt = now()`.
+
+---
+
+## 6. Server Actions chính (actions.ts)
+
+Tất cả `"use server"` trong `app/(admin)/admin/leads/actions.ts`. Mọi action đều `auth()` + `assertCan(...)` trước khi thực thi.
+
+| Action | Quyền tối thiểu | Tác dụng |
+|---|---|---|
+| `updateLeadStatus(leadId, status)` | `leads:edit` | Chuyển trạng thái — gọi `canTransitionLeadStatus`, ghi `LeadActivity(STATUS_CHANGE)` |
+| `addLeadActivity(leadId, type, content)` | `leads:edit` | Thêm bản ghi hoạt động vào timeline |
+| `addLeadTask(leadId, data)` | `leads:edit` | Tạo task nhắc việc cho Lead |
+| `completeLeadTask(taskId)` | `leads:edit` | Đánh dấu task DONE |
+
+Sau mỗi mutation: `revalidatePath('/admin/leads')` + `revalidatePath('/admin/leads/[id]')`.
+
+---
+
+## Tham chiếu nhanh
+
+- Giao diện Kanban & danh sách: [/admin/crm-tuyen-sinh/](/admin/crm-tuyen-sinh/)
+- Bàn giao lead liên cơ sở: [/crm/chia-ban-giao/](/crm/chia-ban-giao/)
+- Convert Lead → Học viên: [/crm/convert/](/crm/convert/)
+- Phân quyền CRM xem module [RBAC & Phân quyền](/admin/phan-quyen/)

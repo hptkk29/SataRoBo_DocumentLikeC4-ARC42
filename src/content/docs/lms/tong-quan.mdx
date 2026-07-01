@@ -1,0 +1,39 @@
+---
+title: Tổng quan LMS — Hệ thống đào tạo
+description: Bản đồ các subsystem cấu tạo nên LMS Sata Robo (engine trong lib/*) và cách chúng ghép lại.
+sidebar:
+  order: 1
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> Trang này là **bản đồ hệ thống LMS** theo code thật. Mỗi subsystem có trang đào sâu riêng (engine, thuật toán, state machine). Phần UI/Server Action quản trị nằm ở [Admin → LMS/Học liệu](/admin/lms-hoc-lieu/) và [Admin → Lớp & Lịch học](/admin/lop-lich-hoc/).
+
+## Phạm vi
+
+Vận hành **đào tạo offline** Sata 1–8 + Combo. Online course trỏ Sataworld — **không** build video LMS. Engine LMS nằm rải ở `lib/lms`, `lib/scorm`, `lib/makeup`, `lib/eval`, `lib/completion`, `lib/progress.ts`, `lib/reports`, `lib/pdf`.
+
+## Drill-down C4 — 10 subsystem
+
+<C4View view="lmsDetail" height={620} />
+
+## Bản đồ subsystem → engine → trang chi tiết
+
+| Subsystem | Engine (lib/) | Trang chi tiết |
+|---|---|---|
+| **Chương trình & Buổi học** | `lms/curriculum.ts`, `session-gen.ts`, `scheduling.ts`, `schedule-conflict.ts`, `session-lifecycle.ts` | [→](/lms/chuong-trinh-buoi-hoc/) |
+| **Điểm danh & Học bù** | `lms/attendance-record.ts`, `attendance-rate.ts`, `makeup/service.ts` | [→](/lms/diem-danh-hoc-bu/) |
+| **Bài tập, Kỹ năng & Rubric** | `lms/assignment.ts`, `skills.ts`, `skill-access.ts`, `rubric/criteria.ts`, `events/handlers/homework-assign.ts` | [→](/lms/bai-tap-ky-nang/) |
+| **SCORM Runtime & Ingest** | `scorm/{ticket,manifest,ingest,access}.ts`, `events/handlers/scorm-ingest.ts` | [→](/lms/scorm/) |
+| **Đánh giá năng lực & Học bạ** | `eval/{rounds,forms,eligibility,aggregate}.ts`, `lms/report-card*.ts`, `pdf/report-card.tsx` | [→](/lms/danh-gia-hoc-ba/) |
+| **Hoàn thành, Chứng chỉ & Tiến độ** | `completion/service.ts`, `pdf/{certificate,transcript,progress-report}.tsx`, `progress.ts`, `reports/dao-tao.ts` | [→](/lms/hoan-thanh-tien-do/) |
+
+## Đặc điểm kiến trúc xuyên suốt (từ code)
+
+- **Tách side-effect qua DomainEvent**: dạy xong buổi → `session.taught` → handler giao bài tập; upload SCORM → `scorm.uploaded` → handler ingest (resume được). Handler **idempotent** (dedupeKey, `skipDuplicates`).
+- **Atomic cho thao tác chốt**: ghi điểm danh, lên lịch bù, hoàn thành buổi đều trong `$transaction` + audit.
+- **Cách ly cơ sở nhưng học bù xuyên cơ sở**: truy vấn qua scope, riêng gợi ý buổi bù dùng `withMakeupException(actor)` để xem chéo CS + ghi `AuditLog MAKEUP_CROSS_CENTER`.
+- **2 feature flag mặc định OFF**: `SCORM_ENABLED` (`isScormEnabled()`) và `EVAL_V2_ENABLED` (`isEvalV2Enabled()`) — bật/tắt cả menu lẫn luồng.
+- **Snapshot khi phát hành**: Học bạ `PUBLISHED` đóng băng `publishedSnapshot` (JSON); portal đọc snapshot, không tính lại live.
+
+→ Xem [Luồng học end-to-end](/lms/luong-hoc/) để thấy các subsystem ghép thành hành trình của một học viên.

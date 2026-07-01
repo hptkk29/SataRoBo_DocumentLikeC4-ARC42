@@ -1,0 +1,592 @@
+---
+title: "ERD — CRM (Lead, Trial, Commission)"
+description: Sơ đồ thực thể quan hệ chi tiết cho domain CRM gồm quản lý lead, học thử (TrialClassV2), hoa hồng và marketing của Sata Robo.
+sidebar:
+  order: 3
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip">
+Cross-link: [Tổng quan CRM](/crm/tong-quan/) · Tất cả tên field và quan hệ dưới đây được trích thẳng từ `prisma/schema.prisma`.
+</Aside>
+
+## Bảng model và vai trò
+
+| Model | Vai trò |
+|---|---|
+| **Lead** | Hồ sơ khách hàng tiềm năng theo phễu SR.QD.217 (L1→L2→L3). |
+| **LeadChild** | Thông tin từng con của 1 lead (N con/lead, nền cho học thử R7-02). |
+| **LeadActivity** | Nhật ký hoạt động theo thời gian: gọi, nhắn tin, bàn giao... |
+| **LeadTask** | Việc cần làm gắn với lead (có dueAt, assignedTo, status). |
+| **LeadDuplicate** | Ghi nhận lần submit trùng SĐT để chặn tạo lead mới. |
+| **LeadTransfer** | Log bàn giao lead giữa sale hoặc giữa cơ sở. |
+| **LeadAssignmentConfig** | Cấu hình chế độ phân công lead cho từng cơ sở (ROUND_ROBIN / CLOSE_RATE / MANUAL). |
+| **LeadAssignmentHistory** | Lịch sử thay đổi người phụ trách lead (bàn giao khi sale nghỉ). |
+| **LeadAuditLog** | Audit trail mọi thay đổi trên lead. |
+| **MessengerConversation** | Hội thoại Facebook Messenger từ Page HO/CS, gắn lead khi qualified. |
+| **MessengerMessage** | Từng tin nhắn trong hội thoại (IN/OUT), có externalEventId chống trùng. |
+| **FacebookPageMapping** | Ánh xạ Page HO/CS → cơ sở để scopedDb cách ly. |
+| **WebhookDelivery** | Log mọi webhook nhận về (Facebook, Zalo, Google Form). |
+| **ZaloMessageLog** | Log từng lần gửi ZNS/Zalo OA (PENDING/SENT/FAILED/SKIPPED). |
+| **TrialClass** | Lớp học thử đơn lẻ (v1, giữ đọc-only 2-phase). |
+| **TrialFeedback** | Phản hồi sau buổi học thử v1 (1-1 với TrialClass). |
+| **LeadTrialHistory** | Lịch sử học thử của từng con-lead (FL-R2); giữ lại kể cả khi lead rời pipeline. 1 dòng / con×lớp. |
+| **TrialProgramConfig** | Cấu hình số buổi lớp trải nghiệm (Đào tạo cấu hình). |
+| **TrialClassV2** | Lớp trải nghiệm N buổi (R7-02, mô hình mới). |
+| **TrialClassSession** | Từng buổi của lớp trải nghiệm (sinh tự động khi tạo lớp). |
+| **TrialEnrollment** | Ghi danh 1 LeadChild vào 1 TrialClassV2. |
+| **TrialAttendance** | Điểm danh + nhận xét per buổi per LeadChild. |
+| **CommissionStatement** | Kỳ hoa hồng (DRAFT → APPROVED → REOPENED), tổng hợp CommissionLine. |
+| **CommissionLine** | Dòng hoa hồng cụ thể: tier, amount, clawback, leadId. |
+| **CommissionRateConfig** | Tỉ lệ hoa hồng theo tier × kỳ thời gian (thay hằng số, Σ ≤ 8%). |
+| **ConvertConflict** | Xung đột dedupe khi convert lead (email vs phone khớp 2 User khác nhau). |
+| **MarketingConfig** | Cấu hình key-value cho marketing (JSON). |
+| **MarketingCostPeriod** | Kỳ chi phí marketing (DRAFT → CONFIRMED → REOPENED). |
+| **MarketingReport** | Snapshot báo cáo tuần/tháng của QL TT. |
+| **AdsInsightDaily** | Dữ liệu ads theo ngày/kênh (spend, impressions, clicks, CPL). |
+| **RevenueTarget** | Mục tiêu doanh thu KPI theo cơ sở × kỳ YYYY-MM. |
+
+---
+
+## Sơ đồ ERD — Lead & Hoạt động
+
+```mermaid
+erDiagram
+    Lead {
+        String id PK
+        String parentName "Tên phụ huynh"
+        String phone "SĐT"
+        String centerId FK
+        String assignedToId FK
+        LeadStatus status "NEW→ENROLLED..."
+        CommissionSource commissionSource
+        String eventId "unique, idempotency webhook"
+        DateTime qualifiedAt "mốc L2"
+        DateTime handedAt "HO bàn giao CS"
+        DateTime firstContactAt "Sale liên hệ lần đầu"
+        String convertedById "người chuyển đăng ký"
+        DateTime lastActivityAt "SLA idle 24h"
+        DateTime createdAt
+    }
+
+    LeadChild {
+        String id PK
+        String leadId FK
+        String fullName
+        DateTime dob
+        String interestedCourseId "soft ref Course"
+        LeadChildTrialStatus trialStatus "NONE→ATTENDED"
+        DateTime createdAt
+    }
+
+    LeadActivity {
+        String id PK
+        String leadId FK
+        String actorId
+        String actorName "snapshot"
+        LeadActivityType type "CALL/MESSAGE/NOTE..."
+        String content
+        Json metadata
+        DateTime createdAt
+    }
+
+    LeadTask {
+        String id PK
+        String leadId FK
+        String assignedToId
+        String title
+        DateTime dueAt
+        LeadTaskStatus status "OPEN/DONE/SKIPPED"
+        DateTime completedAt
+    }
+
+    LeadDuplicate {
+        String id PK
+        String primaryLeadId FK
+        String duplicatePhone
+        String source
+        DateTime matchedAt
+    }
+
+    LeadTransfer {
+        String id PK
+        String leadId "soft ref, no FK"
+        String fromCenterId
+        String toCenterId
+        String fromSaleId
+        String toSaleId
+        String note "nội dung bàn giao"
+        DateTime createdAt
+    }
+
+    LeadAssignmentConfig {
+        String id PK
+        String centerId UK
+        LeadAssignMode mode "ROUND_ROBIN/CLOSE_RATE/MANUAL"
+    }
+
+    LeadAssignmentHistory {
+        String id PK
+        String leadId FK
+        String fromUserId
+        String toUserId
+        String assignedById
+        String reason
+        DateTime createdAt
+    }
+
+    LeadAuditLog {
+        String id PK
+        String leadId FK
+        String action "CREATE/UPDATE/ASSIGN/STATUS_CHANGE"
+        String changedByName "snapshot"
+        Json oldValues
+        Json newValues
+        DateTime createdAt
+    }
+
+    Lead ||--o{ LeadChild : "có N con"
+    Lead ||--o{ LeadActivity : "nhật ký hoạt động"
+    Lead ||--o{ LeadTask : "việc cần làm"
+    Lead ||--o{ LeadDuplicate : "trùng SĐT"
+    Lead ||--o{ LeadAssignmentHistory : "lịch sử phân công"
+    Lead ||--o{ LeadAuditLog : "audit trail"
+```
+
+---
+
+## Sơ đồ ERD — Messenger & Webhook
+
+```mermaid
+erDiagram
+    FacebookPageMapping {
+        String id PK
+        String pageId UK
+        String pageName
+        OrgUnitType scopeType "HO / CENTER"
+        String centerId
+        Boolean isActive
+    }
+
+    MessengerConversation {
+        String id PK
+        String pageId "ref FacebookPageMapping"
+        String psid "page-scoped user id"
+        String parentName
+        String phone
+        String status "OPEN/QUALIFIED/CLOSED"
+        String centerId "scopedDb"
+        String leadId "gắn sau khi qualified"
+        DateTime firstMessageAt
+        DateTime respondedAt
+    }
+
+    MessengerMessage {
+        String id PK
+        String conversationId FK
+        String direction "IN / OUT"
+        String text
+        Json attachments
+        String externalEventId UK "idempotency"
+        DateTime sentAt
+    }
+
+    WebhookDelivery {
+        String id PK
+        String source "facebook/zalo/google-form"
+        String externalId
+        Json payload
+        WebhookStatus status "RECEIVED/PROCESSED/FAILED/DUPLICATE"
+        DateTime receivedAt
+        DateTime processedAt
+        Int retryCount
+    }
+
+    ZaloMessageLog {
+        String id PK
+        String toPhone
+        String templateKey
+        Json payload
+        ZaloMessageStatus status "PENDING/SENT/FAILED/SKIPPED"
+        Boolean fallbackEmailed
+        DateTime createdAt
+    }
+
+    MessengerConversation ||--o{ MessengerMessage : "chứa N tin nhắn"
+```
+
+---
+
+## Sơ đồ ERD — Học thử (TrialClassV2 — R7-02)
+
+```mermaid
+erDiagram
+    TrialProgramConfig {
+        String id PK
+        String name "tên cấu hình"
+        Int sessionCount "số buổi lớp trải nghiệm"
+        Boolean active
+    }
+
+    TrialClassV2 {
+        String id PK
+        String code UK
+        String centerId "cách ly cơ sở"
+        String type "TRIAL_ROBOSIM"
+        DateTime startDate
+        String startTime
+        String endTime
+        Int capacity
+        String teacherId
+        TrialClassV2Status status "OPEN/RUNNING/COMPLETED/CANCELLED"
+        String configId FK
+        Int sessionCount "snapshot lúc tạo"
+    }
+
+    TrialClassSession {
+        String id PK
+        String trialClassId FK
+        Int seq "1..N"
+        DateTime date
+        String startTime
+        String endTime
+        TrialSessionStatus status "SCHEDULED/COMPLETED/CANCELLED"
+        String roomId
+        String teacherId
+    }
+
+    TrialEnrollment {
+        String id PK
+        String trialClassId FK
+        String leadChildId FK
+        TrialEnrollmentStatus status "ACTIVE/COMPLETED/WITHDRAWN"
+        String summaryNote "nhận xét tổng kết"
+        DateTime createdAt
+    }
+
+    TrialAttendance {
+        String id PK
+        String trialSessionId FK
+        String trialEnrollmentId FK
+        TrialAttendanceStatus status "PRESENT / ABSENT"
+        String note
+    }
+
+    LeadChild {
+        String id PK
+        String leadId FK
+        String fullName
+        LeadChildTrialStatus trialStatus
+    }
+
+    LeadTrialHistory {
+        String id PK
+        String leadChildId FK
+        String trialClassId FK
+        String centerId "cách ly cơ sở"
+        Int attendedCount
+        Int totalSessions
+        DateTime firstAttendedAt
+        DateTime lastAttendedAt
+        String outcome "ENROLLED\|LOST\|PENDING"
+    }
+
+    TrialProgramConfig ||--o{ TrialClassV2 : "cấu hình số buổi"
+    TrialClassV2 ||--o{ TrialClassSession : "có N buổi"
+    TrialClassV2 ||--o{ TrialEnrollment : "có N ghi danh"
+    TrialClassSession ||--o{ TrialAttendance : "điểm danh"
+    TrialEnrollment ||--o{ TrialAttendance : "điểm danh theo ghi danh"
+    LeadChild ||--o{ TrialEnrollment : "ghi danh học thử"
+    LeadChild ||--o{ LeadTrialHistory : "lịch sử học thử"
+    TrialClassV2 ||--o{ LeadTrialHistory : "lịch sử lớp"
+```
+
+### Trial v1 (đọc-only, 2-phase)
+
+```mermaid
+erDiagram
+    TrialClass {
+        String id PK
+        String leadId FK
+        String centerId FK
+        String classId FK
+        String teacherId FK
+        DateTime scheduledAt
+        TrialClassStatus status "SCHEDULED→ENROLLED"
+        DateTime attendedAt
+    }
+
+    TrialFeedback {
+        String id PK
+        String trialClassId UK
+        Boolean childEnjoyed
+        ChildGrasp childGrasp "EXCELLENT/GOOD/AVERAGE/POOR"
+        String teacherSuggestion
+        String parentFeedback
+        String recommendedCourseId FK
+    }
+
+    TrialClass ||--o| TrialFeedback : "phản hồi sau học thử"
+```
+
+---
+
+## Sơ đồ ERD — Commission & Marketing
+
+```mermaid
+erDiagram
+    CommissionStatement {
+        String id PK
+        String period UK "2026-06"
+        CommissionStatus status "DRAFT/APPROVED/REOPENED"
+        String approvedById
+        DateTime approvedAt
+    }
+
+    CommissionLine {
+        String id PK
+        String statementId FK
+        String recipientId "User nhận hoa hồng"
+        String tier "QC/SALE_ADMIN/SALE/QL_TT"
+        Int amount "VND, âm = clawback"
+        Boolean isClawback
+        String leadId "soft ref"
+    }
+
+    CommissionRateConfig {
+        String id PK
+        String tier
+        Float rate "0..1"
+        DateTime effectiveFrom
+        DateTime effectiveTo "null = đang hiệu lực"
+        String reason
+        DateTime createdAt
+    }
+
+    ConvertConflict {
+        String id PK
+        String leadId "soft ref"
+        String parentAId "khớp email"
+        String parentBId "khớp phone"
+        ConvertConflictStatus status "OPEN / RESOLVED"
+        String resolvedById
+        DateTime createdAt
+    }
+
+    MarketingCostPeriod {
+        String id PK
+        String period UK "2026-06"
+        Int totalQcCost "VND"
+        CostPeriodStatus status "DRAFT/CONFIRMED/REOPENED"
+        String confirmedById
+        DateTime confirmedAt
+    }
+
+    AdsInsightDaily {
+        String id PK
+        DateTime date "DB Date"
+        String channel "facebook/google/manual"
+        Float spend
+        Int impressions
+        Int clicks
+        String source "META_API / MANUAL"
+        DateTime createdAt
+    }
+
+    MarketingReport {
+        String id PK
+        ReportPeriodType periodType "WEEK / MONTH"
+        String periodKey "2026-W23"
+        String submittedById
+        Json snapshot
+        DateTime submittedAt
+    }
+
+    MarketingConfig {
+        String id PK
+        String key UK
+        Json value
+        DateTime updatedAt
+    }
+
+    RevenueTarget {
+        String id PK
+        String centerId "null = toàn hệ thống"
+        String period "YYYY-MM"
+        Int amount "VND"
+        String note
+    }
+
+    CommissionStatement ||--o{ CommissionLine : "chứa N dòng"
+```
+
+---
+
+## Enum domain CRM
+
+### LeadStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `NEW` | Mới tạo, chưa phân công |
+| `ASSIGNED` | Đã phân Sale |
+| `CONTACTED` | Đã liên hệ |
+| `NO_ANSWER` | Không bắt máy |
+| `CONSULTING` | Đang tư vấn |
+| `TRIAL_SCHEDULED` | Đã đặt lịch học thử |
+| `TRIAL_IN_PROGRESS` | Đang học thử (R7-01) |
+| `TRIAL_ATTENDED` | Đã học thử xong |
+| `AWAITING_DECISION` | Chờ phụ huynh quyết định |
+| `REGISTERED` | Đã đăng ký, chờ convert |
+| `ENROLLED` | Đã convert thành học viên |
+| `NURTURING` | Đang chăm sóc dài hạn |
+| `LOST` | Mất lead |
+| `DUPLICATE` | Trùng SĐT |
+| `DEMO_SCHEDULED` | _(deprecated — đã map sang TRIAL_SCHEDULED)_ |
+
+### LeadActivityType
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `CALL` | Gọi điện |
+| `MESSAGE` | Nhắn tin |
+| `NOTE` | Ghi chú |
+| `STATUS_CHANGE` | Thay đổi trạng thái |
+| `EMAIL` | Gửi email |
+| `HANDOVER` | Bàn giao lead |
+
+### LeadTaskStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `OPEN` | Chưa xử lý |
+| `DONE` | Đã hoàn thành |
+| `SKIPPED` | Bỏ qua |
+
+### LeadAssignMode
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `ROUND_ROBIN` | Luân phiên đều giữa các sale |
+| `CLOSE_RATE` | Ưu tiên sale có tỷ lệ chốt tháng gần nhất cao nhất |
+| `MANUAL` | Quản lý gán tay |
+
+### LeadChildTrialStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `NONE` | Chưa học thử |
+| `SCHEDULED` | Đã xếp lịch |
+| `IN_PROGRESS` | Đang học thử |
+| `ATTENDED` | Đã học thử xong |
+
+### TrialClassV2Status
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `OPEN` | Đang mở ghi danh |
+| `RUNNING` | Đang diễn ra |
+| `COMPLETED` | Đã kết thúc |
+| `CANCELLED` | Đã huỷ |
+
+### TrialSessionStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `SCHEDULED` | Đã lên lịch |
+| `COMPLETED` | Đã hoàn thành |
+| `CANCELLED` | Đã huỷ |
+
+### TrialEnrollmentStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `ACTIVE` | Đang theo học |
+| `COMPLETED` | Hoàn thành đủ buổi |
+| `WITHDRAWN` | Rút lui giữa chừng |
+
+### TrialAttendanceStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `PRESENT` | Có mặt |
+| `ABSENT` | Vắng |
+
+### CommissionStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `DRAFT` | Đang soạn, chưa duyệt |
+| `APPROVED` | Đã duyệt, khoá chỉnh |
+| `REOPENED` | Mở lại để điều chỉnh |
+
+### CommissionSource
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `MARKETING_ADMIN` | Lead từ quảng cáo do Sale Admin xử lý |
+| `SALE_SELF` | Sale tự kiếm (không qua QC) |
+| `REFERRAL` | Khách giới thiệu |
+
+### WebhookStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `RECEIVED` | Đã nhận, chưa xử lý |
+| `PROCESSED` | Đã xử lý thành công |
+| `FAILED` | Xử lý lỗi |
+| `DUPLICATE` | Trùng externalId, bỏ qua |
+
+### ConvertConflictStatus
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `OPEN` | Đang xung đột, convert bị khoá |
+| `RESOLVED` | Đã gộp/sửa, convert mở khoá |
+
+---
+
+## Quy ước và lưu ý nghiệp vụ
+
+### Idempotency & dedup
+
+- **Lead.eventId** (`@unique`): hash event từ webhook Facebook/form → chống tạo lead trùng khi webhook replay.
+- **MessengerMessage.externalEventId** (`@unique`): idempotency per tin nhắn webhook.
+- **LeadDuplicate**: ghi log mỗi lần submit trùng SĐT — lead cũ được giữ, lead mới bị chặn.
+- **WebhookDelivery**: mọi webhook vào đều ghi trước, xử lý sau; `retryCount` cho phép retry.
+
+### Audit trail
+
+- **LeadAuditLog**: cascade xóa theo Lead. Ghi mọi action (CREATE/UPDATE/ASSIGN/STATUS_CHANGE/DELETE) + snapshot oldValues/newValues.
+- **LeadAssignmentHistory**: log riêng lịch sử bàn giao sale (không lẫn vào LeadAuditLog).
+- **CommissionRateConfig**: giữ lịch sử version (effectiveFrom/To) để tính đúng rate tại thời điểm đóng đơn.
+
+### Quan hệ Lead → LeadChild → TrialEnrollment
+
+```
+Lead (1) ──→ LeadChild (N)
+                 └──→ TrialEnrollment (N) ──→ TrialClassV2
+                                                   └──→ TrialClassSession (N)
+                                                              └──→ TrialAttendance
+```
+
+- **Lead.childName / childAge** (field cũ) giữ đọc-only 2-phase — code mới đọc qua `LeadChild`.
+- 1 LeadChild có thể ghi danh nhiều TrialClassV2, nhưng chỉ 1 enrollment ACTIVE tại 1 thời điểm (partial-unique trong migration).
+- **TrialClass** (v1) gắn trực tiếp vào Lead, giữ đọc-only; **TrialClassV2** gắn qua LeadChild.
+
+### Commission flow
+
+```
+CommissionLine ──→ CommissionStatement (period, status)
+CommissionLine.leadId (soft ref) ──→ Lead
+CommissionRateConfig (tier × effectiveFrom/To) ──→ tính rate lúc đóng đơn
+```
+
+Tổng Σ rate tất cả tier ≤ 8% — enforce tại application layer khi ghi `CommissionRateConfig`.
+
+### Scoping theo cơ sở
+
+- `Lead.centerId`, `MessengerConversation.centerId`, `TrialClassV2.centerId`: dùng cho `scopedDb(actor)` cách ly CS1/CS2.
+- `FacebookPageMapping.scopeType` (HO / CENTER) + `centerId` xác định page nào thuộc cơ sở nào.
+- `orgUnitId` (song song `centerId`) là field migration-phase PR-A, chưa enforce ESLint boundary.

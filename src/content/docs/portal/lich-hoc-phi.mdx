@@ -1,0 +1,346 @@
+---
+title: "Portal chi tiết — Lịch học & Học phí"
+description: Cách phụ huynh xem lịch buổi học của con và theo dõi học phí/công nợ trong Portal — nguồn dữ liệu, công thức tính, và ràng buộc chỉ-đọc đọc thẳng từ code.
+sidebar:
+  order: 5
+---
+
+> Mọi mô tả lấy từ code thật: `app/(portal)/portal/lich/`, `app/(portal)/portal/lich-hoc/`, `app/(portal)/portal/hoc-phi/`, `lib/portal/billing.ts`, `lib/portal/learning.ts`, `lib/lms/calendar-data.ts`.
+
+## Vị trí code
+
+| Trang | File |
+|---|---|
+| Lịch tháng (calendar view) | `app/(portal)/portal/lich/page.tsx` |
+| Lịch học danh sách (list view) | `app/(portal)/portal/lich-hoc/page.tsx` |
+| Học phí & đơn hàng | `app/(portal)/portal/hoc-phi/page.tsx` |
+| Helper lịch học | `lib/portal/learning.ts` |
+| Helper billing | `lib/portal/billing.ts` |
+| Calendar data query | `lib/lms/calendar-data.ts` |
+| Thuật toán lưới tháng | `lib/lms/calendar.ts` |
+| Điểm danh summary | `lib/attendance/summary.ts` |
+
+---
+
+## 1. Lịch học
+
+### 1.1 Ownership — phụ huynh chỉ thấy con mình
+
+Mọi page portal bắt đầu bằng `requireActiveStudent()` từ `lib/portal/session.ts`:
+
+```ts
+// lib/portal/session.ts
+export async function requireActiveStudent(): Promise<{
+  ctx: PortalContext;
+  studentId: string;
+}> {
+  const ctx = await getPortalContext();
+  if (!ctx) redirect("/login");
+  if (!ctx.activeStudent) redirect("/");
+  return { ctx, studentId: ctx.activeStudent.id };
+}
+```
+
+`getPortalContext()` xác minh `session.user.role === "PARENT"`, đọc danh sách con theo `Student.parentUserId`, rồi so khớp cookie `portal_active_site` (token HMAC-ký) với danh sách đó — chống tamper khi phụ huynh có nhiều con.
+
+### 1.2 Hai view lịch
+
+**View 1 — Lịch tháng (`/portal/lich`)**
+
+Dùng `MonthCalendar` component; điều hướng tháng qua `?y=&m=` (query string). Dữ liệu truy vấn qua `getStudentCalendarEvents`:
+
+```ts
+// lib/lms/calendar-data.ts
+export async function getStudentCalendarEvents(
+  studentId: string,
+  from: Date,
+  to: Date,
+): Promise<CalEvent[]> {
+  // Bước 1: lấy tất cả classId con đang đăng ký (kể cả đã xong).
+  const enrollments = await db.enrollment.findMany({
+    where: { studentId },
+    select: { classId: true },
+  });
+  const classIds = enrollments.map((e) => e.classId);
+  if (classIds.length === 0) return [];
+
+  // Bước 2: query ClassSession trong khoảng lưới tháng, bỏ CANCELLED.
+  const sessions = await db.classSession.findMany({
+    where: {
+      classId: { in: classIds },
+      date: { gte: from, lt: to },
+      status: { not: "CANCELLED" },
+    },
+    select: { date: true, class: { select: { name: true, startTime: true } } },
+    take: 500,
+  });
+
+  // Bước 3: map sang CalEvent { iso, label, sublabel }.
+  return sessions.map((s) => ({
+    iso: dayKey(s.date),         // "YYYY-MM-DD" theo giờ địa phương
+    label: s.class?.name ?? "Buổi học",
+    sublabel: s.class?.startTime ?? undefined,
+  }));
+}
+```
+
+Khoảng thời gian `[from, to)` được tính bởi `monthGridRange(year, month0)` — bao trọn lưới 6 tuần (tuần bắt đầu Thứ Hai theo chuẩn VN).
+
+**View 2 — Danh sách buổi học (`/portal/lich-hoc`)**
+
+Trang này cung cấp thêm 3 chiều dữ liệu cùng lúc:
+
+```ts
+// app/(portal)/portal/lich-hoc/page.tsx
+const [sessions, progress, summaries] = await Promise.all([
+  getStudentSessions(studentId),       // danh sách buổi (sắp tới + đã qua)
+  getStudentProgressSummaries(studentId), // tiến độ khoá học
+  getStudentAttendanceSummaries(studentId), // 5 chỉ số điểm danh
+]);
+```
+
+**Nguồn dữ liệu `getStudentSessions`** (scope: chỉ lớp active enrollment):
+
+```ts
+// lib/portal/learning.ts
+const ACTIVE_ENROLLMENT = ["CONFIRMED", "STUDYING", "ACTIVE"] as const;
+
+export async function getStudentSessions(studentId: string): Promise<SessionRow[]> {
+  // Bước 1: classId thuộc enrollment đang ACTIVE.
+  const classIds = await classIdsFor(studentId);
+  if (classIds.length === 0) return [];
+
+  // Bước 2: ClassSession của những lớp đó, sắp xếp theo date asc.
+  const sessions = await db.classSession.findMany({
+    where: { classId: { in: classIds } },
+    select: {
+      id: true,
+      date: true,
+      topic: true,
+      class: { select: { name: true, startTime: true, endTime: true } },
+      lesson: { select: { title: true } },
+    },
+    orderBy: { date: "asc" },
+  });
+
+  // Bước 3: đánh dấu past = date < now (mili-giây).
+  return sessions.map((s) => ({
+    ...
+    past: s.date.getTime() < now,
+    startTime: s.class.startTime ?? null,  // giờ THẬT từ lịch lớp (HH:mm)
+    endTime: s.class.endTime ?? null,
+  }));
+}
+```
+
+Chú thích `#10` trong code: giờ học lấy từ `Class.startTime / Class.endTime`, **không** lấy từ giờ tạo record `ClassSession`.
+
+### 1.3 Tiến độ khoá học
+
+`getStudentProgressSummaries` gọi `getStudentClassProgress` (tính `total / attended / remaining / currentSession`) + `getClassExpectedEndDate` (ngày kết thúc dự kiến theo lịch thực):
+
+```ts
+// lib/portal/learning.ts
+export type ClassProgressSummary = {
+  classId: string;
+  className: string;
+  courseName: string;
+  total: number;          // tổng buổi = số Lesson trong giáo trình
+  attended: number;       // có mặt + vắng-đã-bù
+  remaining: number;      // total − attended (không âm)
+  currentSession: number; // buổi đang học (1..total)
+  expectedEndDate: string | null; // ISO, dự kiến kết thúc theo lịch thực
+  nearingEnd: boolean;    // remaining > 0 && remaining ≤ 5 (NEAR_END_THRESHOLD)
+};
+```
+
+Khi `nearingEnd = true`, portal hiển thị cảnh báo "Sắp hết khoá — liên hệ trung tâm để tái tục cho con."
+
+### 1.4 5 chỉ số điểm danh
+
+`getStudentAttendanceSummaries` gọi `attendanceSummary(enrollmentId)` từ `lib/attendance/summary.ts`:
+
+```ts
+// lib/attendance/summary.ts
+export interface AttendanceSummary {
+  total: number;       // số buổi CHUẨN của khoá (buổi bù không tăng total)
+  attended: number;    // có mặt/đi muộn + buổi vắng đã học bù (MADE_UP)
+  absent: number;      // vắng không bù (không phải needMakeup)
+  needMakeup: number;  // vắng đang CHỜ bù (NEEDS_MAKEUP)
+  madeUp: number;      // buổi vắng đã bù (tập con của attended)
+}
+```
+
+Quy tắc tính (hàm thuần `computeAttendanceSummary`):
+- Buổi `CANCELLED` bị bỏ qua hoàn toàn (không tính vắng, không tính học).
+- `makeupStatus === "MADE_UP"` → cộng vào cả `madeUp` lẫn `attended`.
+- Status `PRESENT / LATE` → cộng `attended`.
+- Status `ABSENT / EXCUSED / ABSENT_EXCUSED / ABSENT_UNEXCUSED`:
+  - `makeupStatus === "NEEDS_MAKEUP"` → `needMakeup++`
+  - còn lại → `absent++`
+
+---
+
+## 2. Học phí & Công nợ
+
+### 2.1 Trang `/portal/hoc-phi`
+
+Auth gate: `session.user.role !== "PARENT"` → `redirect("/login")` (thêm trên layout). Không dùng `requireActiveStudent` vì học phí hiển thị theo **parent** (tất cả con), không theo 1 con đang chọn.
+
+### 2.2 `getParentOrders` — danh sách đơn hàng
+
+```ts
+// lib/portal/billing.ts
+export async function getParentOrders(parentUserId: string): Promise<OrderRow[]> {
+  // Bước 1: lấy tất cả con (deletedAt: null).
+  const children = await db.student.findMany({
+    where: { parentUserId, deletedAt: null },
+    select: { id: true },
+  });
+  const childIds = children.map((c) => c.id);
+  if (childIds.length === 0) return [];
+
+  // Bước 2: Order.studentId thuộc childIds, soft-delete filter (FIX-C3).
+  const orders = await db.order.findMany({
+    where: { studentId: { in: childIds }, deletedAt: null },
+    select: {
+      id: true, code: true, type: true, status: true,
+      totalAmount: true, paidAt: true, createdAt: true,
+      student: { select: { name: true } },
+      items: { select: { itemName: true }, take: 10 },
+    },
+    orderBy: { createdAt: "desc" },
+    take: 100,
+  });
+  ...
+}
+```
+
+**Tính tổng chờ thanh toán** (logic trang `/portal/hoc-phi`):
+
+```ts
+// app/(portal)/portal/hoc-phi/page.tsx
+const unpaid = orders
+  .filter((o) => o.status === "PENDING_PAYMENT")
+  .reduce((s, o) => s + o.totalAmount, 0);
+```
+
+Công thức: `unpaid = Σ Order.totalAmount` với `Order.status === "PENDING_PAYMENT"` và `Order.studentId ∈ {childIds}`.
+
+**Trạng thái Order** (nhãn + màu hiển thị):
+
+| status | Nhãn | Màu |
+|---|---|---|
+| `DRAFT` | Nháp | neutral |
+| `PENDING_PAYMENT` | Chờ thanh toán | amber |
+| `CONFIRMED` | Đã thanh toán | emerald |
+| `COMPLETED` | Hoàn tất | emerald |
+| `CANCELLED` | Đã huỷ | neutral |
+| `REFUNDED` | Đã hoàn tiền | rose |
+
+**Không có thanh toán online:** khi có `unpaid > 0`, portal hiển thị thông báo "Vui lòng liên hệ trung tâm (`hotlinesInline()`) để được hướng dẫn." — phụ huynh **không thể** thanh toán trực tiếp trong hệ thống. Không có nút "Thanh toán ngay", không có cổng payment trong code portal.
+
+### 2.3 `getParentConfirmedPayments` — biên lai đã xác nhận
+
+Rule AC1 (R7-04): phụ huynh **chỉ thấy khoản đã được kế toán xác nhận** (`accountantStatus = "CONFIRMED"`). Khoản Sale mới ghi nhận (`PENDING`) không hiện ra.
+
+```ts
+// lib/portal/billing.ts
+export async function getParentConfirmedPayments(
+  client: typeof db,
+  parentUserIdOrStudentIds: string | string[],
+): Promise<ConfirmedPaymentRow[]> {
+  const childIds = await resolveChildIds(client, parentUserIdOrStudentIds);
+  if (childIds.length === 0) return [];
+
+  const payments = await client.payment.findMany({
+    where: {
+      accountantStatus: "CONFIRMED",          // AC1: chỉ confirmed
+      deletedAt: null,                         // FIX-C3: soft-delete filter
+      enrollment: {
+        studentId: { in: childIds },           // ownership
+        deletedAt: null,
+      },
+    },
+    select: {
+      id: true, orderId: true, amount: true,
+      method: true, paidDate: true, confirmedAt: true,
+      enrollmentId: true,
+      order: { select: { code: true } },
+      enrollment: { select: { student: { select: { name: true } } } },
+      receipts: {
+        where: { status: "ACTIVE", deletedAt: null },
+        select: { code: true },
+        orderBy: { issuedAt: "desc" },
+        take: 1,   // biên lai mới nhất
+      },
+    },
+    orderBy: { paidDate: "desc" },
+    take: 200,
+  });
+  ...
+}
+```
+
+**Biên lai (`Receipt`)**: sinh khi kế toán `CONFIRMED` Payment — mã dạng `RCP-{CENTER}-{YY}-{SEQ}`. Portal lấy biên lai `status = "ACTIVE"` gần nhất của mỗi Payment.
+
+**Ghi chú scopedDb**: comment trong code (`lib/portal/billing.ts`) ghi rõ: "Dùng db trần — ràng buộc theo `childIds` là cổng sở hữu; PARENT actor không có center-role nên KHÔNG center-scope (scopedDb sẽ lọc rỗng)." Cách ly dữ liệu được thực hiện qua `childIds` chứ không phải center-scope.
+
+### 2.4 Kiến trúc Order → Payment → Receipt
+
+```mermaid
+graph LR
+    Enrollment -->|FK studentId| Student
+    Order -->|studentId| Student
+    Order -->|totalAmount, status| Portal_UI["Portal hiển thị\n(getParentOrders)"]
+
+    Order -->|1:N| Payment
+    Payment -->|accountantStatus=CONFIRMED| Receipt
+    Receipt -->|status=ACTIVE| Portal_Billing["Portal biên lai\n(getParentConfirmedPayments)"]
+
+    Payment -->|saleStatus| Sale_Staff["Sale ghi nhận\n(PENDING - ẩn với PH)"]
+    Payment -->|accountantStatus=CONFIRMED| KeToan["Kế toán xác nhận\n→ PH mới thấy"]
+```
+
+---
+
+## 3. Flow billing end-to-end
+
+```mermaid
+flowchart TD
+    A[Enrollment STUDYING] --> B[Admin tạo Order\nstatus=PENDING_PAYMENT]
+    B --> C[Sale ghi Payment\nsaleStatus=RECORDED\naccountantStatus=PENDING]
+    C --> D{Kế toán xác nhận?}
+    D -- Từ chối --> E[REJECTED\nẩn với PH]
+    D -- Xác nhận --> F[accountantStatus=CONFIRMED]
+    F --> G[Sinh Receipt\nRCP-CSx-YY-SEQ]
+    G --> H[Portal PH thấy\ngetParentConfirmedPayments]
+    B --> I[Portal PH thấy Order\ngetParentOrders]
+    I --> J{status=PENDING_PAYMENT?}
+    J -- Có --> K[Cảnh báo unpaid\nliên hệ trung tâm]
+    J -- Không --> L[Hiển thị trạng thái\nthường]
+```
+
+---
+
+## 4. Ownership & bảo mật
+
+| Điểm kiểm soát | Cơ chế |
+|---|---|
+| Đăng nhập | `session.user.role === "PARENT"` (Auth.js) |
+| Chọn con | Cookie `portal_active_site` ký HMAC — so khớp `Student.parentUserId` |
+| Dữ liệu lịch học | `classIds` từ `Enrollment.studentId = activeStudent.id` |
+| Dữ liệu học phí | `childIds` từ `Student.parentUserId = parentUserId` (tất cả con) |
+| Biên lai | `Payment.enrollment.studentId ∈ childIds` + `accountantStatus=CONFIRMED` |
+| Soft-delete | Mọi query có `deletedAt: null` (FIX-C3) |
+| Không lộ studentId trên URL | Portal routing không có `[studentId]` trong path; chuyển con qua cookie |
+
+Phụ huynh **chỉ đọc** — không có Server Action nào trong `hoc-phi/` hay `lich/` thực hiện mutation dữ liệu tài chính.
+
+---
+
+## 5. Cross-links
+
+- [Tài chính Admin](/sis-finance/tai-chinh/) — ghi nhận Order/Payment/Receipt phía admin
+- [Chương trình & buổi học](/lms/chuong-trinh-buoi-hoc/) — ClassSession, Lesson, Curriculum
+- [Bảo mật truy cập Portal](/portal/tong-quan/) — ownership `assertOwnsStudent`, HMAC cookie, role PARENT

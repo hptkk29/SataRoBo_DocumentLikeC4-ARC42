@@ -1,0 +1,46 @@
+---
+title: Luồng học end-to-end
+description: Hành trình một học viên đi qua các subsystem LMS — từ xếp lớp đến chứng chỉ.
+sidebar:
+  order: 2
+---
+
+Trang này ghép các subsystem thành **một hành trình**. Mỗi bước trỏ tới trang đào sâu engine tương ứng.
+
+## Hành trình học viên (data flow)
+
+```mermaid
+flowchart TD
+    Enroll([Enrollment STUDYING]) --> Cur[Chương trình: pin curriculumId + version]
+    Cur --> Gen[session-gen: sinh buổi theo weekdays, bỏ holiday]
+    Gen --> Teach[Buổi học diễn ra]
+    Teach --> Att[Điểm danh PRESENT/LATE/ABSENT/EXCUSED]
+    Att -->|ABSENT → NEEDS_MAKEUP| Makeup[MakeupNeed → gợi ý buổi bù liên CS]
+    Teach -->|session.taught event| HW[Giao bài tập về nhà]
+    HW --> Grade[Chấm rubric robotics 6 tiêu chí → GRADED]
+    Att --> RC[Học bạ: chuyên cần + bài tập + đánh giá]
+    Grade --> RC
+    Eval[Đánh giá năng lực] --> RC
+    Scorm[SCORM: ScormAttempt điểm/hoàn thành] --> Prog
+    RC -->|đủ tiêu chí, admin xác nhận| Done[completeCourse → CERT-YYMMDD-XXXX]
+    Done --> Cert[Chứng chỉ + Transcript PDF]
+    Att --> Prog[Tiến độ 3 trục: chuyên cần · bài học · bài tập]
+    Done --> Prog
+    Prog --> Portal([Portal phụ huynh])
+    RC -->|publishedSnapshot| Portal
+```
+
+## Diễn giải theo bước (trỏ tới engine)
+
+1. **Xếp lớp & sinh buổi** — enrollment vào lớp; [`session-gen`](/lms/chuong-trinh-buoi-hoc/) duyệt ngày theo `weekdays[]`, bỏ `holidays`, **pin `curriculumId + curriculumVersion`** ngay lúc tạo lớp.
+2. **Dạy & điểm danh** — hoàn thành buổi (`completeSession`) trong transaction + phát event `session.taught`; [điểm danh](/lms/diem-danh-hoc-bu/) upsert idempotent `(sessionId, studentId)`.
+3. **Học bù** — `ABSENT` (không phép) → `MakeupNeed`; [gợi ý buổi bù](/lms/diem-danh-hoc-bu/) lọc 6 tiêu chí, **xem chéo cơ sở**; `scheduleMakeup` re-check sức chứa trong transaction.
+4. **Bài tập** — event `session.taught` → [handler giao bài](/lms/bai-tap-ky-nang/) (idempotent, loại HV `PAUSED`); giáo viên chấm [rubric 6 tiêu chí](/lms/bai-tap-ky-nang/) → scale thang 10.
+5. **Đánh giá & Học bạ** — [vòng đánh giá](/lms/danh-gia-hoc-ba/) (flag `eval`); [học bạ](/lms/danh-gia-hoc-ba/) tổng hợp chuyên cần + điểm bài tập (chỉ `GRADED`) + đánh giá; state machine `DRAFT → PENDING_REVIEW → PUBLISHED`.
+6. **SCORM** (tùy chọn) — [bài SCORM](/lms/scorm/) ghi `ScormAttempt` qua runtime API (flag `scorm`), fail-open.
+7. **Hoàn thành & Chứng chỉ** — [`completeCourse`](/lms/hoan-thanh-tien-do/) (admin/giáo viên quyết định) sinh mã `CERT-YYMMDD-XXXX` + chứng chỉ/transcript PDF + email phụ huynh.
+8. **Tiến độ & Portal** — [tiến độ 3 trục](/lms/hoan-thanh-tien-do/) + `publishedSnapshot` học bạ hiển thị ở [Portal phụ huynh](/portal/tong-quan/) (chống IDOR theo `enrollment.studentId`).
+
+:::note[Atomic vs Event]
+Bước "chốt" (điểm danh, lên lịch bù, hoàn thành buổi) chạy **trong transaction**. Bước "lan tỏa" (giao bài, ingest SCORM, thông báo) đi qua **DomainEvent** với handler idempotent.
+:::

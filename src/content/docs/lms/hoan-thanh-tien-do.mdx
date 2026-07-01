@@ -1,0 +1,582 @@
+---
+title: "LMS chi tiết — Hoàn thành, Chứng chỉ & Tiến độ"
+description: Tiêu chí hoàn thành khoá, sinh chứng chỉ PDF, tổng hợp tiến độ học viên, và báo cáo đào tạo — đọc thẳng từ code.
+sidebar:
+  order: 8
+---
+
+> Đào sâu subsystem **Hoàn thành, Chứng chỉ & Tiến độ** — logic hoàn thành khoá (`lib/completion/service.ts`), sinh PDF chứng chỉ/học bạ/báo cáo tiến độ (`lib/pdf/`), tổng hợp tiến độ thực tế (`lib/progress.ts`), và các báo cáo đào tạo tổng hợp (`lib/reports/`). Mọi mô tả lấy trực tiếp từ code.
+
+## Vị trí code
+
+| File | Vai trò |
+|---|---|
+| `lib/completion/service.ts` | Hoàn thành khoá — upsert `CourseCompletion`, sinh mã chứng chỉ, tạo `StudentCareTask`, gửi email chúc mừng |
+| `lib/pdf/certificate.tsx` | Sinh PDF chứng chỉ hoàn thành (A4 ngang) |
+| `lib/pdf/transcript.tsx` | Sinh PDF học bạ học viên (A4 dọc) |
+| `lib/pdf/progress-report.tsx` | Sinh PDF báo cáo tiến độ học tập (A4 dọc) |
+| `lib/progress.ts` | Tổng hợp tiến độ theo cặp `(studentId, classId)` và theo lớp |
+| `lib/email/progress-report.ts` | Gửi email báo cáo tiến độ cho phụ huynh |
+| `lib/reports/dao-tao.ts` | Tổng hợp báo cáo chuyên cần/bài tập/bài học — pure functions |
+| `lib/reports/lms-extra.ts` | Báo cáo giáo viên, cohort, churn, doanh thu — pure functions |
+| `lib/reports/lms-extra-queries.ts` | Truy vấn DB và tổng hợp toàn bộ báo cáo LMS mở rộng |
+| `prisma/schema.prisma` | `CourseCompletion`, `Enrollment`, `ClassSession`, `Attendance`, `ExamAttempt`, `AssignmentSubmission`, `ProgressReportLog` |
+
+---
+
+## 1. Tiêu chí hoàn thành khoá (`lib/completion/service.ts`)
+
+### 1.1 Mô hình dữ liệu — `CourseCompletion`
+
+```prisma
+model CourseCompletion {
+  id              String   @id
+  studentId       String
+  courseId        String
+  classId         String?
+  completedAt     DateTime @default(now())
+  finalAssessment String?  // text nhận xét cuối khoá
+  finalGrade      String?  // xếp loại: "Xuất sắc", "Giỏi", ...
+  certificateCode String   @unique  // "CERT-YYMMDD-XXXX"
+  nextCourseId    String?  // khoá tiếp theo gợi ý
+  createdById     String?
+  @@unique([studentId, courseId])
+}
+```
+
+Constraint `@@unique([studentId, courseId])` đảm bảo mỗi học viên chỉ có **1 bản ghi hoàn thành** trên mỗi khoá học — upsert idempotent.
+
+### 1.2 Sinh mã chứng chỉ — `genCertCode()`
+
+```ts
+function genCertCode(): string {
+  const d = new Date();
+  const yy = String(d.getFullYear()).slice(2);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const suffix = String(Date.now() % 1_000_000)
+    .toString(/* base-36 conversion */)
+    .slice(-4)
+    .toUpperCase()
+    .padStart(4, "X");
+  return `CERT-${yy}${mm}${dd}-${suffix}`;
+}
+```
+
+Ví dụ: `CERT-260618-AB3F`. Mã được lưu vào `CourseCompletion.certificateCode` (unique) ngay khi tạo.
+
+### 1.3 Gợi ý khoá tiếp theo — `suggestNextCourse(courseId)`
+
+Ưu tiên theo thứ tự:
+
+1. **Prerequisite map**: tìm `CoursePrerequisite` có `requiredCourseId = courseId` → trả về `courseId` tiếp theo.
+2. **Slug increment**: slug regex `^(.*?)(\d+)$` → tăng số cuối → tìm khoá có slug `prefix + (N+1)`.
+3. **Category + displayOrder**: tìm khoá cùng `category`, `displayOrder > current`, nhỏ nhất.
+
+### 1.4 Luồng hoàn thành — `completeCourse(params)`
+
+```ts
+export async function completeCourse(params: {
+  studentId: string;
+  courseId: string;
+  classId?: string;
+  finalAssessment?: string;
+  finalGrade?: string;
+  createdById?: string;
+}): Promise<{ ok: boolean; completionId?: string; certificateCode?: string; error?: string }>
+```
+
+```mermaid
+flowchart TD
+    A[Gọi completeCourse] --> B[Fetch student + course từ DB]
+    B --> C[suggestNextCourse]
+    C --> D{Đã có completion?}
+    D -- Chưa --> E[db.courseCompletion.create\nmã CERT-... mới + nextCourseId]
+    D -- Rồi --> F[db.courseCompletion.update\nfinalAssessment / finalGrade / nextCourseId]
+    E --> G[Tạo StudentCareTask\ndue +3 ngày → SALES_CSM cùng center]
+    F --> G
+    G --> H[enqueueEmail\nCOURSE_COMPLETION → PH]
+    H --> I[Return ok + completionId + certificateCode]
+```
+
+**Side effects (non-throwing, `.catch(() => {})`):**
+
+- **`StudentCareTask`**: deadline = `now + 3 ngày`, gán cho `SALES_CSM` đầu tiên đang `ACTIVE` trong cùng center — để chăm sóc tái đăng ký.
+- **Email**: enqueue email chủ đề `"Chúc mừng bé {name} hoàn thành khoá {course}"` gửi tới `parentUser.email`. Context: `{ type: "COURSE_COMPLETION", id: completion.id }`.
+
+> **Lưu ý:** `completeCourse` **không tự kiểm tra tiêu chí đầu vào** (chuyên cần, điểm) — đây là quyết định nghiệp vụ của giáo viên/admin gọi action. Hàm chỉ upsert bản ghi hoàn thành và kích hoạt side effects.
+
+---
+
+## 2. Sinh PDF chứng chỉ & học bạ
+
+### 2.1 Chứng chỉ hoàn thành — `lib/pdf/certificate.tsx`
+
+**Component**: `CertificatePdf({ d: CertificateData })` dùng `@react-pdf/renderer`.
+
+**Dữ liệu đầu vào `CertificateData`:**
+
+```ts
+type CertificateData = {
+  studentName: string;
+  studentCode: string | null;
+  courseName: string;
+  certificateCode: string;     // "CERT-YYMMDD-XXXX"
+  completedAt: string;         // đã format ngày
+  finalGrade: string | null;   // optional xếp loại
+};
+```
+
+**Bố cục PDF (A4 ngang, padding 50):**
+
+| Lớp | Nội dung | Style |
+|---|---|---|
+| Viền ngoài | 3px solid `#F97316`, borderRadius 8 | Container toàn trang |
+| Brand | `SATA ROBO` | fontSize 22 bold, màu `#7C3AED` |
+| Tiêu đề | `CHỨNG NHẬN HOÀN THÀNH KHOÁ HỌC` | fontSize 28 bold |
+| Sub | `Chứng nhận học viên đã hoàn thành chương trình` | fontSize 12, `#666` |
+| Tên HV | `d.studentName` | fontSize 26 bold, màu `#F97316` |
+| Mã HV | `d.studentCode` (nếu có) | |
+| Khoá học | `đã hoàn thành khoá học` + bold `d.courseName` | fontSize 16 |
+| Xếp loại | `Xếp loại: {d.finalGrade}` (nếu có) | |
+| Footer | Mã chứng chỉ \| Ngày cấp | fontSize 10, `#888` |
+
+Font: `NotoSans Regular + Bold` từ `public/fonts/`.
+
+### 2.2 Học bạ học viên — `lib/pdf/transcript.tsx`
+
+**Component**: `TranscriptPdf({ t: StudentTranscript })`.
+
+**Nguồn dữ liệu `StudentTranscript`** (từ `@/lib/transcript/service`):
+
+```ts
+type StudentTranscript = {
+  student: {
+    name: string;
+    studentCode?: string;
+    currentGrade?: number;
+    school?: string;
+  };
+  summary: {
+    totalClasses: number;
+    completedCourses: number;
+    overallAttendanceRate: number;       // %
+    overallAverageScore: number | null;  // 0–10
+  };
+  classes: Array<{
+    classId: string;
+    className: string;
+    courseName: string;
+    totalSessions: number;
+    attendedSessions: number;
+    attendanceRate: number;             // %
+    averageScore: number | null;        // 0–10
+    status: string;
+  }>;
+  completions: Array<{
+    courseName: string;
+    completedAt: Date;
+    finalGrade: string | null;
+    certificateCode: string;
+  }>;
+  skills: Array<{
+    skill: string;
+    level: string;
+    assessedAt: Date;
+  }>;
+};
+```
+
+**Bố cục PDF (A4 dọc, padding 36):**
+
+1. **Header**: brand `SATA ROBO` (tím `#7C3AED`) + tiêu đề `HỌC BẠ HỌC VIÊN`.
+2. **Meta**: `name · Mã: studentCode · Lớp: currentGrade · Trường: school`.
+3. **Summary box** — 4 chỉ số: `totalClasses`, `completedCourses`, `overallAttendanceRate%`, `overallAverageScore ?? "—"`.
+4. **Bảng "Quá trình học theo lớp"** — 5 cột (30/22/16/16/16%):
+   - Chuyên cần: `attendedSessions/totalSessions (attendanceRate%)` hoặc `"Chưa diễn ra"` khi `totalSessions = 0`.
+   - Điểm TB: `averageScore ?? "—"`.
+5. **Khoá đã hoàn thành** (nếu có): courseName, completedAt (`.toISOString().slice(0,10)`), finalGrade??`"—"`, certificateCode.
+6. **Đánh giá năng lực** (nếu có): skill, level, assessedAt.
+
+---
+
+## 3. Tổng hợp tiến độ học viên (`lib/progress.ts`)
+
+### 3.1 Cấu trúc `StudentProgress`
+
+```ts
+interface StudentProgress {
+  studentId: string;
+  classId: string;
+  // Chuyên cần
+  totalSessions: number;        // ClassSession đã qua (date <= now)
+  attendedSessions: number;     // PRESENT | LATE | makeupStatus=MADE_UP
+  attendanceRate: number;       // % làm tròn
+  // Bài học
+  totalLessons: number;         // Curriculum isActive, version cao nhất
+  coveredLessons: number;       // lessonId distinct từ sessions đã qua
+  lessonCoverageRate: number;   // %
+  // Bài tập
+  totalAssignments: number;     // AssignmentSubmission của studentId
+  submittedAssignments: number; // status IN [SUBMITTED, LATE, GRADED]
+  gradedAssignments: number;    // status=GRADED && score != null
+  averageScore: number | null;  // 0–10, làm tròn 1 chữ số
+  submissionRate: number;       // %
+  // Thi cử
+  examAttempts: number;         // AttemptStatus IN [SUBMITTED, GRADED, REVIEWED]
+  passedExams: number;          // passed === true
+}
+```
+
+### 3.2 Công thức tính
+
+```mermaid
+flowchart LR
+    subgraph Chuyên cần
+        S1[ClassSession\ndate ≤ now] --> S2{status?}
+        S2 -- PRESENT / LATE --> S3[attended++]
+        S2 -- makeupStatus=MADE_UP --> S3
+        S3 --> S4[attendanceRate =\nround attended/total × 100]
+    end
+    subgraph Bài tập
+        A1[AssignmentSubmission\nby studentId+classId] --> A2{status?}
+        A2 -- SUBMITTED\nLATE\nGRADED --> A3[submitted++]
+        A2 -- GRADED + score != null --> A4[graded++ → sum score/totalPoints×10]
+        A4 --> A5[averageScore =\nround sum/count × 10 / 10]
+    end
+    subgraph Thi
+        E1[ExamAttempt\nstatus IN SUBMITTED\nGRADED\nREVIEWED] --> E2{passed?}
+        E2 -- true --> E3[passedExams++]
+    end
+```
+
+**Công thức `averageScore`:**
+
+```ts
+const avg = examScoreSum / gradedCount;
+averageScore = Math.round(avg * 10) / 10;
+// Trong đó mỗi bài: score/totalPoints * 10 (thang 10)
+```
+
+### 3.3 `getStudentProgress(studentId, classId)`
+
+Truy vấn:
+- **Sessions**: `ClassSession` có `classId` + `date <= now` — không lọc `status` (buổi đã qua = đã diễn ra).
+- **Curriculum**: lấy version cao nhất (`orderBy: { version: "desc" }`), đếm `lessons` qua `_count`. Covered = distinct `lessonId` từ sessions đã có `lessonId`.
+- **Assignments**: `AssignmentSubmission` join `assignment.classId`.
+- **Exams**: `ExamAttempt` join `exam.classId`.
+
+### 3.4 `getClassProgress(classId, includeParentContact?)`
+
+Trả về mảng `ClassStudentProgress[]` — một dòng cho mỗi học viên trong lớp.
+
+- Lọc enrollment: `status IN ["CONFIRMED", "STUDYING", "ACTIVE"]` và `deletedAt: null` (`ACTIVE_ENROLLMENT_STATUSES`).
+- `parentPhone` bị mask thành `null` khi `includeParentContact = false` (mặc định).
+
+### 3.5 `getClassGradebook(classId)`
+
+Trả về `ClassGradebook` — ma trận điểm học viên × bài thi/bài tập.
+
+- Cột exam: id dạng `"exam:{examId}"` — chỉ lấy status `["PUBLISHED", "CLOSED"]` (`GIVEN_EXAM_STATUSES`).
+- Cột assignment: id dạng `"assignment:{assignmentId}"` — status `["PUBLISHED", "CLOSED"]` (`GIVEN_ASSIGNMENT_STATUSES`).
+- Cell thiếu: exam → `{ score: null, status: "—", passed: null }`; assignment → `{ status: "NOT_SUBMITTED" }`.
+
+---
+
+## 4. PDF báo cáo tiến độ (`lib/pdf/progress-report.tsx`)
+
+### 4.1 Dữ liệu đầu vào
+
+```ts
+interface ProgressReportData {
+  generatedAt: Date;
+  student: {
+    name: string;
+    studentCode: string | null;
+    dateOfBirth: Date | null;
+    currentGrade: number | null;
+    school: string | null;
+    parentName: string;
+    parentPhone: string;
+  };
+  class: {
+    name: string;
+    classCode: string | null;
+    courseName: string;
+    centerName: string;
+    teacherName: string | null;
+    schedule: string;           // chuỗi lịch học
+    startDate: Date | null;
+  };
+  progress: {
+    totalSessions: number;
+    attendedSessions: number;
+    attendanceRate: number;       // %
+    totalLessons: number;
+    coveredLessons: number;
+    lessonCoverageRate: number;   // %
+    totalAssignments: number;
+    submittedAssignments: number;
+    averageScore: number | null;  // 0–10
+  };
+  recentAssignments: Array<{
+    title: string;
+    submittedAt: Date | null;
+    status: string;
+    score: number | null;
+    totalPoints: number;
+  }>;   // tối đa 8 bài
+  recentExams: Array<{
+    title: string;
+    submittedAt: Date | null;
+    totalScore: number | null;
+    passed: boolean | null;
+  }>;   // tối đa 5 đề
+}
+```
+
+**Nhãn trạng thái bài tập (`ASSIGN_STATUS_LABEL`):**
+
+```ts
+const ASSIGN_STATUS_LABEL = {
+  NOT_SUBMITTED: "Chưa nộp",
+  SUBMITTED:     "Đã nộp",
+  LATE:          "Nộp muộn",
+  GRADED:        "Đã chấm",
+};
+```
+
+### 4.2 Bố cục PDF (A4 dọc, padding 40)
+
+| Section | Nội dung |
+|---|---|
+| Header | Brand SATA ROBO + hotline + tiêu đề `BÁO CÁO TIẾN ĐỘ HỌC TẬP` + ngày tạo |
+| 1. Thông tin học viên | name, studentCode, dateOfBirth, currentGrade, school, parentName, parentPhone |
+| 2. Thông tin lớp học | className, classCode, courseName, centerName, teacherName, schedule, startDate |
+| 3. Chỉ số tổng quan | 4 metric cards: Điểm danh %, Bài học %, Bài tập (submitted/total), Điểm TB /10 |
+| 4. Bài tập gần đây | Tối đa 8 hàng: title, submittedAt, score/totalPoints hoặc nhãn trạng thái |
+| 5. Đề thi gần đây | Tối đa 5 hàng: title, submittedAt, totalScore + `(Đạt)` / `(Chưa đạt)` |
+| Footer cố định | `Sata Robo — Công ty Cổ phần Công nghệ Giáo dục · satarobo.vn · Hotline ...` |
+
+---
+
+## 5. Email báo cáo tiến độ (`lib/email/progress-report.ts`)
+
+### 5.1 Hàm gửi — `sendProgressReportEmail(params)`
+
+```ts
+const PROGRESS_REPORT_TEMPLATE_CODE = "PROGRESS_REPORT_VI";
+
+interface ProgressReportEmailParams {
+  studentId: string;
+  parentEmail: string;
+  parentName: string;
+  studentName: string;
+  className: string;
+  attendanceRate: number;
+  attendedSessions: number;
+  totalSessions: number;
+  coveredLessons: number;
+  totalLessons: number;
+  submittedAssignments: number;
+  totalAssignments: number;
+  averageScore: number | null;   // → "X/10" hoặc "Chưa có"
+  passedExams: number;
+  examAttempts: number;
+  actor: { userId: string | null; name: string };
+}
+```
+
+**Luồng:**
+
+```mermaid
+flowchart LR
+    A[sendProgressReportEmail] --> B[Tìm EmailTemplate\ncode=PROGRESS_REPORT_VI]
+    B --> C{isActive?}
+    C -- Không --> D[return false]
+    C -- Có --> E[Điền template vars\nparent_name, student_name,\nattendance_rate, average_score...]
+    E --> F[sendEmail\ncontextType=Student\ntriggerType=USER_ACTION]
+    F --> G[return true / false]
+```
+
+**Template variables** được điền:
+
+| Biến | Nguồn |
+|---|---|
+| `parent_name` | `params.parentName` |
+| `student_name` | `params.studentName` |
+| `class_name` | `params.className` |
+| `attendance_rate` | `params.attendanceRate` |
+| `attended_sessions` / `total_sessions` | Điểm danh thực tế |
+| `covered_lessons` / `total_lessons` | Tiến độ bài học |
+| `submitted_assignments` / `total_assignments` | Nộp bài |
+| `average_score` | `"X/10"` hoặc `"Chưa có"` |
+| `passed_exams` / `exam_attempts` | Kết quả thi |
+| `report_date` | `new Date()` |
+
+Hàm fire-and-forget — bắt tất cả lỗi, trả về `false` thay vì throw.
+
+### 5.2 Log gửi — `ProgressReportLog`
+
+```prisma
+model ProgressReportLog {
+  id            String    @id
+  studentId     String
+  classId       String?
+  generatedById String?
+  generatedAt   DateTime
+  sentToEmail   String?
+  sentAt        DateTime?
+  reportTitle   String
+  metadata      Json?
+}
+```
+
+---
+
+## 6. Báo cáo đào tạo tổng hợp
+
+### 6.1 Báo cáo chuyên cần/bài tập — `lib/reports/dao-tao.ts`
+
+Pure functions, không truy vấn DB.
+
+**Input:**
+
+```ts
+type TrainingReportInput = {
+  classes:     ClassRecord[];      // { id, name, classCode }
+  attendances: AttendanceRecord[]; // { classId, status, makeupStatus, sessionStatus }
+  homework:    HomeworkRecord[];   // { classId, status: HomeworkAssignmentStatusValue }
+  lessons:     LessonRecord[];     // { id, title, hasExam }
+};
+```
+
+**Output `TrainingReport`:**
+
+```ts
+type TrainingReport = {
+  totalClasses: number;
+  perClass: ClassAttendanceRow[];       // chi tiết từng lớp
+  overallAttendanceRate: number;        // %
+  homeworkTotal: number;
+  homeworkCompleted: number;            // SUBMITTED | GRADED
+  homeworkCompletionRate: number;       // %
+  lessonsTotal: number;
+  lessonsMissingExam: number;           // lesson.hasExam === false
+  makeupMadeUp: number;                 // toàn hệ thống
+  makeupNeeded: number;                 // toàn hệ thống
+};
+```
+
+**Quy tắc tính chuyên cần:**
+
+```ts
+const PRESENT_SET  = new Set(["PRESENT", "LATE"]);
+const ABSENT_SET   = new Set(["ABSENT", "EXCUSED", "ABSENT_EXCUSED", "ABSENT_UNEXCUSED"]);
+const HOMEWORK_DONE = new Set(["SUBMITTED", "GRADED"]);
+
+// Buổi CANCELLED → không tính vào counted, attended, absent
+// Buổi MADE_UP   → counted++, madeUp++, attended++ (không check PRESENT/ABSENT)
+// Buổi absent + makeupStatus=NEEDS_MAKEUP → needMakeup++; còn lại → absent++
+```
+
+Công thức:
+
+```ts
+const round1 = (n: number) => Math.round(n * 10) / 10;
+const pct    = (num: number, den: number) => den <= 0 ? 0 : round1((num / den) * 100);
+
+attendanceRate = pct(attended, counted);
+homeworkCompletionRate = pct(homeworkCompleted, homeworkTotal);
+lessonsMissingExam = lessons.filter(l => !l.hasExam).length;
+```
+
+### 6.2 Báo cáo LMS mở rộng — `lib/reports/lms-extra.ts`
+
+Pure functions, 4 nhóm:
+
+**A. Hiệu suất giáo viên — `computeTeacherPerformance(rows)`**
+
+Input: `TeacherClassStat { teacherId, teacherName, classId, sessionsCompleted, attendancePresent, attendanceTotal, examScoreSum, examScoreCount, studentCount }`.
+
+Output: `TeacherPerfRow { teacherId, teacherName, classes, sessionsCompleted, students, attendanceRate, avgExamScore }` — sắp xếp `sessionsCompleted` giảm dần.
+
+**B. Tiến độ cohort — `computeCohortProgress(rows)`**
+
+```ts
+const COHORT_ACTIVE = new Set(["CONFIRMED", "STUDYING", "ACTIVE", "PAUSED"]);
+
+avgProgress = sum(sessionsCompleted / sessionsTotal * 100) / count;
+activeRate  = count(COHORT_ACTIVE) / total * 100;
+```
+
+Sắp xếp theo `cohort` (chuỗi `"YYYY-MM"`) tăng dần.
+
+**C. Churn — `computeChurn(rows)`**
+
+```ts
+const CHURNED = new Set(["WITHDREW", "CANCELLED"]);
+
+// active = không CHURNED và không COMPLETED
+churnRate = round1(churned / total * 100);
+```
+
+**D. Doanh thu vs mục tiêu — `computeRevenueVsTarget(actuals, targets)`**
+
+```ts
+attainment = target > 0 ? round1(revenue / target * 100) : 0;
+gap        = revenue - target;  // âm = thiếu hụt
+```
+
+Lấy union các period từ cả 2 mảng, sắp xếp tăng dần.
+
+### 6.3 Truy vấn tổng hợp — `lib/reports/lms-extra-queries.ts`
+
+**Phân quyền center:**
+
+```ts
+function centerWhere(actor) {
+  if (actor.isSuperAdmin || actor.isHoLevel) return undefined; // toàn hệ thống
+  return { in: actor.visibleCenterIds };
+}
+```
+
+**`getLmsReports(actor)`** — truy vấn song song (giới hạn `take`):
+
+| Nguồn | Giới hạn | Mục đích |
+|---|---|---|
+| `db.class.findMany` | — | Danh sách lớp theo center |
+| `db.classSession.groupBy` | — | `sessionsCompleted` theo `(classId, status)` |
+| `db.attendance.findMany` | `take: 5000` | Tính `attendanceRate` giáo viên |
+| `db.examAttempt.findMany` | `take: 5000` | `avgExamScore` giáo viên (normalize /10) |
+| `db.enrollment.findMany` | `take: 10000` | Cohort (`startMonth = monthKeyVN(createdAt)`) + churn |
+| `db.payment.findMany` | `take: 20000` | Doanh thu thực tế (`accountantStatus=CONFIRMED`) |
+
+**Normalize điểm thi sang thang 10:**
+
+```ts
+const normalized = (totalScore / (totalPoints || 10)) * 10;
+```
+
+---
+
+## 7. Enum & trạng thái liên quan
+
+| Enum | Giá trị |
+|---|---|
+| `AttendanceStatus` | `PRESENT`, `ABSENT`, `LATE`, `EXCUSED`, `ABSENT_EXCUSED`, `ABSENT_UNEXCUSED` |
+| `MakeupStatus` | `NONE`, `NEEDS_MAKEUP`, `MADE_UP` |
+| `SessionStatus` | `SCHEDULED`, `IN_PROGRESS`, `COMPLETED`, `CANCELLED` |
+| `EnrollmentStatus` | `PENDING`, `CONFIRMED`, `STUDYING`, `PAUSED`, `COMPLETED`, `WITHDREW`, `TRANSFERRED`, `ACTIVE`, `CANCELLED` |
+| `AttemptStatus` | `IN_PROGRESS`, `SUBMITTED`, `GRADED`, `REVIEWED` |
+| `SubmissionStatus` | `NOT_SUBMITTED`, `SUBMITTED`, `LATE`, `GRADED` |
+
+**`ACTIVE_ENROLLMENT_STATUSES`** (dùng trong `getClassProgress`): `["CONFIRMED", "STUDYING", "ACTIVE"]`.
+
+---
+
+## 8. Cross-links
+
+- [`/admin/bao-cao/`](/admin/bao-cao/) — Dashboard báo cáo tổng hợp (dùng `getLmsReports`)
+- [`/admin/hoc-vien/`](/admin/hoc-vien/) — Quản lý học viên, xem tiến độ từng lớp
+- [`/lms/danh-gia-hoc-ba/`](/lms/danh-gia-hoc-ba/) — Xuất học bạ (`TranscriptPdf`) và báo cáo tiến độ (`ProgressReportPdf`) cho phụ huynh

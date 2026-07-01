@@ -1,0 +1,288 @@
+---
+title: "SIS chi tiết — Học viên & Sinh mã"
+description: Data model Student, engine sinh mã định danh (codegen), Counter atomic, và StudentConsent — đọc thẳng từ schema.prisma + lib/codegen.ts.
+sidebar:
+  order: 2
+---
+
+> Đào sâu **data model học viên** và **engine sinh mã** của SIS Sata Robo. Mọi tên field/enum/hàm lấy từ `prisma/schema.prisma` + `lib/codegen.ts`. Vòng đời bảo lưu/rút khoá xem tại [CMS Học viên (vòng đời)](/admin/hoc-vien/).
+
+## Vị trí code
+
+| Mục | File |
+|---|---|
+| Data model | `prisma/schema.prisma` — model `Student`, `Counter`, `StudentConsent` |
+| Engine sinh mã | `lib/codegen.ts` |
+| Server Actions | `app/(admin)/admin/students/_actions.ts` (gọi `genStudentCode` / `genStudentCodeV2`) |
+| Validators | `lib/validators/student.ts` |
+
+---
+
+## 1. Mô hình Student
+
+### 1.1 Sơ đồ quan hệ (ERD)
+
+```mermaid
+erDiagram
+    Student {
+        string id PK
+        string studentCode UK
+        string name
+        StudentStatus status
+        string parentUserId FK
+        string centerId FK
+        string preferredCenterId FK
+        datetime enrollmentDate
+        datetime deletedAt
+    }
+
+    User {
+        string id PK
+        string email
+        Role[] roles
+    }
+
+    Center {
+        string id PK
+        string name
+        string code
+    }
+
+    Enrollment {
+        string id PK
+        string studentId FK
+        string enrollmentCode UK
+        EnrollmentStatus status
+    }
+
+    StudentConsent {
+        string id PK
+        string studentId FK
+        ConsentType type
+        ConsentStatus status
+        datetime grantedAt
+        datetime revokedAt
+    }
+
+    Student }o--|| User : "parentUserId (tài khoản phụ huynh)"
+    Student }o--|| Center : "centerId (cơ sở hiện tại)"
+    Student }o--o| Center : "preferredCenterId (cơ sở ưa thích)"
+    Student ||--o{ Enrollment : "enrollments"
+    Student ||--o{ StudentConsent : "consents"
+```
+
+### 1.2 Các field quan trọng
+
+| Field | Kiểu | Ghi chú |
+|---|---|---|
+| `studentCode` | `String? @unique` | Mã định danh HV, sinh bởi codegen (xem §2). Nullable để hỗ trợ import batch trước khi sinh mã. |
+| `status` | `StudentStatus` | Enum 4 trạng thái: `ACTIVE` · `PAUSED` · `GRADUATED` · `INACTIVE`. |
+| `parentUserId` | `String?` | FK → `User` (role `PARENT`). 1 phụ huynh có thể liên kết nhiều con. Học sinh **không có account riêng**. |
+| `centerId` | `String?` | Cơ sở hiện tại (pre-D1, giữ compat). Target phase PR-D: dùng `orgUnitId`. |
+| `preferredCenterId` | `String?` | Cơ sở học viên muốn học (dùng cho xếp lớp, không phải quyền access). |
+| `orgUnitId` | `String?` | Chạy song song `centerId` (PR-A) — flip sang `scopedDb` ở phase PR-D. |
+| `deletedAt` | `DateTime?` | Soft delete — mọi query phải filter `deletedAt: null`. |
+| `enrollmentDate` | `DateTime? @db.Date` | Ngày nhập học đầu tiên tại Sata Robo. |
+
+**Quan hệ 1 phụ huynh — nhiều con** (`User @relation("ParentChildren")`): `onDelete: SetNull` — xoá tài khoản phụ huynh không xoá hồ sơ học viên.
+
+---
+
+## 2. Engine sinh mã học viên (genStudentCode)
+
+### 2.1 Hai thế hệ mã
+
+`lib/codegen.ts` cung cấp **2 generator** cho học viên, chạy song song trong quá trình chuyển đổi:
+
+| Generator | Pattern | Tránh trùng | Ví dụ |
+|---|---|---|---|
+| `genStudentCode` (v1) | `CCx.HV.YY.NNN` | Counter atomic (seq tăng dần) | `CS1.HV.26.001` |
+| `genStudentCodeV2` (v2, R7-05) | `CCx-YY-XXXXXX` | Random 6 ký tự + check unique | `CS1-26-AB3K9P` |
+
+`CCx` = code cơ sở đã sanitize (ví dụ `CS1`, `CS2`); `YY` = 2 chữ số cuối năm; `NNN` = seq 3 chữ số (v1); `XXXXXX` = thân ngẫu nhiên 6 ký tự (v2).
+
+### 2.2 genStudentCode (v1) — Counter atomic
+
+```ts
+/** CS1.HV.26.001 — học viên (seq 3 số). */
+export async function genStudentCode(centerCode: string, client: DbClient = db): Promise<string> {
+  const cc = sanitize(centerCode);   // "CS1" → "CS1" (bỏ ký tự đặc biệt, in hoa)
+  const y = yy();                    // new Date() → "26"
+  const seq = await nextSeq(`HV:${cc}:${y}`, client);
+  return `${cc}.HV.${y}.${pad(seq, 3)}`;
+}
+```
+
+Counter key được xây theo dạng `HV:<CENTER>:<YY>` (ví dụ `HV:CS1:26`) — **seq tự reset mỗi năm** khi tạo key mới.
+
+### 2.3 genStudentCodeV2 (v2, R7-05) — Random + retry
+
+Mã v2 thay dấu chấm bằng dấu gạch ngang, dùng charset **loại bỏ ký tự dễ nhầm** (`I`, `L`, `O`, `0`, `1`):
+
+```ts
+/** Charset bỏ ký tự dễ nhầm: I, L, O, 0, 1. */
+export const STUDENT_CODE_V2_CHARSET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+/** Sinh mã HV v2 duy nhất (retry khi đụng unique — C9). */
+export async function genStudentCodeV2(
+  centerCode: string,
+  client: DbClient = db,
+  opts?: { rand?: () => number; maxRetries?: number },
+): Promise<string> {
+  const rand = opts?.rand ?? Math.random;
+  const maxRetries = opts?.maxRetries ?? 10;
+  for (let i = 0; i < maxRetries; i++) {
+    const code = formatStudentCodeV2(centerCode, randomStudentCodeBody(rand));
+    const existing = await client.student.findUnique({
+      where: { studentCode: code },
+      select: { id: true },
+    });
+    if (!existing) return code;
+  }
+  throw new Error("Không sinh được mã học viên duy nhất sau nhiều lần thử");
+}
+```
+
+Tham số `rand` được inject để test (không phụ thuộc `Math.random`). Mặc định `maxRetries = 10` — không dùng Counter, tránh trùng bằng cách kiểm tra DB.
+
+### 2.4 Hàm tiện ích dùng chung
+
+```ts
+/** 2 chữ số cuối năm hiện tại, vd 2026 -> "26". */
+export function yy(date = new Date()): string {
+  return String(date.getFullYear() % 100).padStart(2, "0");
+}
+
+/** Sanitize: bỏ ký tự không phải chữ-số, in hoa ("SATA_3" → "SATA3"). */
+function sanitize(code: string): string {
+  return code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+```
+
+---
+
+## 3. Counter atomic
+
+### 3.1 Model Counter (schema)
+
+```
+model Counter {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  lastValue Int      @default(0)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+}
+```
+
+`lastValue` khởi đầu `0`; lần đầu upsert tạo row với `lastValue: 1` (trả về `1`); lần sau increment thêm `1`.
+
+### 3.2 nextSeq — Upsert atomic
+
+```ts
+/**
+ * Atomic increment + trả về seq tiếp theo cho `key`.
+ * Dùng upsert: nếu chưa có key thì tạo (lastValue=1), nếu có thì increment.
+ */
+export async function nextSeq(key: string, client: DbClient = db): Promise<number> {
+  const row = await client.counter.upsert({
+    where: { key },
+    create: { key, lastValue: 1 },
+    update: { lastValue: { increment: 1 } },
+    select: { lastValue: true },
+  });
+  return row.lastValue;
+}
+```
+
+Tính an toàn race-condition: Prisma `upsert` + Postgres `ON CONFLICT DO UPDATE` đảm bảo mỗi lần gọi trả về giá trị tăng duy nhất, kể cả nhiều request song song. Khi chạy trong `db.$transaction`, truyền `client` (TransactionClient) vào để seq nằm trong cùng transaction.
+
+### 3.3 Quy tắc đặt key
+
+| Loại mã | Key Counter |
+|---|---|
+| Học viên v1 | `HV:<CENTER>:<YY>` — ví dụ `HV:CS1:26` |
+| Nhân viên | `NV:<CENTER>:<YY>` |
+| Nhóm lớp cố định | `LOP:<CENTER>:<YY>` |
+| Lớp học theo khoá | `CLS:<CENTER>:<COURSE>:<YY>` |
+| Lead | `LD:<CENTER>:<YY>` |
+| Invoice | `INV:<CENTER>:<YY>` |
+| Payment | `PAY:<CENTER>:<YY>` |
+| Enrollment | `ENR:<CENTER>:<YY>` |
+| Transfer | `TRF:<CENTER>:<YY>` |
+| Yêu cầu phụ huynh | `REQ:<CENTER>:<YY>` |
+
+Seq **reset mỗi năm** vì `YY` nằm trong key — sang năm mới key `HV:CS1:27` bắt đầu từ `001`.
+
+---
+
+## 4. Các mã khác trong codegen
+
+`lib/codegen.ts` sinh đầy đủ 9 loại mã định danh cho hệ thống. Mã học viên (v1) dùng seq 3 chữ số; các mã nghiệp vụ dùng seq 4 chữ số qua helper `gen4`:
+
+| Hàm | Pattern | Ví dụ |
+|---|---|---|
+| `genStudentCode` | `CCx.HV.YY.NNN` | `CS1.HV.26.001` |
+| `genStudentCodeV2` | `CCx-YY-XXXXXX` | `CS1-26-AB3K9P` |
+| `genEmployeeCode` | `CCx.NV.YY.NNN` | `CS1.NV.26.001` |
+| `genClassGroupCode` | `CCx.LOP.YY.NNN` | `CS2.LOP.26.003` |
+| `genClassCode` | `CCx.COURSE.YY.NNN` | `CS1.SATA3.26.001` |
+| `genLeadCode` | `CCx.LD.YY.NNNN` | `HO.LD.26.0012` |
+| `genInvoiceCode` | `CCx.INV.YY.NNNN` | `CS1.INV.26.0001` |
+| `genPaymentCode` | `CCx.PAY.YY.NNNN` | `CS1.PAY.26.0001` |
+| `genEnrollmentCode` | `CCx.ENR.YY.NNNN` | `CS2.ENR.26.0005` |
+| `genTransferCode` | `CCx.TRF.YY.NNNN` | `CS1.TRF.26.0001` |
+| `genRequestCode` | `CCx.REQ.YY.NNNN` | `CS1.REQ.26.0002` |
+
+---
+
+## 5. StudentConsent
+
+### 5.1 Enum
+
+| Enum | Giá trị | Ý nghĩa |
+|---|---|---|
+| `ConsentType` | `CLASS_MEDIA` | Đồng ý cho phép chụp/đăng ảnh/video học viên trong lớp |
+| `ConsentStatus` | `GRANTED` | Đã đồng ý |
+| `ConsentStatus` | `REVOKED` | Đã thu hồi đồng ý |
+
+### 5.2 Model StudentConsent (schema)
+
+```
+model StudentConsent {
+  id        String        @id @default(cuid())
+  studentId String
+  type      ConsentType
+  status    ConsentStatus @default(GRANTED)
+  grantedAt DateTime      @default(now()) @db.Timestamptz(6)
+  revokedAt DateTime?     @db.Timestamptz(6)
+  updatedAt DateTime      @updatedAt @db.Timestamptz(6)
+
+  @@unique([studentId, type])
+  @@index([studentId])
+}
+```
+
+`@@unique([studentId, type])` — mỗi học viên chỉ có **1 bản ghi** cho mỗi loại consent; cập nhật = update `status` + ghi `revokedAt`.
+
+### 5.3 Nguyên tắc vận hành
+
+- **Default-deny**: chưa có bản ghi = chưa đồng ý. Code kiểm tra consent phải xử lý trường hợp `null` (không có row).
+- **Thu hồi**: set `status: REVOKED` + `revokedAt: now()`. Bản ghi vẫn giữ để audit — KHÔNG xoá.
+- `CLASS_MEDIA`: kiểm soát việc chụp/đăng ảnh video buổi học lên mạng xã hội / tài liệu Sata Robo. Phụ huynh có thể thu hồi bất kỳ lúc nào.
+
+Xem luồng phụ huynh cấp/thu hồi consent tại `/portal/hinh-anh-consent/`.
+
+---
+
+## 6. Liên kết tài khoản phụ huynh
+
+`Student.parentUserId` → `User` (role `PARENT`). Quan hệ 1 phụ huynh — nhiều con. Chi tiết luồng tạo tài khoản + OTP kích hoạt xem tại [CMS Học viên — §4 Tài khoản phụ huynh](/admin/hoc-vien/).
+
+Học sinh **không có tài khoản riêng** — portal phụ huynh truy cập qua `User.roles = [PARENT]` + kiểm tra ownership `assertOwnsStudent(parentUserId, studentId)` trong mọi Server Action.
+
+---
+
+## Xem thêm
+
+- [CMS Học viên (vòng đời, bảo lưu, rút khoá)](/admin/hoc-vien/) — state machine + 12 Server Actions
+- [SIS & Tài chính — Enrollment & Định giá](/sis-finance/enrollment-pricing/) — vòng đời enrollment + pricing tiers

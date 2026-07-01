@@ -1,0 +1,458 @@
+---
+title: "LMS chi tiết — Bài tập, Kỹ năng & Rubric"
+description: Subsystem bài tập / chấm điểm rubric robotics / taxonomy kỹ năng và cơ chế giao bài tự động qua DomainEvent — đọc thẳng từ code.
+sidebar:
+  order: 5
+---
+
+> Đào sâu cụm **Bài tập, Kỹ năng & Rubric** (`lib/lms/assignment.ts` · `lib/lms/skills.ts` · `lib/lms/skill-access.ts` · `lib/rubric/criteria.ts` · `lib/events/handlers/homework-assign.ts`). Mọi mô tả đều bám vào code và `prisma/schema.prisma` thật.
+
+## 1. Vị trí code
+
+| Mục đích | File |
+|---|---|
+| Bài tập — nộp bài, giao bài tự động, tính hạn | `lib/lms/assignment.ts` |
+| Gán học viên vào lớp | `lib/lms/assign.ts` |
+| Taxonomy 10 kỹ năng robotics | `lib/lms/skills.ts` |
+| Gating quyền chấm năng lực | `lib/lms/skill-access.ts` |
+| Rubric 6 tiêu chí + tính điểm | `lib/rubric/criteria.ts` |
+| DomainEvent handler giao bài tự động | `lib/events/handlers/homework-assign.ts` |
+| Server Actions CRUD + chấm bài (admin) | `app/(admin)/admin/assignments/_actions.ts` |
+| Schema chính | `prisma/schema.prisma` — cụm E5 (Assignment) và C3 (Rubric) |
+
+---
+
+## 2. Mô hình quan hệ
+
+```mermaid
+erDiagram
+    Assignment {
+        string id PK
+        string title
+        string description
+        string instructions
+        AssignmentKind kind
+        string classId FK
+        string lessonId FK
+        float totalPoints
+        DateTime dueAt
+        AssignmentStatus status
+        string createdById FK
+    }
+
+    AssignmentSubmission {
+        string id PK
+        string assignmentId FK
+        string studentId FK
+        string textAnswer
+        string fileUrl
+        string fileName
+        DateTime submittedAt
+        SubmissionStatus status
+        float score
+        string feedback
+        DateTime gradedAt
+        string gradedById FK
+    }
+
+    SubmissionRubricScore {
+        string id PK
+        string submissionId FK
+        RubricCriterion criterion
+        RubricLevel level
+    }
+
+    HomeworkAssignment {
+        string id PK
+        string classSessionId FK
+        string examId FK
+        string studentId FK
+        DateTime dueAt
+        HomeworkAssignmentStatus status
+        string assignMode
+        string assignedById FK
+        DateTime assignedAt
+    }
+
+    StudentSkillAssessment {
+        string id PK
+        string studentId FK
+        RoboticsSkill skill
+        SkillLevel level
+        string note
+        string assessedById FK
+        DateTime assessedAt
+        string classSessionId FK
+        string lessonId FK
+    }
+
+    AssignmentDocument {
+        string id PK
+        string assignmentId FK
+        string documentId FK
+    }
+
+    Assignment ||--o{ AssignmentSubmission : "1 bài → nhiều bài nộp"
+    AssignmentSubmission ||--o{ SubmissionRubricScore : "1 bài nộp → 6 rubric score"
+    Assignment ||--o{ AssignmentDocument : "đính kèm tài liệu"
+    HomeworkAssignment }o--|| ClassSession : "gắn buổi dạy"
+    StudentSkillAssessment }o--|| Student : "đánh giá kỹ năng HV"
+```
+
+---
+
+## 3. Enum trạng thái
+
+### 3.1 `AssignmentStatus` (trạng thái bài tập)
+
+```
+DRAFT → PUBLISHED → CLOSED → ARCHIVED
+```
+
+Chỉ bài ở `DRAFT` mới `publish` được (`publishAssignment` kiểm tra guard). Khi publish, hệ thống tự sinh bản ghi `AssignmentSubmission` với `status = NOT_SUBMITTED` cho mọi HV active trong lớp (idempotent qua `skipDuplicates`).
+
+### 3.2 `SubmissionStatus` (trạng thái bài nộp)
+
+| Enum | Ý nghĩa |
+|---|---|
+| `NOT_SUBMITTED` | Chưa nộp |
+| `SUBMITTED` | Đã nộp đúng hạn |
+| `LATE` | Nộp trễ (`submittedAt > dueAt`) |
+| `GRADED` | Đã chấm |
+
+### 3.3 `AssignmentKind` (nhãn hiển thị, không drive logic)
+
+| Enum | Hiển thị |
+|---|---|
+| `CLASSWORK` | Bài trên lớp |
+| `HOMEWORK` | Bài tập về nhà |
+
+> Lưu ý từ code: `AssignmentKind` là nhãn thuần — KHÔNG điều khiển logic giao bài. Logic giao bài tự động dùng `HomeworkAssignment` + liên kết `Exam↔Lesson` (R7-14).
+
+### 3.4 `HomeworkAssignmentStatus`
+
+| Enum | Ý nghĩa |
+|---|---|
+| `ASSIGNED` | Đã giao |
+| `SUBMITTED` | HV đã nộp |
+| `GRADED` | Đã chấm |
+| `MISSED` | Bỏ qua / trễ hạn |
+
+---
+
+## 4. Rubric robotics (Cụm C3) — 6 tiêu chí, 4 mức
+
+### 4.1 Định nghĩa tiêu chí (`lib/rubric/criteria.ts`)
+
+```ts
+export const RUBRIC_CRITERIA: { key: RubricCriterion; label: string; desc: string }[] = [
+  { key: "ANALYSIS",     label: "Phân tích vấn đề",    desc: "Hiểu yêu cầu, xác định bài toán cần giải." },
+  { key: "DESIGN",       label: "Thiết kế & lắp ráp",  desc: "Cấu trúc cơ khí chắc chắn, hợp lý." },
+  { key: "PROGRAMMING",  label: "Lập trình",            desc: "Logic đúng, dùng khối lệnh/biến phù hợp." },
+  { key: "TESTING",      label: "Kiểm thử & gỡ lỗi",   desc: "Chạy thử, phát hiện & sửa lỗi." },
+  { key: "CREATIVITY",   label: "Sáng tạo",             desc: "Giải pháp mới, cải tiến vượt yêu cầu." },
+  { key: "PRESENTATION", label: "Trình bày & hợp tác",  desc: "Diễn đạt rõ, phối hợp nhóm tốt." },
+];
+```
+
+### 4.2 Thang mức (`RubricLevel`) và điểm quy đổi
+
+| Enum | Nhãn | Điểm |
+|---|---|---|
+| `NEED_SUPPORT` | Cần hỗ trợ | 1 |
+| `BASIC` | Cơ bản | 2 |
+| `GOOD` | Tốt | 3 |
+| `EXCELLENT` | Xuất sắc | 4 |
+
+### 4.3 Công thức tính điểm (`rubricToScore`)
+
+```ts
+/**
+ * Quy đổi 6 mức rubric → điểm 0-10. Trung bình mức (1-4) → scale về 10.
+ * 6 tiêu chí đủ mới quy đổi; thiếu thì trả null.
+ */
+export function rubricToScore(
+  levels: { criterion: RubricCriterion; level: RubricLevel }[]
+): number | null {
+  if (levels.length < RUBRIC_CRITERIA.length) return null;
+  const sum = levels.reduce((s, l) => s + LEVEL_POINTS[l.level], 0);
+  const avg = sum / levels.length; // 1..4
+  return Math.round((avg / 4) * 10 * 10) / 10; // 0..10, 1 chữ số thập phân
+}
+```
+
+**Ví dụ:** 5 tiêu chí `GOOD` (3 điểm) + 1 tiêu chí `EXCELLENT` (4 điểm) → trung bình = 3.17 → điểm = `Math.round(3.17 / 4 * 10 * 10) / 10` = **7.9/10**.
+
+### 4.4 Server Action chấm rubric (`gradeSubmissionRubric`)
+
+Quy trình chấm rubric được enforce nghiêm qua Zod:
+
+```ts
+const RubricGradeSchema = z.object({
+  submissionId: z.string().min(1),
+  scores: z
+    .array(
+      z.object({
+        criterion: z.enum(RUBRIC_CRITERION_KEYS as [string, ...string[]]),
+        level: z.enum(RUBRIC_LEVEL_KEYS as [string, ...string[]]),
+      }),
+    )
+    .length(RUBRIC_CRITERION_KEYS.length, "Phải chấm đủ 6 tiêu chí"),
+  feedback: z.string().trim().min(5, "Nhận xét là bắt buộc (tối thiểu 5 ký tự)"),
+  sendEmail: z.boolean().optional(),
+});
+```
+
+**Guard trước khi ghi:**
+- HV phải đã nộp (`status !== NOT_SUBMITTED`).
+- Actor phải là GV phụ trách lớp hoặc quản lý cùng cơ sở (`canManageClass`).
+- Mỗi tiêu chí không được trùng trong `scores` (kiểm tra `Set.size`).
+
+**Transaction trong DB:**
+
+```ts
+await db.$transaction(async (tx) => {
+  // 1. Xoá rubric cũ (nếu chấm lại)
+  await tx.submissionRubricScore.deleteMany({ where: { submissionId } });
+  // 2. Ghi 6 dòng SubmissionRubricScore mới
+  await tx.submissionRubricScore.createMany({ data: scores });
+  // 3. Cập nhật AssignmentSubmission: score, feedback, status=GRADED, gradedAt
+  await tx.assignmentSubmission.update({ where: { id: submissionId }, data: { score, feedback, status: "GRADED", gradedAt: new Date(), gradedById } });
+});
+// 4. Tuỳ chọn: enqueueEmail cho phụ huynh (không gửi ngay — A2)
+```
+
+---
+
+## 5. Taxonomy kỹ năng robotics & Skill-Access
+
+### 5.1 10 kỹ năng (`lib/lms/skills.ts`)
+
+```ts
+export const SKILL_LABEL: Record<RoboticsSkill, string> = {
+  MECH_ASSEMBLY:      "Lắp ráp cơ khí",
+  ALGORITHM:          "Tư duy thuật toán",
+  PROGRAMMING:        "Lập trình",
+  SENSOR:             "Cảm biến",
+  MOTOR_CONTROL:      "Điều khiển động cơ",
+  PROBLEM_SOLVING:    "Giải quyết vấn đề",
+  TEAMWORK:           "Làm việc nhóm",
+  PRESENTATION:       "Thuyết trình",
+  CREATIVITY:         "Sáng tạo",
+  COMPETITION_READY:  "Sẵn sàng thi đấu",
+};
+```
+
+Thứ tự hiển thị chuẩn do `SKILL_ORDER` (array 10 phần tử) quy định — UI dùng mảng này để render đúng thứ tự, không sort theo alphabet.
+
+**Thang mức kỹ năng (`SkillLevel`)** — dùng chung với `RubricLevel` nhưng map sang điểm số riêng:
+
+| Enum | Nhãn | Điểm | Màu |
+|---|---|---|---|
+| `NEED_SUPPORT` | Cần hỗ trợ | 1 | `bg-rose-100 text-rose-700` |
+| `BASIC` | Cơ bản | 2 | `bg-amber-100 text-amber-700` |
+| `GOOD` | Tốt | 3 | `bg-blue-100 text-blue-700` |
+| `EXCELLENT` | Xuất sắc | 4 | `bg-emerald-100 text-emerald-700` |
+
+### 5.2 Gating quyền chấm năng lực (`lib/lms/skill-access.ts`)
+
+Model `StudentSkillAssessment` lưu đánh giá kỹ năng từng HV, có thể gắn theo `classSessionId` / `lessonId` (LMS-17). Quyền chấm được kiểm tra qua hàm `canAssessStudent`:
+
+```ts
+export async function canAssessStudent(
+  user: { id: string; role?: string | null; roles?: string[] | null; centerId: string | null },
+  studentId: string,
+): Promise<boolean> {
+  if (hasRole(user, "SUPER_ADMIN")) return true;
+
+  const student = await db.student.findUnique({ where: { id: studentId }, select: { centerId: true } });
+  if (!student) return false;
+
+  if (hasRole(user, "CENTER_MANAGER")) {
+    return !!student.centerId && student.centerId === user.centerId; // cùng cơ sở
+  }
+
+  if (hasRole(user, "TEACHER")) {
+    const teaches = await db.enrollment.findFirst({
+      where: {
+        studentId,
+        class: { OR: [{ teacherId: user.id }, { assistantId: user.id }] },
+      },
+      select: { id: true },
+    });
+    return !!teaches; // GV dạy lớp HV đang học
+  }
+
+  return false;
+}
+```
+
+**Quy tắc gate (LMS-17):**
+
+| Role | Điều kiện |
+|---|---|
+| `SUPER_ADMIN` | Luôn được |
+| `CENTER_MANAGER` | HV phải cùng `centerId` với quản lý |
+| `TEACHER` | GV hoặc trợ giảng (`assistantId`) đang dạy lớp có HV đó |
+| Khác | Không được |
+
+> Hàm này dùng **chung** cho cả UI gate (kiểm tra trước khi render form) lẫn Server Action guard (kiểm tra trước khi ghi DB) — tránh tình trạng UI mở nhưng backend chặn.
+
+---
+
+## 6. Giao bài tự động qua DomainEvent
+
+### 6.1 Luồng tổng quan
+
+```mermaid
+sequenceDiagram
+    participant GV as Giáo viên (Admin UI)
+    participant SA as Server Action<br/>completeSession
+    participant DB as Database
+    participant BUS as Event Bus<br/>(lib/events)
+    participant H as Handler<br/>onSessionTaughtAssignHomework
+    participant AHFS as assignHomeworkForSession<br/>(lib/lms/assignment.ts)
+    participant NOTIF as Notification<br/>(upsert dedupeKey)
+
+    GV->>SA: "Hoàn tất buổi" (chọn assignMode + dueAt)
+    SA->>DB: Cập nhật ClassSession.status = TAUGHT
+    SA->>BUS: publishEvent("session.taught", { sessionId, assignMode, dueAt })
+    BUS->>H: onSessionTaughtAssignHomework(event)
+    H->>AHFS: assignHomeworkForSession({ sessionId, assignMode, customDueAt })
+    AHFS->>DB: Đọc Lesson của buổi → Exam PUBLISHED
+    AHFS->>DB: Đọc Enrollment CONFIRMED/STUDYING/ACTIVE
+    AHFS->>DB: HomeworkAssignment.createMany(skipDuplicates=true)
+    loop Mỗi HV active
+        AHFS->>NOTIF: notification.upsert(dedupeKey=homework.assigned:sessionId:studentId)
+    end
+    AHFS-->>H: { created, examCount, studentCount }
+```
+
+### 6.2 Handler (`lib/events/handlers/homework-assign.ts`)
+
+```ts
+export async function onSessionTaughtAssignHomework(event: DomainEventLite): Promise<void> {
+  const sessionId = str(event.payload.sessionId);
+  if (!sessionId) return;
+
+  const assignMode = parseMode(event.payload.assignMode); // "NOW" | "DEFER" | "CUSTOM_DUE"
+  const dueRaw = event.payload.dueAt;
+  const customDueAt =
+    typeof dueRaw === "string" && dueRaw && !Number.isNaN(Date.parse(dueRaw))
+      ? new Date(dueRaw)
+      : null;
+
+  await assignHomeworkForSession({ sessionId, assignMode, customDueAt, assignedById });
+}
+
+export function registerHomeworkAssignHandlers(): void {
+  on("session.taught", onSessionTaughtAssignHomework); // đăng ký với event bus
+}
+```
+
+### 6.3 Ba chế độ giao bài (`AssignMode`)
+
+| Mode | Hành vi |
+|---|---|
+| `NOW` (mặc định) | Giao ngay; hạn = `new Date() + Exam.defaultDueDays` |
+| `CUSTOM_DUE` | Giao ngay; hạn = ngày GV chọn (`customDueAt`) |
+| `DEFER` | Không giao — chờ GV bấm "Giao bài" thủ công (gọi lại `assignHomeworkForSession` với `NOW`/`CUSTOM_DUE`) |
+
+### 6.4 Idempotent — tại sao an toàn khi replay
+
+`HomeworkAssignment` có constraint `@@unique([classSessionId, examId, studentId])`. Lệnh `createMany(..., skipDuplicates: true)` đảm bảo:
+
+- Event `session.taught` bị replay nhiều lần → không giao bài trùng.
+- GV bấm "Hoàn tất" 2 lần → không sinh bản ghi thừa.
+- Notification `upsert` theo `dedupeKey = homework.assigned:{sessionId}:{studentId}` → PH không nhận thông báo trùng.
+
+### 6.5 Edge case — HV vào lớp sau không bị back-assign
+
+```ts
+// Chỉ giao cho HV "đang học" TẠI THỜI ĐIỂM buổi hoàn tất:
+const HOMEWORK_ACTIVE_STATUS = ["CONFIRMED", "STUDYING", "ACTIVE"] as const;
+
+const enrollments = await db.enrollment.findMany({
+  where: { classId: session.classId, status: { in: [...HOMEWORK_ACTIVE_STATUS] } },
+  // PAUSED (bảo lưu) bị loại — không nhận bài mới
+});
+```
+
+HV chuyển sang `PAUSED` bị loại khỏi lô giao bài. HV xếp vào lớp sau khi buổi đã hoàn tất sẽ KHÔNG nhận bài của buổi cũ (bảo vệ bởi unique constraint + snapshot tại thời điểm `completeSession`).
+
+---
+
+## 7. Vòng đời bài tập (Assignment state machine)
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT: createAssignment
+    DRAFT --> PUBLISHED: publishAssignment\n(tạo AssignmentSubmission cho HV active)
+    PUBLISHED --> CLOSED: changeAssignmentStatus(CLOSED)
+    CLOSED --> ARCHIVED: changeAssignmentStatus(ARCHIVED)
+    DRAFT --> [*]: deleteAssignment\n(chặn nếu có submission SUBMITTED/LATE/GRADED)
+    ARCHIVED --> [*]
+```
+
+**Guard xoá bài tập:**
+
+```ts
+// Nếu có HV đã nộp → chặn xoá, gợi ý chuyển ARCHIVED
+const submitted = await db.assignmentSubmission.count({
+  where: { assignmentId: id, status: { in: ["SUBMITTED", "LATE", "GRADED"] } },
+});
+if (submitted > 0) {
+  return { ok: false, error: `Có ${submitted} HS đã nộp — không thể xoá. Đổi sang ARCHIVED thay vì xoá.` };
+}
+```
+
+---
+
+## 8. Vòng đời bài nộp (SubmissionStatus state machine)
+
+```mermaid
+stateDiagram-v2
+    [*] --> NOT_SUBMITTED: publishAssignment\n(tự sinh bản ghi)
+    NOT_SUBMITTED --> SUBMITTED: submitAssignment (nộp đúng hạn)
+    NOT_SUBMITTED --> LATE: submitAssignment (quá dueAt)
+    SUBMITTED --> LATE: recordSubmission thủ công (quá hạn)
+    SUBMITTED --> GRADED: gradeSubmission / gradeSubmissionRubric
+    LATE --> GRADED: gradeSubmission / gradeSubmissionRubric
+    NOT_SUBMITTED --> GRADED: không hợp lệ\n(bị chặn bởi guard)
+```
+
+---
+
+## 9. Tính hạn nộp (`computeHomeworkDueAt`)
+
+```ts
+export function computeHomeworkDueAt(opts: {
+  assignMode: AssignMode;
+  now: Date;
+  defaultDueDays: number | null;
+  customDueAt?: Date | null;
+}): Date | null {
+  if (opts.assignMode === "CUSTOM_DUE") return opts.customDueAt ?? null;
+  if (opts.defaultDueDays == null) return null; // exam không cấu hình hạn → không hạn
+  const d = new Date(opts.now);
+  d.setDate(d.getDate() + opts.defaultDueDays);
+  return d;
+}
+```
+
+| Trường hợp | Kết quả |
+|---|---|
+| `DEFER` | Hàm không được gọi (trả `skipped: true` sớm) |
+| `NOW`, `defaultDueDays = null` | Không hạn (`dueAt = null`) |
+| `NOW`, `defaultDueDays = 3` | `dueAt = hôm nay + 3 ngày` |
+| `CUSTOM_DUE` | Dùng `customDueAt` do GV chọn |
+
+---
+
+## 10. Cross-link
+
+- **UI Admin quản lý bài tập:** [`/admin/lms-hoc-lieu/`](/admin/lms-hoc-lieu/) — bảng bài tập, tạo bài tập, chấm bài.
+- **Schema cụm E5 (Assignment/Submission):** `prisma/schema.prisma` dòng 2340–2443.
+- **Schema cụm C3 (Rubric):** `prisma/schema.prisma` dòng 4224–4254.
+- **Schema kỹ năng (LMS-5):** `prisma/schema.prisma` dòng 1449–1485.
+- **Portal phụ huynh xem bài tập:** `lib/portal/learning.ts` — hàm `getHomeworkAssignments` + `rubricScores` trả đủ 6 tiêu chí.

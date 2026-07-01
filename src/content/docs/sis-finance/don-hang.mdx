@@ -1,0 +1,523 @@
+---
+title: "SIS chi tiết — Đơn hàng & Trả góp"
+description: Module Đơn hàng trong Admin — state machine, sinh mã đơn atomic, trả góp 2 đợt, và transaction tạo đơn đọc thẳng từ code.
+sidebar:
+  order: 4
+---
+
+> Đào sâu module **Đơn hàng** (`app/(admin)/admin/orders/`) — mọi mô tả lấy từ `orders/_actions.ts`, `lib/orders/`, và `prisma/schema.prisma`.
+
+## Vị trí code
+
+| Thành phần | Đường dẫn |
+|---|---|
+| Server Actions | `app/(admin)/admin/orders/_actions.ts` |
+| Sinh mã đơn | `lib/orders/code.ts` |
+| Trả góp | `lib/orders/installments.ts` |
+| State machine | `lib/orders/status.ts` |
+| Validator Zod | `lib/validators/order.ts` |
+| Counter atomic | `lib/codegen.ts` (`nextSeq`) |
+| Schema Prisma | `prisma/schema.prisma` — `model Order`, `model OrderItem`, `model OrderInstallment`, `model VoucherRedemption` |
+
+---
+
+## 1. Mô hình Order
+
+### Enum thật
+
+**`OrderType`** — loại đơn:
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `COURSE` | Đăng ký học offline |
+| `PACKAGE` | Mua gói combo (`CoursePackage`) |
+| `EXAM` | Đăng ký kỳ thi (`ExamAttempt`) |
+| `PRODUCT` | Sản phẩm vật lý (kit robot, cảm biến) |
+| `COMBO` | Bundle, defer |
+
+**`OrderItemType`** — loại dòng hàng:
+
+| Giá trị | FK thực tế |
+|---|---|
+| `COURSE_ENROLLMENT` | `OrderItem.enrollmentId → Enrollment` |
+| `COURSE_PACKAGE` | `OrderItem.packageId → CoursePackage` |
+| `EXAM_REGISTRATION` | `OrderItem.examAttemptId → ExamAttempt` |
+| `PRODUCT` | `OrderItem.productId → Product` |
+
+**`InstallmentStatus`** (enum inline trong schema): `PENDING` · `PAID`.
+
+### Quan hệ
+
+```mermaid
+erDiagram
+    Order {
+        string id PK
+        string code "ORD-YYMMDD-NNNNNN, unique"
+        OrderType type
+        OrderStatus status
+        string customerName
+        string customerPhone
+        int subtotal
+        int discountAmount
+        int shippingFee
+        int totalAmount
+        string voucherCode "nullable"
+        datetime paidAt "nullable"
+        datetime confirmedAt "nullable"
+    }
+    OrderItem {
+        string id PK
+        string orderId FK
+        OrderItemType type
+        string enrollmentId "nullable FK"
+        string packageId "nullable FK"
+        string examAttemptId "nullable FK"
+        string productId "nullable FK"
+        string itemName "snapshot"
+        int unitPrice
+        int quantity
+        int totalPrice
+    }
+    OrderInstallment {
+        string id PK
+        string orderId FK
+        int soDot "1 hoac 2"
+        int amount
+        InstallmentStatus status
+        datetime dueDate "nullable"
+        datetime paidAt "nullable"
+        int reminderDays "nullable"
+    }
+    VoucherRedemption {
+        string id PK
+        string voucherId FK
+        string orderId FK "unique"
+        string customerPhone
+        int discountApplied
+    }
+    OrderStatusHistory {
+        string id PK
+        string orderId FK
+        OrderStatus fromStatus
+        OrderStatus toStatus
+        string changedByName
+        string reason "nullable"
+    }
+
+    Order ||--o{ OrderItem : "items"
+    Order ||--o{ OrderInstallment : "installments"
+    Order ||--o| VoucherRedemption : "voucherRedemption"
+    Order ||--o{ OrderStatusHistory : "history"
+    OrderItem }o--o| Enrollment : "COURSE_ENROLLMENT"
+    OrderItem }o--o| CoursePackage : "COURSE_PACKAGE"
+    OrderItem }o--o| ExamAttempt : "EXAM_REGISTRATION"
+    OrderItem }o--o| Product : "PRODUCT"
+```
+
+> **Pricing:** `totalAmount = subtotal − discountAmount + shippingFee`. Server luôn tính lại — UI chỉ gợi ý, không được tin.
+
+---
+
+## 2. State machine — `OrderStatus`
+
+Enum thật (`schema.prisma`): `DRAFT` · `PENDING_PAYMENT` · `CONFIRMED` · `COMPLETED` · `CANCELLED` · `REFUNDED`.
+
+| Trạng thái | Nhãn hiển thị | Màu badge |
+|---|---|---|
+| `DRAFT` | Nháp | gray |
+| `PENDING_PAYMENT` | Chờ thanh toán | yellow |
+| `CONFIRMED` | Đã xác nhận TT | blue |
+| `COMPLETED` | Hoàn tất | green |
+| `CANCELLED` | Đã huỷ | red |
+| `REFUNDED` | Đã hoàn tiền | purple |
+
+**Chuyển trạng thái được phép** (từ `lib/orders/status.ts`):
+
+| Từ | Đến | Ghi chú |
+|---|---|---|
+| `DRAFT` | `PENDING_PAYMENT` | Mở đơn chờ thu |
+| `DRAFT` | `CANCELLED` | Huỷ nháp |
+| `PENDING_PAYMENT` | `CONFIRMED` | Thu đủ tiền |
+| `PENDING_PAYMENT` | `CANCELLED` | Huỷ trước khi thu |
+| `CONFIRMED` | `COMPLETED` | Đã giao/hoàn thành |
+| `CONFIRMED` | `CANCELLED` | Huỷ sau thu — cần hoàn phí |
+| `COMPLETED` | `REFUNDED` | Hoàn tiền sau hoàn tất |
+| `CANCELLED` | — | Terminal |
+| `REFUNDED` | — | Terminal |
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT: createOrderManualAction
+    DRAFT --> PENDING_PAYMENT: mở đơn chờ thu
+    DRAFT --> CANCELLED: huỷ nháp
+    PENDING_PAYMENT --> CONFIRMED: xác nhận đã thu
+    PENDING_PAYMENT --> CANCELLED: huỷ trước thu
+    CONFIRMED --> COMPLETED: giao hàng / khoá học bắt đầu
+    CONFIRMED --> CANCELLED: huỷ sau thu
+    COMPLETED --> REFUNDED: hoàn tiền
+    CANCELLED --> [*]
+    REFUNDED --> [*]
+```
+
+**Trích `lib/orders/status.ts`:**
+
+```ts
+const TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
+  DRAFT: ["PENDING_PAYMENT", "CANCELLED"],
+  PENDING_PAYMENT: ["CONFIRMED", "CANCELLED"],
+  CONFIRMED: ["COMPLETED", "CANCELLED"],
+  COMPLETED: ["REFUNDED"],
+  CANCELLED: [], // terminal
+  REFUNDED: [], // terminal
+};
+
+export function canTransition(from: OrderStatus, to: OrderStatus): boolean {
+  return TRANSITIONS[from]?.includes(to) ?? false;
+}
+```
+
+**Optimistic lock (FIX-H9):** `changeOrderStatusAction` nhận `expectedUpdatedAt` (ISO). Nếu `Order.updatedAt` khác → update 0 row → trả về `{ ok: false, error: "STALE_WRITE" }`, ngăn ghi đè nhau.
+
+**Side-effect khi CONFIRMED:** server ghi `confirmedByUserId`, `confirmedAt`, `paidAt = now()`, rồi bắn email `PAYMENT_RECEIPT` qua `sendEmailForTrigger` (ngoài transaction — non-atomic, catch lỗi riêng).
+
+---
+
+## 3. Sinh mã đơn — `lib/orders/code.ts`
+
+### Format mã
+
+```
+ORD-YYMMDD-NNNNNN
+      ↑        ↑
+  260521    000001
+ ngày local  seq 6 chữ số
+             reset mỗi ngày
+```
+
+Ví dụ: `ORD-260521-000001` (ngày 21/05/2026, đơn đầu tiên trong ngày).
+
+Counter key theo ngày: `ORDER:<yymmdd>` — seq reset về 1 mỗi ngày mới.
+
+**Trích `lib/orders/code.ts`:**
+
+```ts
+/** YYMMDD theo local date (vd 2026-05-21 → "260521"). */
+export function orderCodeYymmdd(date = new Date()): string {
+  return (
+    String(date.getFullYear()).slice(2) +
+    String(date.getMonth() + 1).padStart(2, "0") +
+    String(date.getDate()).padStart(2, "0")
+  );
+}
+
+/** Ghép mã đơn từ yymmdd + seq (pad 6 số). */
+export function formatOrderCode(yymmdd: string, seq: number): string {
+  return `ORD-${yymmdd}-${String(seq).padStart(6, "0")}`;
+}
+
+/**
+ * Sinh mã đơn kế tiếp bằng counter atomic.
+ * Nhận DbClient để gọi BÊN TRONG $transaction (truyền tx) —
+ * codegen + order.create chạy cùng 1 tx → rollback = rollback cả counter.
+ */
+export async function generateOrderCode(
+  client: DbClient = db,
+  date = new Date(),
+): Promise<string> {
+  const yymmdd = orderCodeYymmdd(date);
+  const seq = await nextSeq(`ORDER:${yymmdd}`, client);
+  return formatOrderCode(yymmdd, seq);
+}
+```
+
+### Chống trùng mã (FIX-C5)
+
+Trước đây dùng `findFirst + parseInt` — race condition khi 2 đơn song song đọc seq cũ. Giải pháp hiện tại:
+
+1. `nextSeq(key, client)` gọi `Counter.upsert({ increment: 1 })` — atomic trong DB.
+2. `generateOrderCode(tx)` được gọi BÊN TRONG `$transaction` → counter + order tạo cùng 1 transaction, rollback thì counter cũng rollback.
+3. `withUniqueRetry(fn, maxRetries=5)` bắt lỗi Prisma `P2002` (unique violation) — backstop nếu counter lệch / chèn thủ công. Lỗi khác → ném ngay.
+
+```ts
+export async function withUniqueRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 5,
+): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === "P2002" &&
+        attempt < maxRetries
+      ) {
+        lastErr = err;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+```
+
+---
+
+## 4. Trả góp — `lib/orders/installments.ts`
+
+### Mô hình 2 đợt
+
+Mỗi `Order` có tối đa **2 đợt** (`OrderInstallment.soDot = 1 \| 2`). Ràng buộc cứng:
+
+```
+dot1Amount + dot2Amount === Order.totalAmount
+```
+
+| Đợt | Status khởi tạo | Điều kiện |
+|---|---|---|
+| Đợt 1 (`soDot=1`) | `PAID` nếu `dot1Amount > 0`, `PENDING` nếu = 0 | Số tiền đã thu ngay |
+| Đợt 2 (`soDot=2`) | `PENDING` | Chỉ tạo khi `dot2Amount > 0`; bắt buộc có `dueDate` |
+
+Nếu khách đóng đủ 1 lần: `dot1Amount = totalAmount`, `dot2Amount = 0` → chỉ 1 bản ghi `soDot=1`, status `PAID`.
+
+### Công thức tái tính Order sau khi có thay đổi đợt
+
+```ts
+async function recomputeOrder(orderId: string): Promise<void> {
+  const order = await db.order.findUnique({ where: { id: orderId }, select: { totalAmount: true } });
+  if (!order) return;
+  const paid = await db.orderInstallment.aggregate({
+    where: { orderId, status: "PAID" },
+    _sum: { amount: true },
+    _max: { paidAt: true },
+  });
+  const paidTotal = paid._sum.amount ?? 0;
+  await db.order.update({
+    where: { id: orderId },
+    data: {
+      paidAt: paidTotal >= order.totalAmount ? paid._max.paidAt ?? new Date() : null,
+      status: paidTotal >= order.totalAmount ? "CONFIRMED" : "PENDING_PAYMENT",
+    },
+  });
+}
+```
+
+Logic: tổng `amount` của các đợt `PAID` ≥ `totalAmount` → `Order.status = CONFIRMED` + `paidAt = paidAt` của đợt PAID gần nhất. Chưa đủ → `PENDING_PAYMENT`.
+
+### Ghi/ghi đè kế hoạch 2 đợt (`recordInstallmentPlan`)
+
+```ts
+export async function recordInstallmentPlan(params: {
+  orderId: string;
+  dot1Amount: number;
+  dot2Amount: number;
+  dot2DueDate: Date | null;
+  actorId: string | null;
+  reminderDays?: number | null; // QĐ-O7: số ngày nhắc trước hạn; null → default 14 ngày
+}): Promise<{ ok: boolean; error?: string }> {
+  // ...validate: tổng 2 đợt === totalAmount, dot2Amount > 0 → bắt buộc dueDate
+  await db.$transaction(async (tx) => {
+    await tx.orderInstallment.deleteMany({ where: { orderId } }); // ghi đè hoàn toàn
+    await tx.orderInstallment.create({
+      data: { orderId, soDot: 1, amount: dot1Amount,
+        status: dot1Amount > 0 ? "PAID" : "PENDING",
+        paidAt: dot1Amount > 0 ? now : null, recordedById: actorId },
+    });
+    if (dot2Amount > 0) {
+      await tx.orderInstallment.create({
+        data: { orderId, soDot: 2, amount: dot2Amount, status: "PENDING",
+          dueDate: dot2DueDate, recordedById: actorId,
+          reminderDays: reminderDays ?? null },
+      });
+    }
+  });
+  await recomputeOrder(orderId); // tái tính ngoài tx
+  return { ok: true };
+}
+```
+
+> **Nhắc nợ (R7-04 / QĐ-O7):** `reminderDays` (số ngày trước `dueDate`) lưu trên từng `OrderInstallment`. `null` → Vercel Cron đọc `SystemSetting` default = 14 ngày. Trường `lastReminderAt` chặn nhắc trùng (1 nhắc/ngày).
+
+### Đánh dấu đợt 2 đã đóng (`markInstallmentPaid`)
+
+```ts
+export async function markInstallmentPaid(
+  installmentId: string,
+  actorId: string | null,
+): Promise<{ ok: boolean; error?: string }> {
+  // Idempotent: status đã PAID → return ok luôn
+  await db.orderInstallment.update({
+    where: { id: installmentId },
+    data: { status: "PAID", paidAt: new Date(), recordedById: actorId },
+  });
+  await recomputeOrder(inst.orderId);
+  return { ok: true };
+}
+```
+
+---
+
+## 5. Tạo đơn atomic — `createOrderManualAction`
+
+### Luồng tổng quan
+
+```mermaid
+flowchart TD
+    A[Input từ form] --> B[Zod parse orderCreateManualSchema]
+    B -->|fail| ERR1[return ok:false + issues]
+    B -->|ok| C[Tính subtotal từ items]
+    C --> D{Có voucherCode?}
+    D -->|Có| E[validateAndComputeDiscount]
+    E -->|fail| ERR2[return voucher error]
+    E -->|ok| F[ghi đè discountAmount]
+    D -->|Không| F
+    F --> G[Tính totalAmount = subtotal − discount + shippingFee]
+    G --> H{type=PRODUCT?}
+    H -->|Có| I[Verify Product ACTIVE + stockOnHand >= qty]
+    I -->|fail| ERR3[return stock error]
+    I -->|ok| J[snapshot productId + qty]
+    H -->|Không| J
+    J --> K["withUniqueRetry → db.$transaction"]
+    K --> K1[generateOrderCode tx]
+    K1 --> K2[Order.create + items.create]
+    K2 --> K3{productSnapshot?}
+    K3 -->|Có| K4[Product.stockOnHand decrement + guard < 0]
+    K4 --> K5[ProductMovement.create type=SALE]
+    K5 --> K6{voucherInfo?}
+    K3 -->|Không| K6
+    K6 -->|Có| K7[VoucherRedemption.create + Voucher.usedCount increment + guard exceeded]
+    K6 -->|Không| K8[return order]
+    K7 --> K8
+    K8 --> L[revalidatePath /orders]
+    L --> M[sendEmailForTrigger ORDER_CONFIRMATION fire-and-forget]
+    M --> N[return ok:true + id + code]
+```
+
+### Guard phương thức thanh toán
+
+Trước khi vào transaction, `createOrderManualAction` kiểm tra `PaymentMethod`:
+- `isActive` phải `true`.
+- Flag theo loại đơn: `canBuyCourse` / `canBuyPackage` / `canBuyExam` / `canBuyProduct`. `COMBO` luôn `false` (chưa hỗ trợ).
+
+### Transaction 1 lần duy nhất gộp 5 bước
+
+```ts
+const created = await withUniqueRetry(() =>
+  db.$transaction(async (tx) => {
+    // 1. Sinh mã đơn atomic (Counter upsert trong tx)
+    const code = await generateOrderCode(tx);
+
+    // 2. Tạo Order + tất cả OrderItem
+    const order = await tx.order.create({
+      data: {
+        code, type, status, customerName, customerPhone, /* ... */
+        subtotal, discountAmount, shippingFee, totalAmount,
+        items: { create: data.items.map((it) => ({
+          type: it.type, itemName: it.itemName,
+          quantity: it.quantity, unitPrice: it.unitPrice,
+          totalPrice: it.unitPrice * it.quantity,
+          packageId: it.packageId || null,
+          examAttemptId: it.examAttemptId || null,
+          productId: it.productId || null,
+          metadata: it.metadata ?? Prisma.JsonNull,
+        })) },
+      },
+      select: { id: true, code: true },
+    });
+
+    // 3. Giảm tồn kho + ghi ProductMovement (chỉ khi type=PRODUCT)
+    if (productSnapshot) {
+      const updated = await tx.product.update({
+        where: { id: productSnapshot.productId },
+        data: { stockOnHand: { decrement: productSnapshot.quantityRequested } },
+        select: { stockOnHand: true },
+      });
+      if (updated.stockOnHand < 0) throw new Error("PRODUCT_STOCK_INSUFFICIENT_RACE");
+      await tx.productMovement.create({
+        data: { productId, type: "SALE",
+          quantity: -productSnapshot.quantityRequested,
+          reason: `Bán theo đơn ${order.code}`,
+          orderId: order.id,
+          stockBeforeMovement: productSnapshot.currentStock,
+          stockAfterMovement: updated.stockOnHand,
+          createdByUserId: actorId },
+      });
+    }
+
+    // 4. VoucherRedemption + atomic increment usedCount (chỉ khi có voucher)
+    if (voucherInfo) {
+      await tx.voucherRedemption.create({
+        data: {
+          voucherId: voucherInfo.voucherId, orderId: order.id,
+          customerPhone: data.customerPhone.trim(),
+          discountApplied: voucherInfo.discountAmount,
+        },
+      });
+      const updated = await tx.voucher.update({
+        where: { id: voucherInfo.voucherId },
+        data: { usedCount: { increment: 1 } },
+        select: { usedCount: true, quantity: true },
+      });
+      if (updated.quantity != null && updated.usedCount > updated.quantity) {
+        throw new Error("VOUCHER_QUANTITY_EXCEEDED_RACE");
+      }
+    }
+
+    return order; // 5. return — Counter đã commit cùng tx
+  }),
+);
+```
+
+**Race condition guards trong tx:**
+- Stock âm → `throw "PRODUCT_STOCK_INSUFFICIENT_RACE"` → rollback toàn bộ.
+- Voucher vượt giới hạn → `throw "VOUCHER_QUANTITY_EXCEEDED_RACE"` → rollback toàn bộ.
+- Mã đơn trùng (unique P2002) → `withUniqueRetry` chạy lại toàn bộ tx (tối đa 5 lần).
+
+### Validator `orderCreateManualSchema` (tóm tắt)
+
+```ts
+export const orderCreateManualSchema = z.object({
+  type: z.nativeEnum(OrderType),
+  status: z.nativeEnum(OrderStatus).default("PENDING_PAYMENT"),
+  customerName: z.string().min(2).max(200),
+  customerPhone: z.string().regex(PHONE_VN),    // /^(0|\+84)[3|5|7|8|9][0-9]{8}$/
+  customerEmail: z.string().email().optional().or(z.literal("")).nullable(),
+  studentId: z.string().min(1).optional().nullable(),
+  leadId: z.string().min(1).optional().nullable(),
+  centerId: z.string().min(1).optional().nullable(),
+  paymentMethodId: z.string().min(1),
+  items: z.array(orderItemSchema).min(1).max(20), // tối thiểu 1, tối đa 20 dòng
+  discountAmount: z.number().int().min(0).default(0),
+  shippingFee: z.number().int().min(0).default(0),
+  voucherCode: z.string().max(50).optional().nullable(),
+  customerNote: z.string().max(2000).optional().nullable(),
+  internalNote: z.string().max(2000).optional().nullable(),
+});
+```
+
+---
+
+## 6. Quyền truy cập
+
+| Quyền | Actions |
+|---|---|
+| `orders:view` | `queryOrders` — xem danh sách |
+| `orders:manage` | `createOrderManualAction`, `changeOrderStatusAction`, `updateOrderNoteAction`, `recordOrderInstallmentsAction`, `markOrderInstallmentPaidAction`, `sendManualOrderEmailAction` |
+
+Scope cơ sở được kiểm tra qua `passesScope("Order", order, actor)` trước mọi mutation — ngăn IDOR chéo cơ sở (R7-00 AC4).
+
+---
+
+## 7. Pagination (cursor-based)
+
+`queryOrders` dùng cursor base64 (`{ c: createdAt.toISOString(), i: id }`) — tránh offset lớn. `PAGE_SIZE = 20`. Trả về `{ items, nextCursor }`.
+
+---
+
+## Liên kết
+
+- [Tài chính — tổng quan](/admin/tai-chinh/) — PaymentMethod, Invoice, cấu hình phương thức
+- [Thanh toán & Biên lai](/sis-finance/thanh-toan-bien-lai/) — ghi nhận Payment, biên lai PDF
+- [Enrollment & Pricing](/sis-finance/enrollment-pricing/) — vòng đời Enrollment liên kết với OrderItem `COURSE_ENROLLMENT`

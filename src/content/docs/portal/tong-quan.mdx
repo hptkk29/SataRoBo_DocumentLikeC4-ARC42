@@ -1,0 +1,39 @@
+---
+title: Tổng quan Portal phụ huynh
+description: Bản đồ Cổng phụ huynh Sata Robo — mô hình bảo mật PHƯƠNG ÁN A và các khu vực chức năng.
+sidebar:
+  order: 1
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> Bản đồ **Portal phụ huynh** (`hocvien.satarobo.vn`, `app/(portal)/portal/`) theo code thật — **24 page** trên ~22 tính năng. Engine ở `lib/portal/*` + `lib/lms/media-consent.ts`.
+
+## Mô hình nền — PHƯƠNG ÁN A
+
+Học sinh **không có tài khoản riêng**. Phụ huynh (role `PARENT`) đăng nhập **một** tài khoản, chọn "con đang xem" (activeSite) lưu trong **cookie HMAC httpOnly**. Mọi truy cập dữ liệu học sinh **verify ownership server-side** (`assertOwnsStudent` / `requireActiveStudent`); `studentId` **không** lên URL. Đây là thiết kế bảo mật cốt lõi — xem [Bảo mật & Ownership](/portal/bao-mat-truy-cap/).
+
+## Drill-down C4 — 7 khu vực portal
+
+<C4View view="portalDetail" height={560} />
+
+## Bản đồ khu vực → trang chi tiết
+
+| Khu vực | Tính năng | Trang |
+|---|---|---|
+| **Bảo mật & Ownership** | Cookie HMAC, assertOwnsStudent, chống IDOR | [→](/portal/bao-mat-truy-cap/) |
+| **Học tập** | Bài giảng, làm bài tập, làm bài thi, kết quả | [→](/portal/hoc-tap/) |
+| **Học bạ & Tiến độ** | Đọc publishedSnapshot, nhận xét, dashboard | [→](/portal/hoc-ba-tien-do/) |
+| **Lịch học & Học phí** | Lịch buổi, công nợ (chỉ đọc) | [→](/portal/lich-hoc-phi/) |
+| **Yêu cầu & Tương tác** | Yêu cầu PH, đánh giá GV, khảo sát, thông báo, tin nhắn | [→](/portal/yeu-cau-tuong-tac/) |
+| **Hình ảnh & Consent** | Gallery tôn trọng StudentConsent, signed URL | [→](/portal/hinh-anh-consent/) |
+
+## Sự thật cốt lõi (từ code)
+
+- **Cách ly bằng `parentUserId`, không phải center-scope**: PARENT không có `UserOrgRole`, nên ownership dựa trên `Student.parentUserId`. Cookie `portal_active_site` ký HMAC-SHA256, verify `timingSafeEqual`.
+- **Chống IDOR 4 lớp**: studentId chỉ từ cookie đã verify · mọi query AND `parentUserId` · double-check thuộc `children[]` · layout đẩy staff về `/dashboard`.
+- **Chỉ đọc dữ liệu đã "chốt"**: học bạ chỉ hiện `PUBLISHED` (đọc `publishedSnapshot`, không tính lại); biên lai chỉ hiện khi `Payment.accountantStatus = CONFIRMED`; công nợ = `Order` `PENDING_PAYMENT` (không có cổng thanh toán online).
+- **Bài thi chấm tự động trong transaction**: 5 guard (PUBLISHED, có câu hỏi, ownership, cửa sổ giờ, số lượt); trắc nghiệm → `GRADED`, tự luận → `SUBMITTED`.
+- **Quyền riêng tư media**: `StudentConsent` default-deny; thu hồi có hiệu lực ngay (kiểm realtime); object key không nhúng tên HS.
+
+→ Bắt đầu với [Bảo mật & Ownership](/portal/bao-mat-truy-cap/).

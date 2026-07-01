@@ -1,0 +1,318 @@
+---
+title: "Auth chi tiết — scopedDb (cách ly cơ sở)"
+description: scopedDb(actor) là tầng bọc Prisma tự động chèn centerId vào mọi query đọc, đảm bảo CS1 không bao giờ xem được dữ liệu của CS2 và ngược lại.
+sidebar:
+  order: 6
+---
+
+> Tầng **cách ly dữ liệu** (data isolation) của Sata Robo. Mọi mô tả lấy thẳng từ
+> `lib/db-scope.ts` (287 dòng) + `lib/auth/lms-scope.ts` + test `lib/db-scope.test.ts`.
+
+## Vị trí code
+
+| File | Vai trò |
+|---|---|
+| `lib/db-scope.ts` | Toàn bộ logic scope: `scopedDb`, `injectScope`, `passesScope`, `withMakeupException`, `SCOPED_MODELS`, `SCOPE_EXEMPT` |
+| `lib/auth/lms-scope.ts` | Scope tầng LMS: `canManageClass`, `canGradeForClass`, `canStaffAccessStudent` (dùng `passesScope` nội bộ) |
+| `lib/auth/actor.ts` | Kiểu `Actor` mà `scopedDb` nhận — `isSuperAdmin`, `isHoLevel`, `visibleCenterIds`, `permissions` |
+| `lib/soft-delete.ts` | `injectSoftDelete` — bọc chung vào base `db`, tách riêng để tránh circular import với `db-scope.ts` |
+| `lib/eslint/db-import-allowlist.mjs` | Whitelist ~219 file được phép import `@/lib/db` trần (di sản trước A0-04); mục tiêu → 0 |
+
+**Mục tiêu kiến trúc:** CS1 **không bao giờ** thấy dữ liệu CS2 và ngược lại. Kiểm tra bắt buộc trong CI (xem test `[A0-04]` bên dưới).
+
+---
+
+## Cơ chế scopedDb
+
+`scopedDb(actor)` trả về một **Prisma Client Extension** (`db.$extends(...)`) — không phải proxy ES6, không dùng middleware. Extension ghi đè 6 method query (`findMany`, `findFirst`, `findFirst​OrThrow`, `count`, `aggregate`, `groupBy`) để chèn `where centerId IN [...]` trước khi query được gửi đến Postgres. `findUnique` xử lý hậu kỳ (trả `null` nếu record nằm ngoài scope — chặn IDOR).
+
+```ts
+// lib/db-scope.ts
+export function scopedDb(actor: Actor, opts?: { bypass?: boolean }) {
+  const bypass = opts?.bypass ?? false;
+  return db.$extends({
+    query: {
+      $allModels: {
+        async findMany({ model, args, query }) {
+          return query(bypass ? args : injectScope(model, args, actor));
+        },
+        async findFirst({ model, args, query }) {
+          return query(bypass ? args : injectScope(model, args, actor));
+        },
+        async count({ model, args, query }) {
+          return query(bypass ? args : injectScope(model, args, actor));
+        },
+        async aggregate({ model, args, query }) {
+          return query(bypass ? args : injectScope(model, args, actor));
+        },
+        async groupBy({ model, args, query }) {
+          return query(bypass ? args : injectScope(model, args, actor));
+        },
+        async findUnique({ model, args, query }) {
+          // Soft-delete do base `db` lo; chỉ chặn IDOR ở đây.
+          const r = await query(args);
+          if (bypass) return r;
+          return passesScope(model, r as { centerId?: string \| null } \| null, actor)
+            ? r
+            : null;
+        },
+      },
+    },
+  });
+}
+```
+
+**Soft-delete** (`deletedAt: null`) được xử lý ở tầng base `db` (qua `lib/soft-delete.ts`) nên `scopedDb` **không lặp lại** — hai lớp filter này tách biệt hoàn toàn.
+
+### injectScope — chèn filter centerId
+
+```ts
+// lib/db-scope.ts
+export function injectScope<A>(model: string, args: A, actor: Actor): A {
+  if (!SCOPED_MODELS.has(model) || bypassesScope(actor)) return args;
+
+  const visibleCenters = getModelVisibleCenterIds(model, actor);
+  if (visibleCenters === "ALL") return args;
+
+  const a = (args ?? {}) as { where?: unknown };
+  const scopeWhere = { centerId: { in: visibleCenters } };
+  return { ...a, where: a.where ? { AND: [a.where, scopeWhere] } : scopeWhere } as A;
+}
+```
+
+Điểm quan trọng:
+- `where` hiện hữu của call-site **không bị mất** — gộp qua `AND`.
+- `where: {}` (rỗng, cố lấy tất cả) vẫn bị AND với scope filter.
+- `visibleCenterIds = []` (user không thuộc cơ sở nào) → `centerId IN []` → trả 0 record (an toàn).
+
+### SCOPED_MODELS — model nào bị scope
+
+```ts
+// lib/db-scope.ts
+export const SCOPED_MODELS = new Set<string>([
+  "Lead", "Order", "Student", "Class", "ClassGroup", "TrialClass", "Room", "Holiday",
+  "InventoryAudit", "StockBalance", "StockMovement", "Employee", "EmployeeCheckin",
+  "CenterDayChecklist", "MakeupNeed", "Notification", "ShiftRegistration",
+  "SataCoinTransaction", "StudentCareTask", "StudentCenterHistory", "StudentRiskAlert",
+  "Survey", "SurveyResponse", "TimesheetAdjustmentRequest",
+  "MessengerConversation", // R1-01 — hội thoại CRM theo cơ sở
+  "Payment",              // R7-04 — khoản thanh toán theo cơ sở
+  "TrialClassV2",         // R7-02 — lớp trải nghiệm theo cơ sở
+]);
+```
+
+Model có `centerId` nhưng **không** bị auto-scope gồm `SCOPE_EXEMPT`: `OrgUnit` (hạ tầng tổ chức), `User` (identity toàn cục), `LeadAssignmentConfig`, `SataCoinRule`, `FacebookPageMapping`, `WorkShiftConfig`, `RevenueTarget`, `ReportCard`, `EvaluationRound` (hai cái cuối là tech-debt — xem chú thích trong code).
+
+Test CI (`[A0-04-T12-01]`) **bắt buộc mọi model có `centerId` phải xuất hiện trong đúng 1 trong 2 set** — thêm model mới có `centerId` mà không khai báo sẽ làm CI đỏ.
+
+---
+
+## passesScope — chặn IDOR cho findUnique
+
+`findUnique` không hỗ trợ `WHERE` tổng hợp nên Prisma Extension gọi query gốc rồi kiểm tra kết quả **hậu kỳ**:
+
+```ts
+// lib/db-scope.ts
+export function passesScope(
+  model: string,
+  record: { centerId?: string \| null } \| null \| undefined,
+  actor: Actor,
+): boolean {
+  if (!record) return false;
+  if (!SCOPED_MODELS.has(model) || bypassesScope(actor)) return true;
+
+  const visibleCenters = getModelVisibleCenterIds(model, actor);
+  if (visibleCenters === "ALL") return true;
+
+  return record.centerId != null && visibleCenters.includes(record.centerId);
+}
+```
+
+Hành vi theo test (`lib/db-scope.test.ts`):
+
+| Tình huống | Kết quả |
+|---|---|
+| CENTER_MANAGER@CS1 đọc Lead của CS1 | `true` — đúng cơ sở |
+| CENTER_MANAGER@CS1 đọc Lead của CS2 | `false` — trả `null`, chặn IDOR |
+| HO_ACCOUNTANT đọc bất kỳ record | `true` — cross-center |
+| SUPER_ADMIN đọc bất kỳ record | `true` — bypass hoàn toàn |
+| Record `centerId = null` + user cơ sở | `false` — an toàn (không lộ record chưa gán center) |
+| Record `centerId = null` + HO | `true` — HO đọc config toàn hệ thống được |
+
+---
+
+## Quy tắc scope — ai thấy gì
+
+```ts
+// lib/db-scope.ts
+function bypassesScope(actor: Actor): boolean {
+  return actor.isSuperAdmin;
+}
+
+export function getModelVisibleCenterIds(model: string, actor: Actor): "ALL" | string[] {
+  if (actor.isSuperAdmin) return "ALL";
+  // ... (xem chi tiết bên dưới)
+  return actor.isHoLevel ? "ALL" : actor.visibleCenterIds;
+}
+```
+
+Tóm tắt quy tắc:
+
+| Loại actor | Tầm nhìn |
+|---|---|
+| `SUPER_ADMIN` | Bypass hoàn toàn (`bypassesScope → true`) |
+| HO level (`isHoLevel = true`) | `"ALL"` — cross-center theo chức năng |
+| Cơ sở (CENTER\_MANAGER@CS1 v.v.) | `visibleCenterIds` = `["c1"]` — chỉ cơ sở mình |
+| User không thuộc cơ sở nào | `[]` — không xem được gì |
+
+`getModelVisibleCenterIds` còn tham chiếu `actor.permissions` để tính scope theo action của model cụ thể (ví dụ HO_SALE có `leads:view-all` scope CENTER → chỉ nhìn thấy center được phân):
+
+```ts
+for (const p of actor.permissions) {
+  if (prefixes.some((prefix) => p.action.startsWith(prefix))) {
+    if (p.centerScope === "ALL") { hasAll = true; break; }
+    else if (Array.isArray(p.centerScope)) {
+      p.centerScope.forEach((c) => allowedCenters.add(c));
+    }
+  }
+}
+// per-user grantsAllow → coi như ALL (exception toàn cục)
+```
+
+---
+
+## Flow: query → scopedDb → Postgres
+
+```mermaid
+flowchart LR
+    A["Server Action / RSC\nscopedDb(actor).lead.findMany(args)"]
+    B{"SCOPED_MODELS\n& !bypass?"}
+    C["injectScope:\n{ AND: [args.where, { centerId: { in: visibleCenterIds } }] }"]
+    D["Prisma Extension\n→ query(scoped_args)"]
+    E[(Postgres\nfilter tầng DB)]
+
+    A --> B
+    B -- "Model không scope\nhoặc SUPER_ADMIN" --> D
+    B -- "Model scope\n+ user cơ sở" --> C --> D --> E
+```
+
+Với `findUnique`:
+
+```mermaid
+flowchart LR
+    A["scopedDb(actor).lead.findUnique({ where: { id } })"]
+    B["query(args) — không có scope filter"]
+    C{"passesScope?\nrecord.centerId ∈ visibleCenterIds"}
+    D["trả record"]
+    E["trả null\n(chặn IDOR)"]
+
+    A --> B --> C
+    C -- "true" --> D
+    C -- "false" --> E
+```
+
+---
+
+## Ngoại lệ có kiểm soát: học bù liên cơ sở
+
+**R7-08 (QĐ-O2):** Học bù liên cơ sở cần đọc lớp/buổi/nhu cầu bù ở cơ sở *khác* để gợi ý và xếp bù. Thay vì nới toàn bộ scope, `withMakeupException` chỉ nới cho whitelist hẹp:
+
+```ts
+// lib/db-scope.ts
+export const MAKEUP_EXCEPTION_MODELS = new Set<string>([
+  "Class",        // lớp đích ở cơ sở khác
+  "ClassSession", // buổi ứng viên (vốn không scoped)
+  "Lesson",       // bài giảng (không scoped)
+  "MakeupNeed",   // nhu cầu bù: GV cơ sở đích đọc HS bù
+]);
+
+export function withMakeupException(actor: Actor) {
+  const bypass = bypassesScope(actor);
+  const inject = <A>(model: string, args: A): A =>
+    bypass || MAKEUP_EXCEPTION_MODELS.has(model) ? args : injectScope(model, args, actor);
+  return db.$extends({
+    query: {
+      $allModels: {
+        async findMany({ model, args, query }) { return query(inject(model, args)); },
+        // ... (findFirst, count, aggregate, groupBy — cùng pattern)
+        async findUnique({ model, args, query }) {
+          const r = await query(args);
+          if (bypass || MAKEUP_EXCEPTION_MODELS.has(model)) return r;
+          return passesScope(model, r as { centerId?: string \| null } \| null, actor)
+            ? r : null;
+        },
+      },
+    },
+  });
+}
+```
+
+**Bảo đảm cách ly (AC6):** `Lead`, `Order`, `Student`, `Payment` **không** trong `MAKEUP_EXCEPTION_MODELS` → vẫn bị cách ly nguyên vẹn. Test `[R7-08-AC6]` xác nhận:
+
+```ts
+// lib/db-scope.test.ts
+it("Lead/Order/Student/Payment KHÔNG nằm trong exception → vẫn cách ly cơ sở", () => {
+  for (const m of ["Lead", "Order", "Student", "Payment"]) {
+    expect(isMakeupExceptionModel(m)).toBe(false);
+    expect(injectScope(m, {}, center)).toEqual({ where: { centerId: { in: ["c1"] } } });
+  }
+});
+```
+
+**Phạm vi sử dụng:** chỉ gọi trong `lib/makeup/service.ts` + roster điểm danh học bù (`/admin/hoc-bu/`). Exception là **function-scoped** — client Prisma được trả về bởi `withMakeupException` mới có nới scope; `scopedDb` thông thường không bị ảnh hưởng.
+
+**Ghi audit bypass toàn bộ:** khi dùng `scopedDb(actor, { bypass: true })` (dành cho job hạ tầng), cần gọi kèm:
+
+```ts
+// lib/db-scope.ts
+export async function logScopeBypass(actor: Actor, reason: string): Promise<void> {
+  await logRbacAudit({
+    entity: "ROLE",
+    entityId: actor.userId,
+    action: "UPDATE",
+    actorId: actor.userId,
+    actorName: "scopedDb-bypass",
+    reason: `SCOPE_BYPASS: ${reason}`,
+  });
+}
+```
+
+---
+
+## Quan hệ với RBAC — scopedDb ≠ can()
+
+Hai lớp bảo vệ **độc lập và bổ sung cho nhau**:
+
+| \| | `scopedDb(actor)` | `can(actor, action, target)` |
+|---|---|---|
+| Mục đích | Cách ly **dữ liệu** theo cơ sở (data isolation) | Cho phép **hành động** (authorization) |
+| Tầng | Prisma query — tự động, không thể bỏ qua | Server Action / API route — phải gọi tường minh |
+| Câu hỏi | "CS1 có quyền *nhìn thấy* record này không?" | "Actor có quyền *thực hiện* hành động này không?" |
+| Ví dụ | `findMany Lead` → tự lọc `centerId IN [c1]` | `assertCan(actor, 'leads:edit')` ném lỗi nếu thiếu quyền |
+| Bypass | `isSuperAdmin` hoặc `opts.bypass = true` + audit | `isSuperAdmin` bypass mọi check trong `can()` |
+
+`lib/auth/lms-scope.ts` là ví dụ kết hợp: `canManageClass` gọi `passesScope("Class", ...)` (cách ly cơ sở) **và** `isManagerActor || actor.assignedClassIds.has(classId)` (ownership LMS) — cả hai điều kiện phải thỏa.
+
+---
+
+## Trạng thái enforce hiện tại
+
+**Đã dùng `scopedDb`:**
+- `app/(admin)/admin/sessions/[id]/_actions.ts` — điểm danh buổi học
+- `app/(admin)/admin/payments/_actions.ts` — khoản thanh toán
+- `app/(admin)/admin/trial-classes/` (page + actions) — lớp trải nghiệm
+- `lib/portal/billing.ts`, `lib/finance/debt.ts`, `lib/org/org-tree.ts` — các lib nghiệp vụ
+- `lib/actions/factory.ts` — action factory tổng quát
+
+**Còn import `@/lib/db` trần (di sản trước A0-04):**
+File `lib/eslint/db-import-allowlist.mjs` liệt kê ~219 file được phép tạm thời. Mỗi file migrate sang `scopedDb(actor)` xong thì **xóa khỏi allowlist**. ESLint sẽ chặn mọi file mới cố import `@/lib/db` trực tiếp từ `app/(admin)` hoặc `app/(portal)` (mục tiêu → 0 entry trong allowlist).
+
+**Tech-debt ghi chú rõ trong code (`SCOPE_EXEMPT`):**
+- `ReportCard`, `EvaluationRound` — `centerId` nullable và có round `TEACHER_EVAL` toàn hệ thống (centerId = null); nếu auto-scope sẽ ẩn nhầm. Hiện dùng scope-check thủ công trong `lib/lms/*` + `lib/eval/*`. TODO: chuyển sang `SCOPED_MODELS` khi 2 model này center-scope hẳn.
+
+---
+
+## Liên kết
+
+- [RBAC động (OrgUnit + scopedDb)](/auth/rbac-v2/) — model phân quyền, OrgUnit tree, `can()` v2
+- [Điểm danh & học bù liên cơ sở](/lms/diem-danh-hoc-bu/) — luồng dùng `withMakeupException`

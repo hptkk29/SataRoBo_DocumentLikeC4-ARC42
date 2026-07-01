@@ -1,0 +1,197 @@
+---
+title: "Website công khai — Trang & Marketing"
+description: Bản đồ đầy đủ các trang public site satarobo.vn — nguồn dữ liệu RSC, ISR, UI animation, header/footer, CTA nổi và campaign popup.
+sidebar:
+  order: 1
+---
+
+> Tài liệu này mô tả **website công khai** (`satarobo.vn`) của Sata Robo — route group `app/(public)/`. Mọi mô tả lấy thẳng từ code trong `app/(public)/` và `components/public/`.
+
+## 1. Bản đồ trang public
+
+| Route | File | Mô tả | Nguồn dữ liệu | `revalidate` |
+|---|---|---|---|---|
+| `/` | `app/(public)/page.tsx` | Trang chủ — Hero, 2 khóa học, testimonial | `db.course` + `getTestimonials("home")` | 60 s |
+| `/khoa-hoc` | `app/(public)/khoa-hoc/page.tsx` | Danh sách 2 khóa + bảng so sánh + cam kết | `db.course` | 60 s |
+| `/khoa-hoc/[slug]` | `app/(public)/khoa-hoc/[slug]/page.tsx` | Chi tiết khóa học (giá, lộ trình, CTA tư vấn) | `getCourseBundle(slug)` + `getCoursePackageFromDb(slug)` — ưu tiên DB, fallback hardcode | 60 s |
+| `/vinh-danh` | `app/(public)/vinh-danh/page.tsx` | Trang vinh danh nhân sự (index) | `db.honor` | 300 s |
+| `/vinh-danh/tat-ca` | `app/(public)/vinh-danh/tat-ca/page.tsx` | Lưới toàn bộ honor records | `db.honor` | 300 s |
+| `/vinh-danh/[slug]` | `app/(public)/vinh-danh/[slug]/page.tsx` | Trang cá nhân **hoặc** category (dual-branch) | `db.honor.findUnique` + `CATEGORY_SLUG_MAP` | 300 s |
+| `/tin-tuc` | `app/(public)/tin-tuc/page.tsx` | Danh sách bài viết (grid, isFeatured lên đầu) | `db.news.findMany` | 60 s |
+| `/tin-tuc/[slug]` | `app/(public)/tin-tuc/[slug]/page.tsx` | Chi tiết bài viết + related posts | `db.news.findUnique` | 60 s |
+| `/tin-tuc/category/[slug]` | `app/(public)/tin-tuc/category/[slug]/page.tsx` | Lọc bài theo category | `db.news` filter category | 60 s |
+| `/tin-tuc/tag/[slug]` | `app/(public)/tin-tuc/tag/[slug]/page.tsx` | Lọc bài theo tag | `db.news` filter tags | 60 s |
+| `/tuyen-dung` | `app/(public)/tuyen-dung/page.tsx` | Danh sách vị trí đang tuyển | `db.jobPosting` (status=OPEN) | 60 s |
+| `/tuyen-dung/[slug]` | `app/(public)/tuyen-dung/[slug]/page.tsx` | Chi tiết việc làm + apply sidebar | `db.jobPosting.findUnique` | 60 s |
+| `/hoc-cu` | `app/(public)/hoc-cu/page.tsx` | Học cụ Robotics ZMROBO (Alpha/Beta/Intelligence Storm) | `db` (ProductKit) | 60 s |
+| `/ve-chung-toi` | `app/(public)/ve-chung-toi/page.tsx` | Câu chuyện thương hiệu, tầm nhìn, giá trị cốt lõi | Static (không có DB read riêng) | N/A |
+| `/lien-he` | `app/(public)/lien-he/page.tsx` | Form tư vấn + thông tin 2 cơ sở + bản đồ | `operationalLocations()` + `upcomingLocations()` từ `lib/locations` | 60 s |
+| `/chinh-sach-bao-mat` | `app/(public)/chinh-sach-bao-mat/page.tsx` | Chính sách bảo mật (NĐ 13/2023) | Static Markdown | N/A |
+| `/chinh-sach-hoan-tra` | `app/(public)/chinh-sach-hoan-tra/page.tsx` | Chính sách hoàn trả học phí | Static | N/A |
+| `/dieu-khoan-su-dung` | `app/(public)/dieu-khoan-su-dung/page.tsx` | Điều khoản sử dụng | Static | N/A |
+| `/quyen-rieng-tu` | `app/(public)/quyen-rieng-tu/page.tsx` | Trung tâm quyền riêng tư (Privacy Center) | Static | N/A |
+
+> **Lưu ý `revalidate`:** Tất cả trang dynamic dùng `export const revalidate = 60` (list) hoặc `300` (vinh-danh). Khi admin sửa nội dung, trang public cập nhật trong tối đa 60–300 giây mà không cần deploy lại.
+
+## 2. Động cơ hiển thị — Server Component + ISR
+
+Tất cả trang trong `app/(public)/` đều là **async Server Component** mặc định. Dữ liệu fetch trực tiếp qua `db` (Prisma singleton từ `@/lib/db`):
+
+```ts
+// app/(public)/page.tsx — ví dụ trang chủ
+export const revalidate = 60;
+
+export default async function Page() {
+  const rows = await db.course.findMany({
+    where: { isPublished: true, slug: { in: ["laptrinhrobot", "luyenthirobosim"] } },
+    orderBy: { displayOrder: "asc" },
+    select: { id: true, slug: true, name: true, shortDescription: true, thumbnail: true },
+  }).catch(() => []);
+
+  const testimonialRows = await getTestimonials("home");
+  // ...
+  return <HomePage courses={courses} testimonials={testimonials} />;
+}
+```
+
+Không có `useEffect` cho data fetching. Không có API route trung gian cho reads. Pattern này áp dụng nhất quán cho tất cả trang list và detail.
+
+## 3. Dynamic pages — generateStaticParams / generateMetadata
+
+Các trang `[slug]` dùng SSG + ISR:
+
+```ts
+// app/(public)/tin-tuc/[slug]/page.tsx — ví dụ blog post
+export const revalidate = 60;
+
+export async function generateStaticParams() {
+  const posts = await db.news
+    .findMany({ where: { isPublished: true }, select: { slug: true } })
+    .catch(() => []);
+  return posts.map((p) => ({ slug: p.slug }));
+}
+
+export async function generateMetadata({ params }: Params): Promise<Metadata> {
+  const { slug } = await params;
+  const post = await db.news.findUnique({
+    where: { slug },
+    select: { title: true, seoTitle: true, excerpt: true, seoDescription: true, coverImage: true },
+  }).catch(() => null);
+
+  const title = post?.seoTitle ?? post?.title ?? "";
+  return {
+    title,
+    description: post?.seoDescription ?? post?.excerpt ?? "",
+    openGraph: { title, url: `https://satarobo.vn/tin-tuc/${slug}`, type: "article", locale: "vi_VN" },
+    alternates: { canonical: `https://satarobo.vn/tin-tuc/${slug}` },
+  };
+}
+```
+
+**Tóm tắt pattern chung cho `[slug]`:**
+
+| Trang | `generateStaticParams` | `revalidate` |
+|---|---|---|
+| `/khoa-hoc/[slug]` | `VALID_COURSE_SLUGS` (hardcoded list) | 60 s |
+| `/tin-tuc/[slug]` | `db.news` (isPublished: true) | 60 s |
+| `/vinh-danh/[slug]` | `db.honor` (isPublished) + `CATEGORY_SLUG_MAP` keys | 300 s |
+| `/tuyen-dung/[slug]` | `db.jobPosting` (status: OPEN) | 60 s |
+
+**Đặc biệt `/khoa-hoc/[slug]`**: ưu tiên DB content (`getCoursePackageFromDb`) cho giá và nội dung; fallback sang hardcode `courses-details.ts` nếu DB không có. Slug `laptrinhrobot` và `luyenthirobosim` là reserved — route này redirect `notFound()` cho 2 slug đó (chúng có route riêng ở `(legacy)/`).
+
+## 4. Animation budget — Magic UI + Motion (CLIENT only)
+
+Theo `.claude/rules/client-site.md` và `.claude/rules/ui-libraries.md`:
+
+| Trang / section | Animation dùng | Component |
+|---|---|---|
+| `/khoa-hoc` Hero | `<Particles>` (quantity=40) + `<FadeIn>` | `components/magic/particles` + `components/motion/fade-in` |
+| `/khoa-hoc` Course cards | `<RevealOnScroll direction="up">` + `<BorderBeam>` on hover | `components/motion/reveal-on-scroll` + `components/magic/border-beam` |
+| `/khoa-hoc` Final CTA | `<Particles>` (quantity=30, color white) + `<FadeIn>` | idem |
+| `/ve-chung-toi` | `HeroParticles`, `Sparkles`, `GlowOrb` (design-system wrappers) | wrapper dùng Magic UI bên trong |
+| `/tin-tuc`, `/tuyen-dung`, `/lien-he` | CSS transition Tailwind chỉ (hover scale/shadow) | Không animation JS |
+| Legal pages | Không animation | — |
+
+**Giới hạn bắt buộc:**
+- Max duration: **600 ms**.
+- `<RevealOnScroll>` luôn `viewport={{ once: true }}` — không animate lặp.
+- Admin pages: chỉ CSS transition Tailwind, không import Magic UI / Framer Motion.
+
+## 5. Layout trang public — components được mount
+
+`app/(public)/layout.tsx` mount lần lượt (theo thứ tự DOM):
+
+```
+<Header />          — sticky top-0 z-50 — nav + logo + hotline + CTA nút desktop
+<main>{children}</main>
+<SiteFooter />      — bg-gray-900, grid 5 cột: logo/mô tả + nav × 3 + cơ sở
+<FloatingCta />     — desktop-only (lg:flex); Zalo per-center + "Đăng ký miễn phí"
+<StickyMobileCta /> — mobile-only (lg:hidden); bottom bar full-width
+<CampaignPopup20Suat /> — z-[110]; xuất hiện sau 15 s, campaign window 15/5/2026–31/12/2026
+<CookieConsent />   — z-[70]; banner consent NĐ 13/2023/NĐ-CP
+```
+
+### 5.1 Header (`components/public/header.tsx`)
+
+- Client Component (`'use client'`), sticky, scroll-aware (shadow khi `scrollY > 8`).
+- Nav links cứng: Trang chủ · Về chúng tôi · Khoá học · Học cụ · Tin tức · Tuyển dụng · Liên hệ (Vinh danh tạm ẩn).
+- Mobile: `<MobileNavDrawer />` (drawer F-UI-4 thay Sheet).
+- Desktop: hiển thị hotline cả 2 cơ sở từ `SATA_ROBO_CONTACT_CENTERS` + nút "Đăng ký tư vấn" → `/lien-he?free-trial=true`.
+- Hydration-safe: `isActive` trả `false` đến khi `mounted=true` để tránh mismatch SSR/client.
+
+### 5.2 FloatingCta (`components/public/floating-cta.tsx`)
+
+- Desktop-only (`hidden lg:flex`), fixed bottom-right, z-40.
+- Ẩn trên: `/khoa-hoc/laptrinhrobot`, `/khoa-hoc/luyenthirobosim`, `/admin`, `/login` (các trang có CTA riêng).
+- 1 nút Zalo per-center + 1 nút "Đăng ký miễn phí".
+
+### 5.3 CampaignPopup20Suat (`components/public/campaign-popup-20-suat.tsx`)
+
+- Modal z-[110], xuất hiện sau **15 000 ms** kể từ khi page load.
+- Chỉ hiển thị trong window `CAMPAIGN_START = 2026-05-15` → `CAMPAIGN_END = 2026-12-31`.
+- Đã dismiss trong session → không hiện lại (`sessionStorage`).
+- Ngày khai giảng tự rolling theo `getNextOpeningDate` / `getNextMondayOpeningDate` từ `lib/opening-date.ts`.
+- 2 đợt khai giảng (Thứ 7 + Thứ 2), áp dụng cả 2 cơ sở.
+
+### 5.4 CookieConsent (`components/public/cookie-consent.tsx`)
+
+- Client Component, hiển thị khi `readConsent() === null` hoặc version cũ.
+- 3 lựa chọn: Chấp nhận tất cả · Chỉ cần thiết · Tuỳ chỉnh (toggle per-category).
+- 3 nhóm cookie: **necessary** (always on) · **analytics** (GA4) · **marketing** (Meta Pixel).
+- Xem chi tiết cơ chế consent tại [SEO & Tracking](/public/seo-tracking/).
+
+### 5.5 BfcacheReloadFix (`components/public/bfcache-reload-fix.tsx`)
+
+- Workaround cho bug Next.js 16 App Router + Chrome bfcache: khi user bấm "Back" từ `(legacy)/` sang `(public)/`, CSS link tags có thể biến mất.
+- Lắng nghe `pageshow` event — nếu `event.persisted = true` → `window.location.reload()`.
+- Component không render UI, chỉ attach event listener.
+
+## 6. Legacy domain redirect (`proxy.ts`)
+
+`proxy.ts` (middleware chạy trên mọi request) xử lý 3 host:
+
+| Host | Loại | Hành động |
+|---|---|---|
+| `satarobo.vn` / `www.satarobo.vn` | `public` | `decideRoute()` → phục vụ bình thường |
+| `admin.satarobo.vn` | `admin` | `decideRoute()` + header `X-Robots-Tag: noindex, nofollow` |
+| `hocvien.satarobo.vn` | `portal` | `decideRoute()` |
+| `*.vercel.app` (production) | canonicalize | Redirect 308 về đúng host canonical |
+
+**Redirect legacy domains**: 2 domain cũ (`laptrinhrobot.vn`, `luyenthirobosim.vn`) được xử lý ở tầng DNS/Vercel (trỏ về `satarobo.vn`), không cần middleware riêng. Trong `proxy.ts`, slug `laptrinhrobot` và `luyenthirobosim` ở path `/khoa-hoc/[slug]` được guard để không intercept route legacy group riêng.
+
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Vercel Edge (proxy.ts)
+    participant RSC (Next.js)
+    participant DB (Prisma / Supabase)
+
+    Browser->>Vercel Edge (proxy.ts): GET satarobo.vn/tin-tuc/bai-viet-abc
+    Vercel Edge (proxy.ts)->>Vercel Edge (proxy.ts): detectHost() = "public"
+    Vercel Edge (proxy.ts)->>Vercel Edge (proxy.ts): decideRoute() → { type: "next" }
+    Vercel Edge (proxy.ts)->>RSC (Next.js): forward request
+    RSC (Next.js)->>DB (Prisma / Supabase): db.news.findUnique({ where: { slug } })
+    DB (Prisma / Supabase)-->>RSC (Next.js): post data
+    RSC (Next.js)-->>Browser: HTML (SSR + ISR cached 60s)
+    Note over Browser,RSC (Next.js): Lần sau trong 60s → Vercel trả cache không gọi DB
+```

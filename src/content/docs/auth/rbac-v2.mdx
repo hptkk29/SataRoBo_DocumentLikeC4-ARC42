@@ -1,0 +1,431 @@
+---
+title: "Auth chi tiết — RBAC động v2 (OrgUnit + scope)"
+description: Cơ chế phân quyền đích của Sata Robo — cây OrgUnit, RoleDef/RolePermission/UserOrgRole trong DB, thuật toán can() v2 ALLOW-wins, và shadow mode song song với v1 matrix.
+sidebar:
+  order: 5
+---
+
+> Tài liệu này đào sâu lớp RBAC động (v2) đang chạy **shadow** bên cạnh matrix tĩnh v1. Mọi mô tả lấy thẳng từ code: `lib/org/`, `lib/auth/actor.ts`, `lib/auth/can.ts`, `lib/auth/rbac-service.ts`, `lib/auth/check-permission.ts`, `lib/auth/permission-eval.ts`, `lib/auth/shadow-compare.ts`, `lib/auth/shadow-report.ts`, `lib/auth/system-actor.ts`, `lib/flags.ts` và `prisma/schema.prisma`.
+
+## Vị trí code
+
+| File | Vai trò |
+|---|---|
+| `lib/flags.ts` | `isRbacV2Enabled()` — feature flag env-driven |
+| `lib/org/types.ts` | `OrgUnitType`, `OrgUnitNode` (domain thuần, không phụ thuộc Prisma) |
+| `lib/org/org-tree.ts` | Thuật toán cây thuần: `getChildren`, `getDescendants`, `getSubtreeCenterIds`, `getSubtreeOrgUnitIds`, `getAncestors`, `selectableOrgUnits` |
+| `lib/org/orgunit-rules.ts` | Validation rules V1–V8: code, ROOT duy nhất, cycle check, centerId chỉ cho CENTER |
+| `lib/org/org-service.ts` | Tầng DB-backed: CRUD OrgUnit + map `Center.id ↔ OrgUnit.id` (2-phase) |
+| `lib/org/assignment-service.ts` | `EmployeeOrgAssignment` CRUD — nhân sự/kiêm nhiệm, KHÔNG sinh quyền |
+| `lib/auth/actor.ts` | `buildActor()` (thuần) + `resolveActor()` (DB, `React.cache`) — type `Actor`, `PermEntry`, `Target` |
+| `lib/auth/can.ts` | `can(actor, action, target?)` v2 — ALLOW-wins, `assertCan()`, `getEffectivePermissions()` |
+| `lib/auth/rbac-service.ts` | Mutation RBAC: CRUD `RoleDef`, `setRolePermissions`, `assignUserOrgRole`, `revokeUserOrgRole` |
+| `lib/auth/permission-eval.ts` | `evaluatePermission()` — lõi thuần chạy v1+v2 song song + callback shadow |
+| `lib/auth/shadow-compare.ts` | `decidePermission()` — log warn khi v1≠v2, trả v1 (flag OFF) hoặc v2 (flag ON) |
+| `lib/auth/shadow-report.ts` | `recordPermissionShadow()` → ghi `RbacShadowDiff`; `isSafeToEnableRbacV2()` |
+| `lib/auth/check-permission.ts` | `checkPermission(action, target?)` — điểm vào runtime duy nhất |
+| `lib/auth/system-actor.ts` | `SYSTEM_ACTOR` — Actor hệ thống cho cron/webhook (bypass scope, `isSuperAdmin=true`) |
+
+### Trạng thái hiện tại: RBAC_V2_ENABLED mặc định OFF
+
+`lib/flags.ts`:
+
+```ts
+export function isRbacV2Enabled(): boolean {
+  return process.env.RBAC_V2_ENABLED === "true";
+}
+```
+
+**Runtime vẫn trả kết quả v1 (matrix tĩnh `permissions.ts`).** V2 chạy song song để thu thập `RbacShadowDiff`. Điều kiện flip: report lệch = 0 trong N ngày sạch (`isSafeToEnableRbacV2()`). Rollback = đổi env tức thì.
+
+---
+
+## 1. Cây OrgUnit
+
+### Cấu trúc
+
+```mermaid
+flowchart TD
+    ROOT["ROOT — SataRobo (kỹ thuật, không chọn được)"]
+    HO["HO — Hội sở (cross-center theo chức năng)"]
+    CS1["CENTER CS1 — 211 Nguyễn Hữu Thọ"]
+    CS2["CENTER CS2 — 114 Hoàng Diệu"]
+
+    ROOT --> HO
+    ROOT --> CS1
+    ROOT --> CS2
+```
+
+**Quy tắc kiến trúc (Doc 15 OI-1):**
+- HO, CS1, CS2 là **ba node độc lập ngang hàng** dưới ROOT.
+- HO **không phải cha của CS1/CS2** — `getSubtreeCenterIds(HO)` trả `[]`.
+- Quyền cross-center của role HO-level **không đến từ subtree** mà do `buildActor()` xử lý riêng: nếu role tại node HO/ROOT thì `visibleCenterIds = mọi CENTER` và `isHoLevel = true`.
+- Mở cơ sở mới (CS3, CS4...) = thêm data `OrgUnit`, không sửa code.
+- `address` chỉ là thông tin, **không suy ra quan hệ quản lý** (HO và CS2 cùng địa chỉ vật lý nhưng là hai OrgUnit độc lập).
+
+### enum OrgUnitType (schema.prisma)
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `ROOT` | Gốc kỹ thuật duy nhất, không chọn được trong picker |
+| `HO` | Hội sở — cross-center theo chức năng |
+| `CENTER` | Cơ sở vận hành (có `centerId` trỏ Center cũ — phase A dual-write) |
+| `CAMPUS` | Cơ sở vệ tinh/phân hiệu |
+| `PARTNER` | Đối tác |
+| `FRANCHISE` | Nhượng quyền |
+
+`OrgUnitNode` domain thuần (`lib/org/types.ts`): `{ id, code, type, parentId, centerId?, isActive?, deletedAt? }`.
+
+### Hàm cây thuần (`lib/org/org-tree.ts`)
+
+| Hàm | Trả về |
+|---|---|
+| `getChildren(nodes, id)` | Con trực tiếp còn sống |
+| `getDescendants(nodes, id)` | Toàn bộ hậu duệ (BFS) |
+| `getSubtreeCenterIds(nodes, id)` | `centerId[]` của CENTER trong subtree; HO → `[]` |
+| `getSubtreeOrgUnitIds(nodes, id)` | `id[]` của MỌI node trong subtree (kể cả non-CENTER) |
+| `getAncestors(nodes, id)` | Đường từ node lên ROOT, gồm chính nó |
+| `isAncestor(nodes, a, b)` | `a` có là tổ tiên strict của `b` không |
+| `selectableOrgUnits(nodes, scope, opts)` | Đơn vị actor được phép chọn/lọc trong picker |
+
+---
+
+## 2. Mô hình RBAC động trong DB
+
+### ERD (từ schema.prisma)
+
+```mermaid
+erDiagram
+    RoleDef {
+        string id PK
+        string code UK "HO_ACCOUNTANT, CENTER_MANAGER..."
+        string name
+        boolean isSystem "SUPER_ADMIN, PARENT - không xóa/đổi code"
+        boolean isActive
+    }
+    RolePermission {
+        string roleId FK
+        string action "validate qua ACTION_REGISTRY"
+        ScopeType scopeType
+    }
+    UserOrgRole {
+        string userId
+        string orgUnitId
+        string roleId FK
+        datetime effectiveFrom
+        datetime effectiveTo "null = vô thời hạn"
+        AssignStatus status "ACTIVE/SUSPENDED/EXPIRED"
+        string grantedById "ai cấp - audit"
+    }
+    RbacAuditLog {
+        string id PK
+        string entity "ROLE/PERMISSION/ASSIGNMENT"
+        string action "CREATE/UPDATE/DELETE/ASSIGN/REVOKE"
+        string reason "bắt buộc"
+        json oldValues
+        json newValues
+    }
+
+    RoleDef ||--o{ RolePermission : "có N permission"
+    RoleDef ||--o{ UserOrgRole : "được gán cho users"
+    UserOrgRole }o--|| RoleDef : "roleId"
+```
+
+**Khóa chính `UserOrgRole`:** `(userId, orgUnitId, roleId)` — composite unique, upsert được.
+
+### enum ScopeType (schema.prisma)
+
+| ScopeType | Ý nghĩa | Điều kiện khớp trong `can()` v2 |
+|---|---|---|
+| `GLOBAL` | Toàn hệ thống, không cần target | Luôn `true` |
+| `CENTER` | Chỉ trong phạm vi cơ sở | `target.centerId` nằm trong `centerScope` của PermEntry (hoặc `centerScope === "ALL"` cho HO-level) |
+| `CLASS` | Chỉ lớp học được giao | `target.classId` có trong `actor.assignedClassIds` |
+| `OWN` | Chỉ bản ghi do chính mình tạo | `target.createdById === actor.userId` |
+| `CHILDREN` | Chỉ con của chính mình (portal) | `target.parentUserId === actor.userId` |
+| `ASSIGNED` | Được giao riêng (alias CLASS trong code hiện tại) | `target.classId` có trong `actor.assignedClassIds` |
+
+### enum AssignStatus (schema.prisma)
+
+`ACTIVE` · `SUSPENDED` · `EXPIRED`
+
+Role chỉ có hiệu lực khi `UserOrgRole.status === ACTIVE` và `RoleDef.isActive === true` và `effectiveFrom <= now <= effectiveTo` (hoặc `effectiveTo = null`).
+
+---
+
+## 3. Thuật toán `can()` v2
+
+### Bước 1 — `resolveActor()` (DB-backed, `lib/auth/actor.ts`)
+
+```ts
+export const resolveActor = cache(resolveActorUncached);
+
+async function resolveActorUncached(userId: string): Promise<Actor> {
+  const now = new Date();
+  const [rows, orgUnits, grants, classes] = await Promise.all([
+    db.userOrgRole.findMany({
+      where: {
+        userId,
+        status: "ACTIVE",
+        effectiveFrom: { lte: now },
+        OR: [{ effectiveTo: null }, { effectiveTo: { gte: now } }],
+      },
+      include: { role: { include: { permissions: true } } },
+    }),
+    db.orgUnit.findMany({ where: { deletedAt: null } }),
+    db.userPermissionGrant.findMany({ where: { userId }, select: { action: true, grant: true } }),
+    db.class.findMany({
+      where: { OR: [{ teacherId: userId }, { assistantId: userId }] },
+      select: { id: true },
+    }),
+  ]);
+  return buildActor({ userId, now, orgNodes, rows, grants, assignedClassIds });
+}
+```
+
+`React.cache` đảm bảo chỉ **1 lần query/request** dù nhiều component gọi `resolveActor()`.
+
+### Bước 2 — `buildActor()` (thuần, `lib/auth/actor.ts`)
+
+```ts
+export function buildActor(input: {
+  userId: string;
+  rows: UserOrgRoleRow[];
+  orgNodes: OrgUnitNode[];
+  grants?: { action: string; grant: "ALLOW" | "DENY" }[];
+  assignedClassIds?: string[];
+  now?: Date;
+}): Actor {
+  // 1. Lọc role ĐANG hiệu lực
+  const liveRows = input.rows.filter(
+    (r) =>
+      r.status === "ACTIVE" &&
+      r.role.isActive &&
+      r.effectiveFrom <= now &&
+      (r.effectiveTo == null || r.effectiveTo >= now),
+  );
+
+  // 2. Xác định SUPER_ADMIN và HO-level
+  const isSuperAdmin = liveRows.some(
+    (r) => r.role.code === "SUPER_ADMIN" && isHoRoot(orgById.get(r.orgUnitId)),
+  );
+  const isHoLevel = liveRows.some((r) => isHoRoot(orgById.get(r.orgUnitId)));
+
+  // 3. Với mỗi role, mở rộng visibleCenterIds + PermEntry[]
+  for (const r of liveRows) {
+    const node = orgById.get(r.orgUnitId);
+    const hoRoot = isHoRoot(node); // HO hoặc ROOT
+
+    // HO/ROOT: thấy mọi CENTER (cross-center theo chức năng)
+    // CENTER và con: chỉ thấy subtree
+    const rowCenters = hoRoot
+      ? everyCenter                                          // "ALL"
+      : getSubtreeCenterIds(input.orgNodes, r.orgUnitId);   // subtree
+
+    for (const p of r.role.permissions) {
+      permissions.push({
+        action: p.action,
+        scopeType: p.scopeType,
+        orgUnitId: r.orgUnitId,
+        roleCode: r.role.code,
+        centerScope: hoRoot ? "ALL" : rowCenters,
+      });
+    }
+  }
+
+  // 4. Per-user grants (UserPermissionGrant.grant === "ALLOW")
+  const grantsAllow = new Set(
+    (input.grants ?? [])
+      .filter((g) => g.grant === "ALLOW" && validActions.has(g.action))
+      .map((g) => g.action),
+  );
+
+  return { userId, isSuperAdmin, isHoLevel, orgRoles, permissions, visibleCenterIds, grantsAllow, assignedClassIds };
+}
+```
+
+### Bước 3 — `can(actor, action, target?)` (thuần, `lib/auth/can.ts`)
+
+```ts
+export function can(actor: Actor, action: string, target?: Target): boolean {
+  // SUPER_ADMIN bypass mọi check
+  if (actor.isSuperAdmin) return true;
+
+  // Per-user grant ALLOW (Sprint 5.3)
+  if (actor.grantsAllow.has(action)) return true;
+
+  // ALLOW-wins: chỉ cần 1 PermEntry khớp (không có DENY override — OI-7)
+  for (const p of actor.permissions) {
+    if (p.action === action && scopeMatches(p, actor, target)) return true;
+  }
+  return false;
+}
+```
+
+**`scopeMatches()`** theo từng `ScopeType`:
+
+```ts
+function scopeMatches(p: PermEntry, actor: Actor, target?: Target): boolean {
+  switch (p.scopeType) {
+    case "GLOBAL":   return true;
+    case "CENTER":
+      if (!target?.centerId) return false; // thiếu scope → an toàn = false
+      return (
+        p.centerScope === "ALL" ||
+        (Array.isArray(p.centerScope) && p.centerScope.includes(target.centerId))
+      );
+    case "OWN":      return !!target?.createdById && target.createdById === actor.userId;
+    case "CHILDREN": return !!target?.parentUserId && target.parentUserId === actor.userId;
+    case "CLASS":
+    case "ASSIGNED": return !!target?.classId && actor.assignedClassIds.has(target.classId);
+    default:         return false;
+  }
+}
+```
+
+### Ví dụ so sánh HO_ACCOUNTANT vs HO_SALE
+
+| Scenario | HO_ACCOUNTANT (scope CENTER) | HO_SALE (scope CENTER) |
+|---|---|---|
+| `can(actor, "invoices:view", { centerId: "cs1" })` | `true` (centerScope === "ALL") | `true` (centerScope === "ALL") |
+| `can(actor, "invoices:edit", { centerId: "cs1" })` | `true` (nếu role có permission `invoices:edit:CENTER`) | `false` (HO_SALE chỉ xem, không có permission edit) |
+| `can(actor, "leads:view", { centerId: "cs2" })` | Tùy permission | `true` nếu có `leads:view:CENTER` |
+
+---
+
+## 4. Shadow mode — song song v1 và v2
+
+### Luồng
+
+```mermaid
+flowchart TD
+    REQ["Request / Server Action"]
+    CP["checkPermission(action, target)\nlib/auth/check-permission.ts"]
+    V1["can() v1 — matrix tĩnh\nlib/auth/permissions.ts"]
+    V2["can() v2 — Actor từ DB\nlib/auth/can.ts"]
+    EVAL["evaluatePermission()\nlib/auth/permission-eval.ts"]
+    DECIDE["decidePermission()\nlib/auth/shadow-compare.ts"]
+    SHADOW["recordPermissionShadow()\nlib/auth/shadow-report.ts"]
+    DB["RbacShadowDiff (DB)"]
+    RESULT["Kết quả trả về"]
+
+    REQ --> CP
+    CP --> EVAL
+    EVAL --> V1
+    EVAL --> V2
+    V1 --> DECIDE
+    V2 --> DECIDE
+    DECIDE -->|v1 !== v2| SHADOW
+    SHADOW --> DB
+    DECIDE -->|flag OFF: v1\nflag ON: v2| RESULT
+```
+
+### `checkPermission()` (`lib/auth/check-permission.ts`)
+
+```ts
+export async function checkPermission(action: string, target?: Target): Promise<boolean> {
+  const session = await auth();
+  if (!session?.user) return false;
+  const actor = await resolveActor(session.user.id);
+  return evaluatePermission({
+    sessionUser: session.user,
+    actor,
+    action,
+    target,
+    flagOn: isRbacV2Enabled(),
+    onEvaluated: ({ v1, v2 }) => {
+      if (v1 !== v2) {
+        void recordPermissionShadow({ action, userId: actor.userId, v1, v2, targetKey });
+      }
+    },
+  });
+}
+```
+
+### `decidePermission()` (`lib/auth/shadow-compare.ts`)
+
+```ts
+export function decidePermission(params: {
+  action: string;
+  userId: string;
+  v1: boolean;
+  v2: boolean;
+  flagOn?: boolean;
+  logger?: ShadowLogger;
+}): boolean {
+  if (params.v1 !== params.v2) {
+    logger.warn(`[rbac-shadow] mismatch action=${params.action} user=${params.userId} v1=${params.v1} v2=${params.v2}`);
+  }
+  return flagOn ? params.v2 : params.v1; // flag OFF → trả v1 (an toàn)
+}
+```
+
+### Cổng bật flag (`lib/auth/shadow-report.ts`)
+
+```ts
+export async function isSafeToEnableRbacV2(opts?: {
+  minCleanDays?: number;
+}): Promise<{ safe: boolean; stats: ShadowDiffStats }> {
+  const stats = await getShadowDiffStats({ sinceDays: opts?.minCleanDays ?? 7 });
+  return { safe: stats.total === 0, stats };
+}
+```
+
+Bật `RBAC_V2_ENABLED=true` khi `isSafeToEnableRbacV2()` trả `{ safe: true }` — tức là **không có lệch nào trong 7 ngày gần nhất**. Rollback = xóa env var (tức thì, không cần deploy lại).
+
+---
+
+## 5. EmployeeOrgAssignment — nhân sự, KHÔNG sinh quyền
+
+`lib/org/assignment-service.ts`:
+
+```ts
+// ⚠️ KHÔNG sinh quyền — quyền CHỈ từ UserOrgRole (A0-02/03). Đây chỉ là dữ liệu nhân sự.
+```
+
+`EmployeeOrgAssignment` lưu thông tin **phân công/kiêm nhiệm** của nhân viên:
+
+| Trường | Ý nghĩa |
+|---|---|
+| `employeeId` | ID nhân viên |
+| `orgUnitId` | Đơn vị được phân công |
+| `assignmentType` | `PRIMARY \| SECONDARY \| SUPPORT \| SUBSTITUTE \| SHARED` |
+| `roleInOrg` | Mô tả vai trò nghiệp vụ (KHÔNG phải `RoleDef.code`) |
+| `effectiveFrom / effectiveTo` | Khoảng thời gian hiệu lực |
+| `allocationPercent` | 0–100 phân bổ chi phí/lương (cảnh báo nếu tổng > 100, không chặn) |
+| `status` | `ACTIVE \| SUSPENDED \| EXPIRED` |
+
+**Chỉ được 1 `PRIMARY` đang hiệu lực** cho mỗi nhân viên (validate trong `createAssignment()`).
+
+Mọi thay đổi assignment ghi `AuditLog` qua `writeAudit()`. Bảng này **không ảnh hưởng đến `can()`** — quyền chỉ đến từ `UserOrgRole`.
+
+---
+
+## 6. SYSTEM_ACTOR — dùng cho cron/webhook
+
+`lib/auth/system-actor.ts`:
+
+```ts
+export const SYSTEM_ACTOR: Actor = {
+  userId: "system",
+  isSuperAdmin: true,
+  isHoLevel: true,
+  orgRoles: [],
+  permissions: [],
+  visibleCenterIds: [],
+  visibleOrgUnitIds: [],
+  grantsAllow: new Set(),
+  assignedClassIds: new Set(),
+};
+```
+
+- `isSuperAdmin: true` → `can()` luôn trả `true` (bypass scope).
+- Dùng cho cron, webhook, DomainEvent dispatcher — không có request/session.
+- Mọi ghi audit dùng `actorId=null`, `actorName="System"` để truy vết rõ là máy.
+- **Không dùng `SYSTEM_ACTOR` thay cho user thật trong request.**
+
+---
+
+## Cross-links
+
+- [Phân quyền v1 (matrix tĩnh)](/auth/phan-quyen-v1/) — ma trận `can(role, action)` hiện tại (runtime flag OFF)
+- [scopedDb — cách ly cơ sở](/auth/scoped-db/) — `scopedDb(actor)` ép filter theo `visibleCenterIds`

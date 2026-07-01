@@ -1,0 +1,54 @@
+---
+title: Tổng quan CRM — Tuyển sinh
+description: Bản đồ hệ thống CRM Messenger-first của Sata Robo và các engine cấu tạo nên nó.
+sidebar:
+  order: 1
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> Bản đồ hệ thống **CRM** theo code thật (góc engine/domain). Phần UI/Server Action quản trị xem [Admin → CRM & Tuyển sinh](/admin/crm-tuyen-sinh/). Engine nằm ở `lib/crm/*`, `lib/lead/*`, `lib/trial/*`, `lib/tracking/meta-capi.ts`.
+
+## Drill-down C4 — 7 engine CRM
+
+<C4View view="crmDetail" height={560} />
+
+## Bản đồ engine → trang chi tiết
+
+| Engine | lib/ | Trang |
+|---|---|---|
+| **Phễu SR.QD.217 & Vòng đời Lead** | `leads/status.ts`, `crm/{lead-qualify,sla}.ts` | [→](/crm/phieu-lead/) |
+| **Nguồn lead, Webhook & Chống trùng** | `lead/{ingest,webhook,import,dedup}.ts`, `crm/{dedupe,meta-webhook,messenger-service,webhook-replay}.ts` | [→](/crm/nguon-lead/) |
+| **Chia & Bàn giao Lead** | `lead/{assign,auto-assign,assign-strategy}.ts`, `crm/handover.ts` | [→](/crm/chia-ban-giao/) |
+| **Học thử (Trial)** | `trial/service.ts`, `trials/status.ts` | [→](/crm/hoc-thu/) |
+| **Convert → Enrollment** | `crm/convert-lead-v2.ts`, `_handlers/lead-converted.ts` | [→](/crm/convert/) |
+| **Commission & Marketing ROAS** | `crm/{commission,funnel-query,marketing-report}.ts`, `tracking/meta-capi.ts` | [→](/crm/commission-roas/) |
+
+## Hành trình lead (data flow)
+
+```mermaid
+flowchart LR
+    Src[Nguồn: Form / FB / Google Form / Zalo / Messenger / Import] --> Dedup{Dedup phone 90 ngày}
+    Dedup -->|mới| Lead[(Lead — NEW)]
+    Dedup -->|trùng| Dup[LeadDuplicate + nối hội thoại]
+    Lead --> Assign[Chia: ROUND_ROBIN / CLOSE_RATE / MANUAL]
+    Assign --> Funnel[Phễu L1 → L2 → L3 + SLA]
+    Funnel --> Trial[Học thử trải nghiệm]
+    Trial --> Funnel
+    Funnel -->|REGISTERED + đã thanh toán| Convert[Convert v2 — idempotent]
+    Convert --> SIS[(Student + Enrollment + Order)]
+    Convert --> Comm[Commission 4 tầng]
+    Convert -.->|lead.converted| Events[[DomainEvent]]
+```
+
+## Sự thật cốt lõi (từ code)
+
+- **15 `LeadStatus`** chia 3 cấp phễu SR.QD.217 (L1 NEW/ASSIGNED → L2 8 trạng thái → L3 REGISTERED/ENROLLED). Guard cứng: `AWAITING_DECISION → REGISTERED` đòi `hasRecordedPayment`.
+- **Chống trùng 2 tầng**: tầng lead (phone trong cửa sổ `crm.dedupWindowDays` = 90 ngày + idempotency `eventId`); tầng convert (parent email+phone, student tên+DOB).
+- **Webhook verify 2 lớp**: shared secret + HMAC-SHA256 (Facebook `X-Hub-Signature-256`); production fail-closed, trả 200 cho lỗi nghiệp vụ để tránh provider retry bão hoà.
+- **Chia lead có thuật toán**: ROUND_ROBIN (openCount nhỏ nhất), CLOSE_RATE (`score = openCount / (0.5 + closeRate)`), MANUAL.
+- **Convert v2 idempotent**: key `convert:<leadId>:<sha256>` lưu `IdempotencyKey` trong transaction; CLAIM atomic chống 2 sale race; **chặn `PAYMENT_REQUIRED`** nếu chưa có payment RECORDED (trừ học bổng 100%).
+- **Commission 4 tầng** (QC 1% + Sale Admin 1% + Sale 4% + QL_TT 2% = 8% trần); **ROAS** = `revenue / spend` (L1 = MessengerConversation, L2 = qualifiedAt, L3 = convertedAt).
+- **Meta CAPI** server-side: hash SHA-256 phone/email, dedup với pixel qua `eventId`.
+
+→ Xem [Phễu & vòng đời lead](/crm/phieu-lead/) để bắt đầu.

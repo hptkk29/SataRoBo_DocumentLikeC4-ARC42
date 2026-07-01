@@ -1,0 +1,355 @@
+---
+title: "CRM chi tiết — Học thử (Trial)"
+description: Module lớp trải nghiệm V2 trong Admin — state machine, luồng end-to-end, và chỉ số báo cáo đọc thẳng từ code.
+sidebar:
+  order: 5
+---
+
+> Đào sâu module **Học thử / Lớp trải nghiệm** (`app/(admin)/admin/trial-classes/`) — hệ thống v2 thay thế model legacy `TrialClass`. Mọi mô tả lấy từ `lib/trial/service.ts`, `trial-classes/_actions.ts`, `lib/reports/trial.ts`, và `prisma/schema.prisma`.
+
+## Vị trí code
+
+| Layer | File |
+|---|---|
+| Service layer (v2) | `lib/trial/service.ts` |
+| Server Actions (v2) | `app/(admin)/admin/trial-classes/_actions.ts` |
+| Báo cáo (thuần) | `lib/reports/trial.ts` |
+| Badge / label (legacy) | `lib/trials/status.ts` |
+| Schema enums | `prisma/schema.prisma` (dòng 4678–4700) |
+| Legacy actions (TrialClass) | `app/(admin)/admin/trials/actions.ts` |
+
+**V2 vs Legacy:** Model `TrialClassV2` (R7-02) hỗ trợ N buổi trải nghiệm, ghi danh theo `LeadChild`, và cách ly cơ sở qua `scopedDb`. Model `TrialClass` cũ (1 lead – 1 buổi) vẫn tồn tại trong DB cho dữ liệu lịch sử (đọc-only theo 2-phase migration) nhưng **không được tạo mới**.
+
+---
+
+## 1. Mô hình dữ liệu Trial
+
+```mermaid
+erDiagram
+    TrialProgramConfig {
+        string id
+        string name
+        int sessionCount
+        boolean active
+    }
+    TrialClassV2 {
+        string id
+        string code
+        string name
+        string centerId
+        int capacity
+        int sessionCount
+        TrialClassV2Status status
+        string configId
+    }
+    TrialClassSession {
+        string id
+        string trialClassId
+        int seq
+        date date
+        string startTime
+        string endTime
+        TrialSessionStatus status
+    }
+    TrialEnrollment {
+        string id
+        string trialClassId
+        string leadChildId
+        TrialEnrollmentStatus status
+        string summaryNote
+    }
+    TrialAttendance {
+        string id
+        string trialSessionId
+        string trialEnrollmentId
+        TrialAttendanceStatus status
+        string note
+    }
+    LeadChild {
+        string id
+        string leadId
+        LeadChildTrialStatus trialStatus
+    }
+
+    TrialProgramConfig ||--o{ TrialClassV2 : "configId (snapshot sessionCount)"
+    TrialClassV2 ||--o{ TrialClassSession : "sessions (sinh tự động)"
+    TrialClassV2 ||--o{ TrialEnrollment : "enrollments"
+    TrialClassSession ||--o{ TrialAttendance : "attendances"
+    TrialEnrollment ||--o{ TrialAttendance : "attendances"
+    LeadChild ||--o{ TrialEnrollment : "leadChildId"
+```
+
+`TrialClassV2.sessionCount` được **snapshot** từ `TrialProgramConfig` lúc tạo lớp — lớp cũ không bị ảnh hưởng khi config thay đổi sau.
+
+---
+
+## 2. State machines
+
+### 2.1 `TrialClassV2Status` — trạng thái lớp trải nghiệm
+
+| Value | Nghĩa |
+|---|---|
+| `OPEN` | Lớp mở, đang nhận ghi danh (default) |
+| `RUNNING` | Đang diễn ra (reserved — chưa dùng tự động) |
+| `COMPLETED` | Đã kết thúc (buổi cuối COMPLETED) |
+| `CANCELLED` | Đã huỷ — `cancelTrialClassAction` |
+
+```mermaid
+stateDiagram-v2
+    [*] --> OPEN : createTrialClassAction
+    OPEN --> CANCELLED : cancelTrialClassAction
+    OPEN --> RUNNING : (reserved)
+    RUNNING --> COMPLETED : buổi cuối COMPLETED
+    RUNNING --> CANCELLED : cancelTrialClassAction
+```
+
+### 2.2 `TrialSessionStatus` — trạng thái buổi học
+
+| Value | Nghĩa |
+|---|---|
+| `SCHEDULED` | Chờ diễn ra (default) |
+| `COMPLETED` | Đã hoàn tất — `completeTrialSessionAction` |
+| `CANCELLED` | Huỷ kèm lớp (cascade từ `cancelTrialClass`) |
+
+```mermaid
+stateDiagram-v2
+    [*] --> SCHEDULED : sinh tự động khi tạo lớp
+    SCHEDULED --> COMPLETED : completeTrialSessionAction
+    SCHEDULED --> CANCELLED : lớp bị huỷ (cascade)
+```
+
+### 2.3 `TrialEnrollmentStatus` — ghi danh của 1 LeadChild
+
+| Value | Nghĩa |
+|---|---|
+| `ACTIVE` | Đang ghi danh |
+| `COMPLETED` | Hoàn thành (buổi cuối xong + có điểm danh) |
+| `WITHDRAWN` | Rút — khi lớp bị huỷ |
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE : enrollLeadChildAction
+    ACTIVE --> COMPLETED : buổi cuối hoàn tất + có attendance
+    ACTIVE --> WITHDRAWN : lớp bị huỷ (cancelTrialClass)
+```
+
+### 2.4 `TrialAttendanceStatus` — điểm danh mỗi buổi
+
+| Value | Nghĩa |
+|---|---|
+| `PRESENT` | Có mặt (default khi tạo) |
+| `ABSENT` | Vắng mặt |
+
+### 2.5 `LeadChildTrialStatus` — tiến trình học thử của con
+
+Cập nhật song song với `TrialEnrollment` để `Lead` track tiến trình.
+
+| Value | Nghĩa | Trigger |
+|---|---|---|
+| `NONE` | Chưa xếp lịch (default) | — |
+| `SCHEDULED` | Đã ghi danh vào lớp | `enrollLeadChild` |
+| `IN_PROGRESS` | Đang học (reserved) | — |
+| `ATTENDED` | Đã hoàn thành học thử | `completeTrialSession` (buổi cuối) |
+
+```mermaid
+stateDiagram-v2
+    [*] --> NONE : tạo LeadChild
+    NONE --> SCHEDULED : enrollLeadChildAction
+    SCHEDULED --> IN_PROGRESS : (reserved)
+    SCHEDULED --> ATTENDED : completeTrialSession (buổi cuối)
+    IN_PROGRESS --> ATTENDED : completeTrialSession (buổi cuối)
+```
+
+---
+
+## 3. Luồng học thử end-to-end
+
+```mermaid
+flowchart TD
+    A[Admin: Cấu hình số buổi\nsaveTrialConfigAction] --> B[Admin: Tạo lớp trải nghiệm\ncreateTrialClassAction]
+    B --> C[Service sinh TrialClassSession\nN buổi, né Holiday +7]
+    C --> D[Admin: Gán GV\nassignTrialTeacherAction]
+    D --> E[Admin / Sale: Ghi danh LeadChild\nenrollLeadChildAction]
+    E --> F{Còn chỗ?}
+    F -- Còn --> G[TrialEnrollment ACTIVE\nLeadChild → SCHEDULED\nEvent: trial.assigned]
+    F -- Hết / vượt --> H{Override capacity?}
+    H -- Có quyền trials:override-capacity --> G
+    H -- Không --> I[Trả lỗi overCapacity]
+    G --> J[GV / Admin: Điểm danh buổi\nmarkTrialAttendanceAction]
+    J --> K[TrialAttendance upsert\nPRESENT / ABSENT]
+    K --> L[GV / Admin: Hoàn tất buổi\ncompleteTrialSessionAction]
+    L --> M{Buổi cuối?}
+    M -- Chưa phải --> N[TrialClassSession → COMPLETED\nkết thúc tại đây]
+    M -- Đúng --> O[TrialEnrollment → COMPLETED\nLeadChild → ATTENDED]
+    O --> P{Tất cả con của Lead ATTENDED?}
+    P -- Còn con khác --> Q[Chờ con kia xong]
+    P -- Hết --> R[Lead → TRIAL_ATTENDED\nEvent: lead.trialAttended]
+    R --> S[Sale chốt convert\n→ /crm/convert/]
+```
+
+### 3.1 `markAttendance` — điểm danh 1 học viên
+
+```ts
+// lib/trial/service.ts
+await db.trialAttendance.upsert({
+  where: {
+    trialSessionId_trialEnrollmentId: {
+      trialSessionId: params.trialSessionId,
+      trialEnrollmentId: params.trialEnrollmentId,
+    },
+  },
+  create: { trialSessionId, trialEnrollmentId, status, note },
+  update: { status, note },
+});
+```
+
+Sử dụng `upsert` với unique composite `(trialSessionId, trialEnrollmentId)` — có thể sửa lại điểm danh nhiều lần trước khi hoàn tất buổi.
+
+### 3.2 `completeTrialSession` — hoàn tất buổi + cascade khi buổi cuối
+
+```ts
+// lib/trial/service.ts (rút gọn)
+await db.$transaction(async (tx) => {
+  await tx.trialClassSession.update({ where: { id }, data: { status: "COMPLETED" } });
+
+  const isLast = session.seq === agg._max.seq; // so sánh seq với max
+  if (!isLast) return { ok: true };
+
+  // Con có attendance → COMPLETED + LeadChild → ATTENDED
+  for (const e of enrollments) {
+    if (e._count.attendances > 0) {
+      await tx.trialEnrollment.update({ where: { id: e.id }, data: { status: "COMPLETED" } });
+      await tx.leadChild.update({ where: { id: e.leadChildId }, data: { trialStatus: "ATTENDED" } });
+    }
+  }
+  // Lead có tất cả con ATTENDED → TRIAL_ATTENDED (KHÔNG tự nhảy AWAITING_DECISION — AC6)
+  for (const leadId of affectedLeadIds) {
+    const remaining = await tx.leadChild.count({ where: { leadId, trialStatus: { not: "ATTENDED" } } });
+    if (remaining > 0) continue;
+    await tx.lead.update({ where: { id: leadId }, data: { status: "TRIAL_ATTENDED" } });
+    await publishEvent("lead.trialAttended", { leadId }, { tx, dedupeKey: `lead.trialAttended:${leadId}` });
+  }
+});
+```
+
+---
+
+## 4. Liên kết với Lead và Convert
+
+Luồng CRM đầy đủ theo phễu SR.QD.217:
+
+```
+Lead (NEW) → CONTACTED → TRIAL_SCHEDULED → TRIAL_ATTENDED → CONVERTED
+```
+
+- Khi `enrollLeadChildAction` thành công: `LeadChild.trialStatus → SCHEDULED`, event `trial.assigned` phát.
+- Khi buổi cuối hoàn tất và tất cả con ATTENDED: `Lead.status → TRIAL_ATTENDED`, event `lead.trialAttended` phát — Sale nhận thông báo để chốt.
+- **Convert** (`/admin/convert/`) kiểm tra `Lead.status === "TRIAL_ATTENDED"` trước khi cho phép chuyển đổi thành `Student` + `Enrollment`.
+
+> AC6 (hard rule): Hệ thống KHÔNG tự nhảy `AWAITING_DECISION` sau `TRIAL_ATTENDED`. Sale phải chủ động tạo Convert.
+
+Xem thêm: [Phiếu Lead](/crm/phieu-lead/) · [Convert lead → học viên](/crm/convert/)
+
+---
+
+## 5. Cách ly cơ sở (scopedDb)
+
+Mọi action trong `trial-classes/_actions.ts` đều dùng `scopedDb(actor)` và `passesScope("TrialClassV2", row, actor)`:
+
+- Sale / GV thuần chỉ thấy lớp thuộc `centerId` trong `actor.visibleCenterIds`.
+- GV thuần (`TEACHER`, không có `trials:manage`) chỉ điểm danh / hoàn tất lớp được gán (`trialClass.teacherId === session.user.id`).
+- Override sĩ số (`allowOverride=true`) yêu cầu thêm quyền `trials:override-capacity` và ghi AuditLog.
+
+---
+
+## 6. Action surface (7 Server Actions v2)
+
+Tất cả `"use server"` trong `app/(admin)/admin/trial-classes/_actions.ts`.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `saveTrialConfigAction` | `training:manage` | Tạo / cập nhật cấu hình số buổi (chỉ 1 active) |
+| `createTrialClassAction` | `trials:manage` + scope cơ sở | Tạo lớp v2 + sinh `TrialClassSession` né Holiday |
+| `enrollLeadChildAction` | `trials:manage` (+ `trials:override-capacity` khi vượt sĩ số) | Ghi danh 1 LeadChild, partial-unique 1 lớp ACTIVE/con |
+| `assignTrialTeacherAction` | `trials:assign-teacher` + scope | Gán GV, propagate xuống các buổi SCHEDULED |
+| `cancelTrialClassAction` | `trials:manage` + scope | Huỷ lớp + ACTIVE enrollment → WITHDRAWN |
+| `markTrialAttendanceAction` | `trials:feedback` (GV: chỉ lớp của mình) | Điểm danh hàng loạt (upsert per enrollment) |
+| `completeTrialSessionAction` | `trials:feedback` (GV: chỉ lớp của mình) | Hoàn tất buổi; nếu buổi cuối → cascade COMPLETED + TRIAL_ATTENDED |
+
+### Legacy (TrialClass — đọc-only)
+
+`app/(admin)/admin/trials/actions.ts` còn 3 action cho model cũ:
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `updateTrialAction` | `trials:manage` | Cập nhật lịch / status; ATTENDED → Lead `TRIAL_ATTENDED`, REJECTED → Lead `LOST` |
+| `deleteTrialAction` | `trials:manage` | Xoá cứng (TrialFeedback cascade) |
+| `saveTrialFeedbackAction` | `trials:feedback` | Upsert `TrialFeedback` (ChildGrasp, teacherSuggestion, v.v.) |
+
+---
+
+## 7. Báo cáo trải nghiệm (`lib/reports/trial.ts`)
+
+Hàm `buildTrialReport(input)` là **thuần (pure)** — nhận mảng record đã query, không chạm DB, test được bằng fixture Vitest.
+
+### Chỉ số chính
+
+| Chỉ số | Cách tính | Ý nghĩa |
+|---|---|---|
+| `totals.fillRate` | `filled / capacity * 100` | Tỷ lệ lấp đầy tổng (`ACTIVE + COMPLETED` / tổng sĩ số) |
+| `attendance.fullRate` | `fullAttendance / enrollments * 100` | Tỷ lệ học viên dự **đủ N buổi** (số PRESENT ≥ `sessionCount` của lớp) |
+| `conversion.rate` | `registered / attended * 100` | Tỷ lệ chuyển đổi: `LeadChild.ATTENDED` → `Lead.status IN (REGISTERED, ENROLLED)` |
+| `funnel.scheduled` | đếm `LeadChildTrialStatus = SCHEDULED` | Số con đã xếp lịch nhưng chưa học |
+| `funnel.inProgress` | đếm `LeadChildTrialStatus = IN_PROGRESS` | Số con đang trong quá trình học |
+| `funnel.attended` | đếm `LeadChildTrialStatus = ATTENDED` | Số con đã hoàn thành học thử |
+| `enrollmentStatus.active/completed/withdrawn` | đếm theo `TrialEnrollmentStatus` | Phân bổ ghi danh |
+
+### Chỉ số theo cơ sở (`byCenter: CenterTrialStats[]`)
+
+Mỗi cơ sở trong `byCenter` có đầy đủ: `classes`, `capacity`, `filled`, `fillRate`, `attended`, `registered`, `conversionRate`, `fullAttendance`, `fullAttendanceRate`.
+
+### Ví dụ query + gọi báo cáo
+
+```ts
+import { buildTrialReport } from "@/lib/reports/trial";
+
+const classes = await db.trialClassV2.findMany({ select: { id, centerId, capacity, status, sessionCount } });
+const enrollments = await db.trialEnrollment.findMany({
+  select: {
+    id, trialClassId, leadChildId, status,
+    leadChild: { select: { trialStatus: true, lead: { select: { status: true } } } },
+  },
+});
+const attendances = await db.trialAttendance.findMany({ select: { trialEnrollmentId, status } });
+
+const report = buildTrialReport({
+  classes,
+  enrollments: enrollments.map(e => ({
+    ...e,
+    leadChildTrialStatus: e.leadChild.trialStatus,
+    leadStatus: e.leadChild.lead.status,
+  })),
+  attendances,
+});
+```
+
+Xem thêm báo cáo tổng hợp: [Dashboard báo cáo](/admin/bao-cao/)
+
+---
+
+## 8. Sinh buổi học né Holiday
+
+`buildTrialSessionDates(startDate, count, holidays)` trong `lib/trial/service.ts`:
+
+- Sinh N buổi **mỗi 7 ngày** từ `startDate`.
+- Buổi rơi vào ngày Holiday (cơ sở hoặc toàn hệ thống) được **dời +7 ngày** (không bỏ qua — thêm 1 tuần).
+- Holiday nhiều ngày được **mở rộng thành mảng ngày** (`expandHolidayDates`).
+- Mã lớp dạng `TRIAL-CS1-26-001` (`TRIAL-{center}-{yy}-{seq}`).
+
+---
+
+## 9. Cross-link
+
+- [Phiếu Lead — CRM](/crm/phieu-lead/)
+- [Convert lead → học viên](/crm/convert/)
+- [Dashboard báo cáo](/admin/bao-cao/)

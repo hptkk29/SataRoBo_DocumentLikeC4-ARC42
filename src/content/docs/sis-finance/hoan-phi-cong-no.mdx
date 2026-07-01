@@ -1,0 +1,368 @@
+---
+title: "SIS chi tiết — Hoàn phí & Công nợ"
+description: Công thức tính hoàn phí theo buổi học (suggestEnrollmentRefund), ghi sổ bút toán âm (refundPayment), và tổng hợp công nợ đa chiều theo ghi danh / cơ sở (getDebtRows) — đọc thẳng từ code.
+sidebar:
+  order: 6
+---
+
+> Đào sâu mô-đun **Hoàn phí & Công nợ** của Finance Sata Robo. Mọi mô tả lấy từ `lib/finance/refund.ts`, `lib/finance/payment.ts`, `lib/finance/debt.ts`, và `app/(admin)/admin/cong-no/page.tsx`.
+
+## Vị trí code
+
+| Thành phần | File |
+|---|---|
+| Tính hoàn phí (pure) | `lib/finance/refund.ts` — `computeRefund`, `suggestEnrollmentRefund` |
+| Bút toán hoàn (DB) | `lib/finance/payment.ts` — `refundPayment` |
+| Công nợ theo ghi danh | `lib/finance/debt.ts` — `computeEnrollmentDebt`, `getDebtRows` |
+| Phân bucket quá hạn | `lib/finance/debt.ts` — `overdueBucket`, `isReminderDue` |
+| Nhắc nợ đơn lẻ | `lib/finance/debt.ts` — `remindOverdueSingleOrders` |
+| Xác nhận đơn (idempotent) | `lib/finance/debt.ts` — `confirmOrderPayment` |
+| Trang Admin công nợ | `app/(admin)/admin/cong-no/page.tsx` |
+| Trigger rút khoá | `app/(admin)/admin/students/_actions.ts` — `withdrawStudentAction` |
+
+---
+
+## 1. Tính hoàn phí — `suggestEnrollmentRefund`
+
+### 1.1 Chính sách (`RefundPolicy`)
+
+```ts
+export type RefundPolicy = "PRORATE_SESSION" | "FULL" | "NONE";
+```
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `PRORATE_SESSION` | Hoàn theo tỉ lệ buổi chưa học (mặc định) |
+| `FULL` | Hoàn toàn bộ số tiền đã đóng (net) |
+| `NONE` | Không hoàn |
+
+### 1.2 Công thức thuần — `computeRefund`
+
+```ts
+export function computeRefund(input: RefundInput): RefundResult {
+  const policy = input.policy ?? "PRORATE_SESSION";
+  const paid = Math.max(0, Math.round(input.confirmedPaid));
+
+  if (policy === "NONE") return { policy, earned: paid, refundable: 0 };
+  if (policy === "FULL") return { policy, earned: 0, refundable: paid };
+
+  const total = input.sessionsTotal > 0 ? input.sessionsTotal : 0;
+  const used  = Math.max(0, Math.min(input.sessionsUsed, total || input.sessionsUsed));
+  const earned =
+    total > 0 ? Math.round(input.finalPrice * (used / total)) : input.finalPrice;
+  const refundable = Math.max(0, paid - earned);
+  return { policy, earned, refundable };
+}
+```
+
+**Giải thích từng biến:**
+
+| Biến | Nguồn / ý nghĩa |
+|---|---|
+| `input.finalPrice` | Giá chốt của ghi danh (`Enrollment.finalPrice`) — điểm tham chiếu chia buổi |
+| `input.confirmedPaid` | Tổng `Payment.amount` có `accountantStatus IN (CONFIRMED, REFUNDED)` — tiền thực nhận |
+| `input.sessionsTotal` | Số `ClassSession` chưa hủy của lớp (`status != CANCELLED`) |
+| `input.sessionsUsed` | Số `ClassSession` đã hoàn thành (`status = COMPLETED`) |
+| `earned` | `round(finalPrice × used / total)` — giá trị buổi đã dùng (làm tròn VND nguyên) |
+| `refundable` | `max(0, paid − earned)` — số tiền nên trả lại; KHÔNG bao giờ âm |
+
+**Lưu ý biên:**
+- Nếu `sessionsTotal = 0` (lớp chưa tạo buổi) → `earned = finalPrice`, `refundable = max(0, paid − finalPrice)`.
+- Nếu `sessionsUsed > sessionsTotal` → `Math.min(...)` kẹp về `sessionsTotal` → `earned = finalPrice`, hoàn về 0.
+- Tiền `REFUNDED` (bút toán âm đã ghi) **cũng được cộng vào `confirmedPaid`** (âm cộng âm = giảm tổng) → tránh gợi ý hoàn trùng.
+
+### 1.3 Gom dữ liệu từ DB — `suggestEnrollmentRefund`
+
+```ts
+export async function suggestEnrollmentRefund(
+  enrollmentId: string,
+  policy?: RefundPolicy,
+): Promise<RefundSuggestion | null> {
+  const enr = await db.enrollment.findUnique({
+    where: { id: enrollmentId },
+    select: { id: true, finalPrice: true, classId: true },
+  });
+  if (!enr) return null;
+
+  const [paidAgg, sessionsTotal, sessionsUsed] = await Promise.all([
+    db.payment.aggregate({
+      where: {
+        enrollmentId,
+        accountantStatus: { in: ["CONFIRMED", "REFUNDED"] },
+        deletedAt: null,
+      },
+      _sum: { amount: true },
+    }),
+    db.classSession.count({ where: { classId: enr.classId, status: { not: "CANCELLED" } } }),
+    db.classSession.count({ where: { classId: enr.classId, status: "COMPLETED" } }),
+  ]);
+
+  const confirmedPaid = paidAgg._sum.amount ?? 0;
+  const result = computeRefund({ finalPrice: enr.finalPrice ?? 0, confirmedPaid,
+    sessionsTotal, sessionsUsed, policy });
+  return { ...result, enrollmentId, finalPrice: enr.finalPrice ?? 0,
+    confirmedPaid, sessionsTotal, sessionsUsed };
+}
+```
+
+Hàm này **chỉ đọc** (read-only). Kết quả trả về kiểu `RefundSuggestion` bổ sung các trường debug (`finalPrice`, `confirmedPaid`, `sessionsTotal`, `sessionsUsed`) để UI hiển thị cho kế toán xét duyệt.
+
+---
+
+## 2. Ghi sổ hoàn phí — `refundPayment`
+
+### 2.1 Mô hình dữ liệu: bút toán âm
+
+Sata Robo **không** tạo bản ghi `Refund` riêng. Hoàn tiền là một bản ghi `Payment` MỚI với:
+
+| Trường | Giá trị |
+|---|---|
+| `amount` | **Số ÂM** (`-refundAbs`) |
+| `accountantStatus` | `"REFUNDED"` |
+| `adjustmentOfId` | ID của `Payment` gốc |
+| `confirmedAt` | Thời điểm kế toán duyệt hoàn |
+
+Bản ghi gốc (`Payment` CONFIRMED) **không bị xóa hay sửa** — nguyên tắc immutable ledger.
+
+### 2.2 Luồng atomic trong transaction
+
+```ts
+export async function refundPayment(params: {
+  paymentId: string;
+  confirmedById: string;
+  reason: string;
+  amount?: number;
+  expectedUpdatedAt?: Date | string; // FIX-H9 optimistic lock
+}): Promise<Ok<{ refundId: string }> | Fail> {
+  if (!params.reason?.trim()) return fail("Lý do hoàn tiền là bắt buộc");
+
+  const original = await db.payment.findUnique({ where: { id: params.paymentId } });
+  if (!original) return fail("Không tìm thấy khoản thanh toán");
+
+  const refundAbs = Math.abs(params.amount ?? original.amount);
+  const negative  = -refundAbs; // bút toán âm
+
+  const result = await db.$transaction(async (tx) => {
+    // FIX-H9 — "touch" bản gốc có điều kiện updatedAt (chống hoàn 2 lần song song)
+    if (expectedAt) {
+      const lock = await tx.payment.updateMany({
+        where: { id: original.id, updatedAt: expectedAt },
+        data: { updatedAt: now },
+      });
+      if (lock.count === 0) return { stale: true };
+    }
+    const ref = await tx.payment.create({
+      data: {
+        orderId:         original.orderId,
+        enrollmentId:    original.enrollmentId,
+        amount:          negative,          // ← ÂM
+        method:          original.method,
+        paidDate:        now,
+        accountantStatus:"REFUNDED",
+        adjustmentOfId:  original.id,      // ← trỏ về gốc
+        confirmedById:   params.confirmedById,
+        confirmedAt:     now,
+        centerId:        original.centerId,
+      },
+    });
+    await writeAudit({ actor, module: "finance", entityType: "Payment",
+      entityId: ref.id, action: "CREATE",
+      newValues: { accountantStatus: "REFUNDED", adjustmentOfId: original.id, amount: negative },
+      reason: params.reason.trim(), orgUnitId: original.centerId, tx });
+    return { stale: false, refundId: ref.id };
+  });
+
+  if (result.stale) return fail(STALE_WRITE);
+  return { ok: true, refundId: result.refundId };
+}
+```
+
+**Guard:** `reason` bắt buộc — bỏ trống → trả `fail(...)` ngay, không vào transaction.
+
+**Optimistic lock (FIX-H9):** Nếu caller truyền `expectedUpdatedAt` (timestamp client đọc được), hàm `updateMany` chỉ thành công khi `Payment.updatedAt` khớp. Lệch → `STALE_WRITE` → FE toast "Người khác vừa sửa, tải lại".
+
+---
+
+## 3. Công nợ (Accounts Receivable) — `debt.ts`
+
+### 3.1 Hàm thuần cơ sở
+
+```ts
+/** Công nợ = tổng hoá đơn − đã trả (không âm). */
+export function computeDebt(totalAmount: number, paidAmount: number): number {
+  return Math.max(0, totalAmount - paidAmount);
+}
+
+/** Công nợ 1 ghi danh = finalPrice − Σ amount(Payment CONFIRMED). Có thể ÂM (đóng thừa). */
+export function computeEnrollmentDebt(
+  finalPrice: number | null,
+  confirmedPayments: { amount: number }[],
+): number {
+  const paid = confirmedPayments.reduce((s, p) => s + p.amount, 0);
+  return (finalPrice ?? 0) - paid;
+}
+```
+
+`computeEnrollmentDebt` cho phép kết quả **âm** (đóng thừa) — caller tự bucket/hiển thị.
+`computeDebt` kẹp về 0 — dùng cho tổng đơn hàng (Order-level).
+
+### 3.2 Aggregate công nợ theo ghi danh — `getDebtRows`
+
+```ts
+export async function getDebtRows(
+  scopedDbClient: ScopedDb,
+  filters?: { enrollmentId?: string; studentId?: string },
+): Promise<DebtRow[]> {
+  // G4 fix: lái theo ENROLLMENT để ghi danh CHƯA đóng đồng nào vẫn hiện
+  const scopedClasses = await scopedDbClient.class.findMany({ select: { id: true } });
+  const classIds = scopedClasses.map((c) => c.id);
+  if (classIds.length === 0) return [];
+
+  const enrollments = await db.enrollment.findMany({
+    where: {
+      classId: { in: classIds },
+      finalPrice: { not: null }, // chỉ ghi danh đã chốt giá
+      deletedAt: null,
+      ...(filters?.enrollmentId ? { id: filters.enrollmentId } : {}),
+      ...(filters?.studentId   ? { studentId: filters.studentId } : {}),
+    },
+    select: {
+      id: true, finalPrice: true, tuition: true,
+      studentId: true, student: { select: { name: true } },
+      class: { select: { centerId: true } },
+      payments: { where: { accountantStatus: "CONFIRMED", deletedAt: null },
+                  select: { amount: true } },
+    },
+  });
+
+  return enrollments.map((e) => {
+    const finalPrice    = e.finalPrice ?? e.tuition ?? 0;
+    const confirmedPaid = e.payments.reduce((s, p) => s + p.amount, 0);
+    return {
+      enrollmentId: e.id,
+      studentId:    e.studentId,
+      studentName:  e.student?.name ?? null,
+      centerId:     e.class?.centerId ?? null,
+      finalPrice,
+      confirmedPaid,
+      debt: finalPrice - confirmedPaid, // có thể âm (đóng thừa)
+    };
+  });
+}
+```
+
+**Cách ly cơ sở:** `scopedDbClient.class.findMany(...)` tự inject `centerId` filter theo actor (scopedDb A0) — nhân viên CS1 chỉ thấy lớp CS1, không thấy CS2. Mô hình "lái theo lớp" (G4 fix) đảm bảo ghi danh nợ 100% (chưa đóng đồng nào) vẫn xuất hiện trong danh sách.
+
+**Chú ý Payment:** chỉ tính `accountantStatus = "CONFIRMED"` — khoản PENDING (chưa kế toán duyệt) và REFUNDED (bút toán âm) **không tính vào confirmedPaid** tại tầng này. Bút toán hoàn âm (`REFUNDED`) đã được `suggestEnrollmentRefund` tổng hợp riêng.
+
+### 3.3 Phân bucket quá hạn — `overdueBucket`
+
+```ts
+export function overdueBucket(dueDate: Date | null, now: Date): "none" | "1-7" | "8-30" | ">30" {
+  if (!dueDate) return "none";
+  const overdueDays = Math.floor((now.getTime() - dueDate.getTime()) / DAY_MS);
+  if (overdueDays <= 0)  return "none";
+  if (overdueDays <= 7)  return "1-7";
+  if (overdueDays <= 30) return "8-30";
+  return ">30";
+}
+```
+
+Áp dụng cho `OrderInstallment.dueDate` — trang `/admin/cong-no` hiển thị 4 ô tổng hợp (Chưa quá hạn / 1-7 / 8-30 / >30 ngày).
+
+### 3.4 Logic nhắc nợ — `isReminderDue` và `remindOverdueSingleOrders`
+
+```ts
+export function isReminderDue(dueDate: Date | null, effectiveDays: number, now: Date): boolean {
+  if (!dueDate) return false;
+  const remindFrom = dueDate.getTime() - effectiveDays * DAY_MS;
+  return remindFrom <= now.getTime();
+}
+```
+
+Nhắc khi `dueDate − effectiveDays ≤ now`. Số ngày nhắc: `effectiveReminderDays(reminderDays, defaultDays)` — per-row override trước, fallback default setting.
+
+`remindOverdueSingleOrders` (C6.3) chạy cron — chống spam **1 email/ngày** bằng cách kiểm tra `EmailQueue` có `contextType = "DEBT_REMINDER_ORDER"` trong `startOfToday`. Đơn có `OrderInstallment` → bỏ qua (cron installment riêng lo).
+
+---
+
+## 4. Luồng tổng thể
+
+```mermaid
+flowchart TD
+    A[Nhân viên bấm Rút khoá\nwithdrawStudentAction] --> B[Transaction\nStudent → INACTIVE\nEnrollment → WITHDREW]
+    B --> C{suggestEnrollmentRefund\nper Enrollment}
+    C -->|read-only| D[computeRefund\nPolicy: PRORATE_SESSION]
+    D --> E[earned = finalPrice × used/total\nrefundable = max0 paid − earned]
+    E --> F[Trả RefundSuggestion\ncho UI hiển thị]
+    F --> G[Kế toán xem xét\ntrên trang Admin]
+    G -->|Duyệt hoàn| H[refundPayment\ndb.$transaction]
+    H --> I[Payment mới\namount ÂM\naccountantStatus=REFUNDED\nadjustmentOfId=gốc]
+    I --> J[writeAudit\nmodule=finance]
+    I --> K[Cập nhật confirmedPaid\ntrong getDebtRows]
+    K --> L[Trang /admin/cong-no\nhiển thị debt giảm]
+```
+
+---
+
+## 5. Liên hệ module khác
+
+### 5.1 Rút khoá → gợi ý hoàn phí
+
+`withdrawStudentAction` (`app/(admin)/admin/students/_actions.ts`) gọi `suggestEnrollmentRefund` **sau** khi transaction rút học thành công, theo cách best-effort (lỗi không chặn luồng):
+
+```ts
+for (const id of withdrawnEnrollmentIds) {
+  try {
+    const s = await suggestEnrollmentRefund(id);
+    if (s && s.refundable > 0) refundSuggestions.push(s);
+  } catch (err) {
+    console.error("[withdraw] refund suggest error:", err);
+  }
+}
+```
+
+Xem thêm: [Học viên — vòng đời](/admin/hoc-vien/).
+
+### 5.2 Portal phụ huynh — trạng thái REFUNDED
+
+Trang `/portal/hoc-phi/` (`app/(portal)/portal/hoc-phi/page.tsx`) đọc `Order.status` qua `getParentOrders` và hiển thị nhãn **"Đã hoàn tiền"** khi `status = "REFUNDED"`. PH không thấy chi tiết bút toán Payment.
+
+### 5.3 Quyền truy cập trang Công nợ
+
+`/admin/cong-no/` yêu cầu quyền `payments:manage` (`can(session.user, "payments:manage")`). Tầng `scopedDb(actor)` tự giới hạn cơ sở — nhân viên CS chỉ thấy nợ lớp của mình.
+
+---
+
+## 6. Quy trình duyệt hoàn tiền chính thức — `RefundRequest`
+
+Ngoài bút toán Payment âm (§2), main có **quy trình duyệt hoàn tiền chính thức** qua model `RefundRequest` ở `/admin/hoan-tien`.
+
+Hai cơ chế **bổ sung nhau**, không thay thế:
+
+| | `suggestEnrollmentRefund` + `refundPayment` (mục 1–2) | `RefundRequest` quy trình duyệt |
+|---|---|---|
+| Khi dùng | Rút khoá — gợi ý + bút toán kế toán ghi tay | Hoàn tiền chính thức cần phê duyệt (rút/chuyển/hủy lớp) |
+| Model | `Payment` amount âm | `RefundRequest` entity riêng |
+| Lifecycle | Không có — ghi sổ ngay | `PENDING → APPROVED → PAID` hoặc `REJECTED` |
+| Trigger | Thủ công từ UI withdraw | 5 loại: `WITHDRAW / TRANSFER / CLASS_CANCELLED / MANUAL / PENDING` |
+| Quyền xem | `payments:confirm` | `payments:manage` (xem) + `payments:confirm` (duyệt) |
+
+**State machine `RefundStatus`:**
+```
+PENDING → APPROVED → PAID
+        ↘ REJECTED
+```
+
+`createRefundRequest` snapshot tự động: `paidConfirmed`, `sessionsTotal`, `sessionsLearned`, `unitPrice`, `proposedAmount` — minh bạch khi thẩm định sau.
+
+Xem chi tiết action surface + state machine đầy đủ: [/admin/tai-chinh/ §6](/admin/tai-chinh/#6-hoàn-tiền-chính-thức--quy-trình-duyệt-refundrequest).
+
+---
+
+## 7. Cross-link
+
+- Thanh toán & biên lai: [/sis-finance/thanh-toan-bien-lai/](/sis-finance/thanh-toan-bien-lai/)
+- Quản lý tài chính Admin (hoàn tiền): [/admin/tai-chinh/](/admin/tai-chinh/)
+- Học viên & vòng đời: [/admin/hoc-vien/](/admin/hoc-vien/)
+- Portal học phí phụ huynh: `/portal/hoc-phi/` (`app/(portal)/portal/hoc-phi/page.tsx`)

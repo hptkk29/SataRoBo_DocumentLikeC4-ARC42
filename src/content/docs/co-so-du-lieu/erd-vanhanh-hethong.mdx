@@ -1,0 +1,663 @@
+---
+title: "ERD — Vận hành & Hệ thống"
+description: Sơ đồ quan hệ thực thể cho các domain kho/sản phẩm, nội dung website, CSKH, thông báo/email và hệ thống audit/integration của Sata Robo.
+sidebar:
+  order: 6
+---
+
+## Tổng quan các model
+
+### Kho & Sản phẩm
+
+| Model | Vai trò |
+|---|---|
+| **Product** | Danh mục SKU bán được (kit, cảm biến, sách…); giá + tồn kho global v1 |
+| **ProductMovement** | Lịch sử xuất/nhập tồn Product (có snapshot stock trước/sau) |
+| **ProductAuditLog** | Audit trail mỗi thay đổi metadata/status Product |
+| **InventoryItem** | Linh kiện/vật tư nội bộ (mainboard, sensor, tool…) — tách biệt Product |
+| **StockBalance** | Tồn kho InventoryItem theo từng cơ sở; unique(itemId, centerId) |
+| **StockMovement** | Giao dịch xuất/nhập kho nội bộ; TRANSFER\_OUT ↔ TRANSFER\_IN liên kết qua transferPairId |
+| **InventoryAudit** | Phiên kiểm kê kho (DRAFT → COMPLETED) theo cơ sở |
+| **InventoryAuditItem** | Chi tiết từng mặt hàng trong phiên kiểm kê; tạo StockMovement ADJUSTMENT khi submit |
+| **ZMRoboKit** | Catalog marketing kit ZMROBO (Alpha/Beta/IS); có thể gắn Product qua zmroboKitId |
+
+### Nội dung Website / Marketing
+
+| Model | Vai trò |
+|---|---|
+| **News** | Bài viết/tin tức marketing (thay thế BlogPost cũ) |
+| **SitePageContent** | CMS key-value cho nội dung trang tĩnh (pageKey × contentKey) |
+| **PageContent** | Block nội dung JSON cho trang (slug unique, isPublished) |
+| **Honor** | Vinh danh nhân sự; gắn Employee (source of truth); snapshot jobTitleAtTime/yearsAtTime |
+| **TimelineItem** | Dòng thời gian sự kiện công ty |
+| **Testimonial** | Cảm nhận phụ huynh/học sinh; gắn courseSlug để hiển thị đúng landing |
+
+### CSKH & Khảo sát
+
+| Model | Vai trò |
+|---|---|
+| **ParentRequest** | Yêu cầu phụ huynh: báo vắng, học bù, chuyển lớp, bảo lưu, consent |
+| **ParentFeedback** | Đánh giá sao của phụ huynh (1-5) kèm nội dung; admin có thể phản hồi |
+| **Survey** | Khảo sát NPS/CSAT theo milestone; có thể scope theo cơ sở |
+| **SurveyQuestion** | Câu hỏi trong khảo sát (NPS 0-10, RATING 1-5, TEXT) |
+| **SurveyResponse** | Một lần phụ huynh trả lời; gắn center/class/teacher/CSM để tính KPI |
+| **StudentCareTask** | Task chăm sóc học viên được giao cho SALES\_CSM; có thể sinh từ RiskAlert |
+| **StudentRiskAlert** | Cảnh báo rủi ro học viên (vắng liên tiếp, công nợ, sắp hết khóa…) |
+
+### Thông báo / Email / Nhắn tin
+
+| Model | Vai trò |
+|---|---|
+| **Notification** | Thông báo broadcast phụ huynh (ALL\_PARENTS / CENTER / CLASS / STUDENT) |
+| **StaffNotification** | Chuông thông báo per-user cho nhân viên (có readAt, dedupeKey) |
+| **ConversationMessage** | Tin nhắn 2 chiều PH ↔ nhân viên gắn theo enrollment (LMS-15); có đánh dấu đọc theo từng phía. |
+| **Message** | Tin nhắn trong thread PH ↔ GV/Trung tâm |
+| **MessageThread** | Thread nhắn tin theo học viên (gắn classId tuỳ chọn) |
+| **Note** | Ghi chú nội bộ trên Lead (theo author) |
+| **EmailTemplate** | Template email tái sử dụng (trigger + subject + bodyHtml) |
+| **EmailQueue** | Hàng đợi email async (worker/cron gửi + retry ≤ maxAttempts) |
+| **EmailLog** | Log kết quả gửi từng email qua Resend (PENDING/SENT/FAILED/BOUNCED) |
+| **ProgressReportLog** | Log sinh PDF báo cáo tiến độ cho học viên |
+
+### Hệ thống (Audit / Integration / Events)
+
+| Model | Vai trò |
+|---|---|
+| **AuditLog** | Audit log HỢP NHẤT toàn hệ thống (A0-06); immutable; scope theo orgUnitId |
+| **SystemSetting** | Tham số vận hành GLOBAL (key = registry key); chỉ SUPER\_ADMIN sửa |
+| **IntegrationConfig** | Bật/tắt + settings tích hợp ngoài (MISA, Zalo…) per provider |
+| **IntegrationLog** | Log mỗi lần gọi API tích hợp (PUSH/PULL; status PENDING/SUCCESS/SKIPPED/FAILED) |
+| **DomainEvent** | Outbox pattern A0-07: ghi trong transaction, dispatcher (cron) xử lý async; idempotent retry |
+
+---
+
+## Sơ đồ ERD
+
+### Kho & Sản phẩm
+
+```mermaid
+erDiagram
+    Product {
+        string id PK
+        string sku "unique"
+        string name
+        ProductCategory category
+        ProductStatus status
+        int salePrice
+        int costPrice
+        int stockOnHand
+        int minThreshold
+        string zmroboKitId FK
+    }
+    ProductMovement {
+        string id PK
+        string productId FK
+        ProductMovementType type
+        int quantity
+        int stockBeforeMovement
+        int stockAfterMovement
+        string orderId
+        string createdByName
+    }
+    ProductAuditLog {
+        string id PK
+        string productId FK
+        string action
+        json oldValues
+        json newValues
+        string changedByName
+    }
+    ZMRoboKit {
+        string id PK
+        string slug "unique"
+        string series
+        string title
+        json specs
+        boolean isPublished
+    }
+    InventoryItem {
+        string id PK
+        string itemCode "unique"
+        string name
+        InventoryCategory category
+        string unit
+        int pricePerUnit
+        boolean isActive
+    }
+    StockBalance {
+        string id PK
+        string itemId FK
+        string centerId FK
+        int quantity
+        int reserved
+        int minThreshold
+        string orgUnitId
+    }
+    StockMovement {
+        string id PK
+        string itemId FK
+        string centerId FK
+        StockMovementType type
+        int quantity
+        string transferPairId
+        string performedById
+    }
+    InventoryAudit {
+        string id PK
+        string centerId FK
+        InventoryAuditStatus status
+        int totalItems
+        int totalAdjusted
+        string performedById
+    }
+    InventoryAuditItem {
+        string id PK
+        string auditId FK
+        string itemId FK
+        int previousQty
+        int actualQty
+        int delta
+        string movementId "unique FK"
+    }
+
+    ZMRoboKit ||--o{ Product : "zmroboKitId"
+    Product ||--o{ ProductMovement : "productId"
+    Product ||--o{ ProductAuditLog : "productId"
+    InventoryItem ||--o{ StockBalance : "itemId"
+    InventoryItem ||--o{ StockMovement : "itemId"
+    InventoryItem ||--o{ InventoryAuditItem : "itemId"
+    InventoryAudit ||--o{ InventoryAuditItem : "auditId"
+    InventoryAuditItem ||--o| StockMovement : "movementId"
+```
+
+### Nội dung Website
+
+```mermaid
+erDiagram
+    News {
+        string id PK
+        string slug "unique"
+        string title
+        string excerpt
+        string content
+        string category
+        boolean isPublished
+        boolean isFeatured
+        datetime publishedAt
+    }
+    SitePageContent {
+        string id PK
+        string pageKey
+        string contentKey
+        string contentValue
+        string updatedById FK
+    }
+    PageContent {
+        string id PK
+        string slug "unique"
+        string title
+        json content
+        boolean isPublished
+    }
+    Honor {
+        string id PK
+        string slug "unique"
+        string employeeId FK
+        HonorCategory category
+        string awardName
+        datetime awardedAt
+        string story
+        boolean isPublished
+        string createdById FK
+    }
+    TimelineItem {
+        string id PK
+        datetime occurredAt
+        string title
+        string description
+        boolean isPublished
+        int displayOrder
+    }
+    Testimonial {
+        string id PK
+        string name
+        string role
+        int rating
+        string content
+        string courseSlug
+        boolean isPublished
+    }
+    Employee {
+        string id PK
+        string employeeCode
+        string fullName
+        string jobTitle
+    }
+    User {
+        string id PK
+        string name
+        string email
+    }
+
+    Employee ||--o{ Honor : "employeeId"
+    User ||--o{ Honor : "createdById"
+    User ||--o{ SitePageContent : "updatedById"
+```
+
+### CSKH & Khảo sát
+
+```mermaid
+erDiagram
+    Student {
+        string id PK
+        string name
+        string studentCode
+    }
+    ParentRequest {
+        string id PK
+        string studentId FK
+        string parentUserId
+        ParentRequestType type
+        string content
+        datetime preferredDate
+        string sessionId
+        ParentRequestStatus status
+        string handledByName
+    }
+    ParentFeedback {
+        string id PK
+        string parentUserId
+        string studentId
+        int rating
+        string content
+        string adminResponse
+        datetime respondedAt
+    }
+    Survey {
+        string id PK
+        string title
+        SurveyMilestone milestone
+        boolean isActive
+        string centerId
+    }
+    SurveyQuestion {
+        string id PK
+        string surveyId FK
+        string text
+        SurveyQuestionType type
+        int order
+    }
+    SurveyResponse {
+        string id PK
+        string surveyId FK
+        string studentId
+        string centerId
+        string classId
+        string teacherId
+        string csmId
+        int npsScore
+        json answers
+    }
+    StudentRiskAlert {
+        string id PK
+        string studentId FK
+        RiskAlertType type
+        RiskSeverity severity
+        RiskStatus status
+        string detail
+    }
+    StudentCareTask {
+        string id PK
+        string studentId FK
+        string riskAlertId FK
+        string assignedToId
+        string title
+        CareTaskStatus status
+        datetime dueAt
+    }
+
+    Student ||--o{ ParentRequest : "studentId"
+    Student ||--o{ StudentRiskAlert : "studentId"
+    Student ||--o{ StudentCareTask : "studentId"
+    Survey ||--o{ SurveyQuestion : "surveyId"
+    Survey ||--o{ SurveyResponse : "surveyId"
+    StudentRiskAlert ||--o{ StudentCareTask : "riskAlertId"
+```
+
+### Thông báo & Email
+
+```mermaid
+erDiagram
+    Notification {
+        string id PK
+        string title
+        string body
+        NotificationAudience audience
+        string centerId
+        string classId
+        string studentId
+        boolean isPublished
+        string dedupeKey "unique"
+    }
+    StaffNotification {
+        string id PK
+        string userId
+        string category
+        string title
+        string body
+        string href
+        string dedupeKey
+        datetime readAt
+    }
+    MessageThread {
+        string id PK
+        string studentId FK
+        string classId
+        string subject
+        datetime lastMessageAt
+    }
+    Message {
+        string id PK
+        string threadId FK
+        string senderUserId
+        string senderRole
+        string senderName
+        string body
+        datetime parentReadAt
+        datetime staffReadAt
+    }
+    EmailTemplate {
+        string id PK
+        string code "unique"
+        string name
+        EmailTemplateTrigger trigger
+        boolean isActive
+        string subject
+        string bodyHtml
+    }
+    EmailQueue {
+        string id PK
+        string toEmail
+        string templateKey
+        json payload
+        EmailQueueStatus status
+        int attempts
+        int maxAttempts
+        datetime scheduledAt
+        string contextType
+        string contextId
+    }
+    EmailLog {
+        string id PK
+        string templateId FK
+        string toEmail
+        string subject
+        EmailLogStatus status
+        string resendId
+        string contextType
+        string contextId
+    }
+    ProgressReportLog {
+        string id PK
+        string studentId FK
+        string classId FK
+        string generatedById FK
+        datetime generatedAt
+        string sentToEmail
+        string reportTitle
+    }
+    Enrollment {
+        string id PK
+        string studentId
+        string classId
+        EnrollmentStatus status
+    }
+    ConversationMessage {
+        string id PK
+        string enrollmentId FK
+        string authorUserId
+        ConversationSide authorSide "PARENT / STAFF"
+        string body
+        datetime createdAt
+        datetime readByParentAt "null = chưa đọc"
+        datetime readByStaffAt "null = chưa đọc"
+    }
+
+    MessageThread ||--o{ Message : "threadId"
+    EmailTemplate ||--o{ EmailLog : "templateId"
+    Enrollment ||--o{ ConversationMessage : "enrollmentId"
+```
+
+### Audit & Hệ thống
+
+```mermaid
+erDiagram
+    AuditLog {
+        string id PK
+        string actorId
+        string actorName
+        string module
+        string entityType
+        string entityId
+        string action
+        json oldValues
+        json newValues
+        string changedFields
+        string reason
+        string orgUnitId
+        string ip
+        datetime createdAt
+    }
+    DomainEvent {
+        string id PK
+        string type
+        json payloadJson
+        string status "PENDING/PROCESSING/DONE/FAILED"
+        int attempts
+        int maxAttempts
+        string lastError
+        string dedupeKey "unique"
+        datetime processedAt
+    }
+    SystemSetting {
+        string key PK
+        json valueJson
+        string updatedById
+        string updatedByName
+        datetime updatedAt
+    }
+    IntegrationConfig {
+        string id PK
+        string provider "unique"
+        boolean isEnabled
+        json settings
+    }
+    IntegrationLog {
+        string id PK
+        string provider
+        IntegrationDirection direction
+        string action
+        IntegrationStatus status
+        json requestPayload
+        json responsePayload
+        string errorMessage
+    }
+    CenterSetting {
+        string orgUnitId PK
+        string key PK
+        json valueJson
+        string updatedByName
+    }
+
+    IntegrationConfig ||--o{ IntegrationLog : "provider (soft)"
+```
+
+---
+
+## Enum chi tiết
+
+### ProductCategory
+
+| Giá trị | Nghĩa |
+|---|---|
+| `KIT_ROBOT` | Bộ kit robot hoàn chỉnh |
+| `SENSOR` | Cảm biến riêng lẻ |
+| `MISSION_BLOCK` | Khối nhiệm vụ thi đấu |
+| `ACCESSORY` | Phụ kiện |
+| `BOOK` | Sách / tài liệu |
+| `CONSUMABLE` | Vật tư tiêu hao |
+| `OTHER` | Khác |
+
+### ProductStatus
+
+| Giá trị | Nghĩa |
+|---|---|
+| `DRAFT` | Soạn nháp, chưa bán |
+| `ACTIVE` | Đang bán |
+| `PAUSED` | Tạm ngưng bán |
+| `DISCONTINUED` | Ngừng kinh doanh |
+
+### ProductMovementType
+
+| Giá trị | Nghĩa |
+|---|---|
+| `PURCHASE` | Nhập hàng (+) |
+| `SALE` | Bán (-) |
+| `ADJUSTMENT` | Điều chỉnh (+/-) |
+| `DAMAGE` | Hỏng (-) |
+| `RETURN` | Trả lại từ khách (+) |
+| `TRANSFER_IN` | Nhận từ cơ sở khác (+) |
+| `TRANSFER_OUT` | Chuyển sang cơ sở khác (-) |
+
+### StockMovementType
+
+| Giá trị | Nghĩa |
+|---|---|
+| `RECEIPT` | Nhập kho từ supplier |
+| `ISSUE` | Xuất kho cho lớp / sự kiện / hỏng |
+| `TRANSFER_OUT` | Chuyển đi cơ sở khác |
+| `TRANSFER_IN` | Nhận từ cơ sở khác |
+| `ADJUSTMENT_INCREASE` | Kiểm kê thừa |
+| `ADJUSTMENT_DECREASE` | Kiểm kê thiếu |
+
+### InventoryAuditStatus
+
+| Giá trị | Nghĩa |
+|---|---|
+| `DRAFT` | Đang nhập liệu kiểm kê |
+| `COMPLETED` | Đã hoàn tất, đã sinh movement điều chỉnh |
+| `CANCELLED` | Đã huỷ |
+
+### ParentRequestType
+
+| Giá trị | Nghĩa |
+|---|---|
+| `ABSENCE` | Báo vắng buổi học |
+| `MAKEUP` | Xin xếp buổi học bù |
+| `TRANSFER_CLASS` | Chuyển lớp |
+| `TRANSFER_CENTER` | Chuyển cơ sở |
+| `RESERVE` | Bảo lưu học |
+| `OTHER` | Yêu cầu khác |
+| `CONSENT_CHANGE` | Đổi đồng ý ảnh media |
+
+### ParentRequestStatus
+
+| Giá trị | Nghĩa |
+|---|---|
+| `PENDING` | Chờ xử lý |
+| `APPROVED` | Đã duyệt |
+| `REJECTED` | Đã từ chối |
+| `CANCELLED` | Đã huỷ bởi PH |
+
+### RiskAlertType
+
+| Giá trị | Nghĩa |
+|---|---|
+| `CONSECUTIVE_ABSENCE` | Nghỉ 2 buổi liên tiếp |
+| `HIGH_ABSENCE` | Nghỉ quá ngưỡng cho phép |
+| `MISSED_SUBMISSIONS` | Không nộp bài nhiều lần |
+| `NEEDS_SUPPORT` | GV đánh dấu cần hỗ trợ nhiều lần |
+| `NEARING_END_NO_RENEWAL` | Sắp hết khoá chưa tái đăng ký |
+| `OVERDUE_PAYMENT` | Công nợ quá hạn |
+
+### RiskSeverity
+
+| Giá trị | Nghĩa |
+|---|---|
+| `LOW` | Mức thấp |
+| `MEDIUM` | Mức trung bình (mặc định) |
+| `HIGH` | Mức cao, cần xử lý sớm |
+
+### RiskStatus
+
+| Giá trị | Nghĩa |
+|---|---|
+| `OPEN` | Đang mở, chưa xử lý |
+| `RESOLVED` | Đã xử lý xong |
+| `ESCALATED` | Đã leo thang lên cấp trên |
+
+### CareTaskStatus
+
+| Giá trị | Nghĩa |
+|---|---|
+| `OPEN` | Chưa hoàn thành |
+| `DONE` | Đã hoàn thành |
+| `CANCELLED` | Đã huỷ |
+
+### SurveyMilestone
+
+| Giá trị | Ngữ cảnh gửi |
+|---|---|
+| `AFTER_TRIAL` | Sau buổi học thử |
+| `AFTER_3_SESSIONS` | Sau 3 buổi học đầu tiên |
+| `MID_COURSE` | Giữa khoá |
+| `END_COURSE` | Cuối khoá |
+| `AFTER_COMPLAINT` | Sau khi xử lý khiếu nại |
+| `GENERAL` | Khảo sát tổng quát |
+
+### SurveyQuestionType
+
+| Giá trị | Nghĩa |
+|---|---|
+| `NPS` | Điểm NPS 0-10 |
+| `RATING` | Đánh giá sao 1-5 |
+| `TEXT` | Câu trả lời tự do |
+
+### ConversationSide — Phía gửi tin nhắn (LMS-15)
+
+| Giá trị | Nghĩa |
+|---|---|
+| `PARENT` | Phụ huynh gửi |
+| `STAFF` | Nhân viên / giáo viên gửi |
+
+---
+
+## Quy ước thiết kế quan trọng
+
+### StockBalance — unique(itemId, centerId)
+
+Mỗi `InventoryItem` chỉ có **một bản ghi tồn kho** cho mỗi cơ sở. Trường `quantity` là số thực còn trong kho; `reserved` là số đã đặt chờ xuất. Cập nhật tồn kho PHẢI đi qua `StockMovement` — không ghi trực tiếp vào `quantity`.
+
+### DomainEvent — outbox pattern
+
+`DomainEvent` được ghi **trong cùng transaction** nghiệp vụ (enrollment, payment…). Vercel Cron (`/api/cron/dispatch-events`) đọc hàng PENDING, gọi handler theo `type`, cập nhật `status` → `DONE`. Retry tự động đến `maxAttempts`. `dedupeKey` (unique) chặn producer ghi trùng cùng event.
+
+### AuditLog hợp nhất
+
+`AuditLog` (A0-06) là **bảng duy nhất** cho mọi module (`module` field phân biệt). Immutable: không có Server Action update/delete. Ngoài ra còn các bảng audit module riêng tồn tại song song (`UserAuditLog`, `LeadAuditLog`, `ClassAuditLog`, `StudentAuditLog`, `EnrollmentAuditLog`, `ProductAuditLog`, `InventoryAuditItem`, `RoleAuditLog`, `RbacAuditLog`) — sẽ hợp nhất dần theo lộ trình.
+
+### EmailQueue — retry pattern
+
+Worker/cron gửi email từ `EmailQueue` thay vì gọi Resend trực tiếp trong transaction. `attempts` tăng mỗi lần thử; nếu `attempts >= maxAttempts` thì dừng. `status` chuyển PENDING → SENT (hoặc FAILED). `templateKey` trỏ `EmailTemplate.code` để render biến từ `payload`.
+
+### IntegrationConfig + IntegrationLog
+
+`IntegrationConfig.isEnabled = false` → adapter bỏ qua, không gọi API ngoài, ghi `status = SKIPPED` vào `IntegrationLog`. Thiết kế cho phép bật/tắt từng tích hợp (MISA, Zalo…) không cần redeploy.
+
+---
+
+## Cross-link trang admin
+
+- Quản lý sản phẩm & kho: [`/admin/san-pham-kho/`](/admin/san-pham-kho/)
+- CSKH & yêu cầu phụ huynh: [`/admin/cskh-phu-huynh/`](/admin/cskh-phu-huynh/)
+- Cấu hình hệ thống & tích hợp: [`/admin/he-thong-cau-hinh/`](/admin/he-thong-cau-hinh/)

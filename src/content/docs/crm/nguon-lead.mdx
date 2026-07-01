@@ -1,0 +1,351 @@
+---
+title: "CRM chi tiết — Nguồn lead, Webhook & Chống trùng"
+description: Kiến trúc pipeline nạp lead tự động từ 5 kênh ngoài + import Excel, cơ chế xác thực webhook hai lớp, dedup SĐT 90 ngày, và Messenger 2 chiều — đọc thẳng từ code.
+sidebar:
+  order: 3
+---
+
+> Đào sâu các module `lib/lead/` và `lib/crm/` — pipeline nhận và làm sạch lead đầu vào. Mọi tên hàm, enum, route đều đọc thẳng từ code thật.
+
+## Vị trí code
+
+| Module | File |
+|---|---|
+| Pipeline chung | `lib/lead/ingest.ts` |
+| Webhook helpers (verify + log) | `lib/lead/webhook.ts` |
+| Chống trùng SĐT | `lib/lead/dedup.ts` |
+| Import Excel | `lib/lead/import.ts` |
+| Dedup parent/student (R7) | `lib/crm/dedupe.ts` |
+| Messenger webhook Meta | `lib/crm/meta-webhook.ts` |
+| Ghi hội thoại Messenger | `lib/crm/messenger-service.ts` |
+| Replay FAILED delivery | `lib/crm/webhook-replay.ts` |
+| Route Lead Ads (Facebook) | `app/api/public/webhook/facebook/route.ts` |
+| Route Google Form | `app/api/public/webhook/google-form/route.ts` |
+| Route Zalo OA | `app/api/public/webhook/zalo/route.ts` |
+| Route Messenger inbox | `app/api/webhooks/meta/messenger/route.ts` |
+
+---
+
+## 1. Các kênh nguồn lead
+
+| Kênh | Route / Handler | Cách parse |
+|---|---|---|
+| **Form web** | _(submit trực tiếp Server Action — không qua webhook)_ | Zod validate, gọi `ingestLead()` |
+| **Facebook Lead Ads** | `POST /api/public/webhook/facebook` → `processLeadWebhook("facebook", req)` | `extractLeadFields(payload)` đọc mảng `field_data[{name, values}]` (chuẩn Meta Lead Ads); alias key `full_name`, `phone_number`, `leadgen_id` |
+| **Google Form** | `POST /api/public/webhook/google-form` → `processLeadWebhook("google-form", req)` | Apps Script gửi JSON flat `{parentName, phone, email, childName, note, eventId}`; `extractLeadFields` đọc flat hoặc `field_data` |
+| **Zalo OA** | `POST /api/public/webhook/zalo` → `processLeadWebhook("zalo", req)` | JSON flat; alias `ho_ten`, `so_dien_thoai`, `sdt`, `ten_con`, `noi_dung` |
+| **Messenger (Facebook)** | `POST /api/webhooks/meta/messenger` → `handleMessengerWebhook(...)` | Parse `entry[].messaging[]`; tạo `MessengerConversation` + `MessengerMessage`; không tạo Lead ngay (flow CRM riêng) |
+| **Import Excel** | Server Action admin → `parseLeadImportRow(row)` (lib/lead/import.ts) | Cột cố định: Tên phụ huynh \| SĐT \| Email \| Tên con \| Tuổi con \| Cơ sở \| Khoá quan tâm \| Nguồn \| Ghi chú; `normalizePhone` (+84→0); `parseChildAge` (3–18); `normalizeCenterCode` (không hardcode danh sách CS) |
+
+### Alias key trong `extractLeadFields`
+
+`extractLeadFields` (lib/lead/webhook.ts) hỗ trợ cả payload **flat** lẫn **`field_data` array** (chuẩn Meta Lead Ads):
+
+- `parentName` ← `parentName`, `full_name`, `fullName`, `name`, `ho_ten`, `hoTen`, `ten_phu_huynh`
+- `phone` ← `phone`, `phone_number`, `phoneNumber`, `so_dien_thoai`, `sdt`, `tel`
+- `email` ← `email`, `e_mail`
+- `childName` ← `childName`, `child_name`, `ten_con`, `tenCon`
+- `note` ← `note`, `message`, `noi_dung`, `ghi_chu`
+- `externalId` ← `eventId`, `event_id`, `leadgen_id`, `id`, `external_id` (dùng làm idempotency key)
+
+---
+
+## 2. Xử lý webhook
+
+### 2.1 Flow xử lý (pipeline chung)
+
+```mermaid
+sequenceDiagram
+    participant Src as Nguồn ngoài<br/>(Meta/Zalo/GForm)
+    participant Route as Next.js Route
+    participant WH as processLeadWebhook
+    participant DB as WebhookDelivery (DB)
+    participant IG as ingestLead
+
+    Src->>Route: POST payload
+    Route->>WH: processLeadWebhook(source, req)
+    WH->>WH: verifyWebhookSecret(source, req)<br/>→ header x-webhook-secret / query ?secret
+    WH->>WH: verifyMetaSignature(rawBody, X-Hub-Signature-256)<br/>(chỉ nguồn "facebook")
+    alt Secret sai / thiếu trên prod
+        WH-->>Route: 401 / 503
+        Route-->>Src: 401 / 503
+    end
+    WH->>DB: logWebhookDelivery(status=RECEIVED)
+    WH->>WH: extractLeadFields(payload)
+    alt Payload thiếu parentName/phone
+        WH->>DB: markWebhookDelivery(FAILED, "Thiếu parentName/phone")
+        WH-->>Route: 200 {ok:false}
+    end
+    WH->>IG: ingestLead({...fields, eventId})
+    IG->>IG: Idempotency check (Lead.eventId unique)
+    IG->>IG: findRecentDuplicate(phone, 90 ngày)
+    alt Trùng
+        IG->>DB: logDuplicateAttempt → LeadDuplicate + LeadActivity
+        WH->>DB: markWebhookDelivery(DUPLICATE)
+        WH-->>Route: 200 {ok:true, duplicate:true}
+    else Mới
+        IG->>DB: db.lead.create + autoAssignLead
+        WH->>DB: markWebhookDelivery(PROCESSED)
+        WH-->>Route: 200 {ok:true, leadId}
+    end
+    Route-->>Src: JSON response
+```
+
+### 2.2 Xác thực chữ ký — hai lớp
+
+**Lớp 1 — Shared Secret** (`verifyWebhookSecret` trong lib/lead/webhook.ts)
+
+Áp dụng cho cả 3 nguồn: `facebook`, `zalo`, `google-form`. Token đặt trong env `WEBHOOK_<SOURCE>_SECRET`; request gửi kèm header `x-webhook-secret` hoặc query `?secret=`. So sánh timing-safe (`timingSafeEqual`).
+
+Trên **production** (NODE\_ENV=production): thiếu env → fail-closed (503), không tạo record. Trên dev: cảnh báo log + cho qua (stub).
+
+**Lớp 2 — HMAC Meta** (`verifyMetaSignature` trong lib/lead/webhook.ts và lib/crm/meta-webhook.ts)
+
+Chỉ nguồn `facebook` (Lead Ads + Messenger). Meta gửi header `X-Hub-Signature-256: sha256=<hex>`. Hệ thống tính lại HMAC-SHA256 trên **raw body gốc** (chưa qua JSON.parse) với `META_APP_SECRET`:
+
+```ts
+// lib/crm/meta-webhook.ts — verifyMetaSignature (THUẦN, testable)
+export function verifyMetaSignature(
+  rawBody: string,
+  signatureHeader: string | null | undefined,
+  appSecret: string | undefined,
+): boolean {
+  if (!signatureHeader || !appSecret) return false;
+  const expected =
+    "sha256=" + crypto.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex");
+  const a = Buffer.from(signatureHeader);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+```
+
+> Raw body PHẢI đọc một lần qua `req.text()` trước khi `JSON.parse` — reformat byte làm lệch chữ ký.
+
+### 2.3 Idempotency webhook
+
+Mỗi webhook POST được log vào `WebhookDelivery` ngay đầu pipeline (trước khi ingest), đảm bảo không bao giờ mất event:
+
+```
+enum WebhookStatus { RECEIVED · PROCESSED · FAILED · DUPLICATE }
+
+model WebhookDelivery {
+  id          String        @id @default(cuid())
+  source      String        // "facebook" | "zalo" | "google-form" | "facebook-messenger"
+  externalId  String?       // leadgen_id / mid
+  payload     Json          // raw payload — dùng cho replay
+  status      WebhookStatus @default(RECEIVED)
+  receivedAt  DateTime      @default(now())
+  processedAt DateTime?
+  errorMessage String?
+  retryCount  Int           @default(0)
+}
+```
+
+Chuỗi trạng thái: `RECEIVED` → `PROCESSED` \| `DUPLICATE` \| `FAILED`.
+
+### 2.4 HTTP response policy
+
+- **401** — secret sai hoặc chữ ký HMAC không khớp.
+- **503** — production thiếu env secret (server misconfig).
+- **200** — mọi trường hợp còn lại (payload lỗi, parse fail, lead trùng, lỗi DB) đều trả 200 để **tránh provider retry bão hoà**. Status thật lưu trong `WebhookDelivery.status`.
+
+### 2.5 Route Facebook Lead Ads
+
+```ts
+// app/api/public/webhook/facebook/route.ts
+export async function GET(req: NextRequest) {
+  // Xác minh subscription Meta (hub.challenge)
+  const token = url.searchParams.get("hub.verify_token");
+  const expected = process.env.WEBHOOK_FACEBOOK_VERIFY_TOKEN;
+  if (mode === "subscribe" && expected && token === expected && challenge) {
+    return new NextResponse(challenge, { status: 200 });
+  }
+  return NextResponse.json({ ok: false, error: "Forbidden" }, { status: 403 });
+}
+
+export async function POST(req: NextRequest) {
+  const { httpStatus, body } = await processLeadWebhook("facebook", req);
+  return NextResponse.json(body, { status: httpStatus });
+}
+```
+
+---
+
+## 3. Chống trùng lead (dedup)
+
+Hệ thống có **hai tầng dedup** phục vụ hai ngữ cảnh khác nhau.
+
+### 3.1 Dedup SĐT webhook — `lib/lead/dedup.ts`
+
+Áp dụng trong `ingestLead` (T1.3): chặn tạo lead trùng SĐT trong cửa sổ thời gian cấu hình được.
+
+```ts
+// lib/lead/dedup.ts
+export async function findRecentDuplicate(
+  phone: string,
+): Promise<{ id: string } | null> {
+  const windowDays = await getSetting("crm.dedupWindowDays"); // default 90
+  const since = new Date(Date.now() - windowDays * 86400 * 1000);
+  return db.lead.findFirst({
+    where: { phone, deletedAt: null, createdAt: { gte: since } },
+    orderBy: { createdAt: "desc" },
+    select: { id: true },
+  });
+}
+
+export async function logDuplicateAttempt(
+  primaryLeadId: string,
+  phone: string,
+  source: string | null,
+): Promise<void> {
+  await db.$transaction(async (tx) => {
+    await tx.leadDuplicate.create({
+      data: { primaryLeadId, duplicatePhone: phone, source },
+    });
+    await tx.leadActivity.create({
+      data: {
+        leadId: primaryLeadId,
+        actorName: "Hệ thống (web)",
+        type: "NOTE",
+        content: `[Trùng SĐT] Có submit mới cùng SĐT ${phone}${
+          source ? ` từ nguồn "${source}"` : ""
+        } — đã chặn tạo lead trùng.`,
+      },
+    });
+  });
+}
+```
+
+**Cơ chế:**
+- Tiêu chí trùng: **phone** giống nhau, `deletedAt IS NULL`, `createdAt >= now - windowDays`.
+- Cửa sổ: `SystemSetting "crm.dedupWindowDays"` — mặc định 90 ngày, admin cấu hình được (dùng chung với lead-qualify).
+- Khi trùng: **không tạo lead mới**; ghi `LeadDuplicate` (primaryLeadId + duplicatePhone + source) + `LeadActivity` type NOTE trên lead gốc trong 1 transaction.
+- `ingestLead` trả về `{ ok: true, leadId: <leadGoc>, duplicate: true }`.
+
+**Idempotency eventId** (kiểm tra trước dedup SĐT):
+- Nếu `eventId` đã tồn tại trên `Lead.eventId` (unique index) → trả về ngay, không check dedup.
+- eventId format: `"<source>:<externalId>"` (vd `"facebook:123456789"`).
+- Race condition: `Unique constraint` error khi tạo cũng được bắt và coi là duplicate.
+
+### 3.2 Dedup parent/student — `lib/crm/dedupe.ts` (R7-05 §8.4)
+
+Dùng khi **convert lead → học viên** (tạo tài khoản phụ huynh + học sinh). Logic phân loại THUẦN (pure, testable độc lập):
+
+```ts
+// lib/crm/dedupe.ts
+
+// Chuẩn hoá tên: trim + gộp khoảng trắng + casefold
+export function normalizeName(s: string | null | undefined): string {
+  return (s ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+// Chuẩn hoá SĐT: chỉ giữ chữ số
+export function normalizePhone(s: string | null | undefined): string {
+  return (s ?? "").replace(/\D/g, "");
+}
+
+// 3 nhánh phân loại parent (THUẦN):
+export function classifyParentMatch(
+  byEmailId: string | null,
+  byPhoneId: string | null,
+): ParentMatch {
+  if (!byEmailId && !byPhoneId) return { kind: "none" };
+  if (byEmailId && byPhoneId) {
+    return byEmailId === byPhoneId
+      ? { kind: "reuse", userId: byEmailId }         // cùng 1 hồ sơ → tái dùng
+      : { kind: "conflict", parentAId: byEmailId, parentBId: byPhoneId }; // 2 hồ sơ khác nhau → khoá
+  }
+  return { kind: "reuse", userId: (byEmailId ?? byPhoneId) as string };
+}
+```
+
+**3 nhánh dedup parent:**
+
+| Nhánh | Điều kiện | Hành động |
+|---|---|---|
+| `none` | Không khớp email lẫn SĐT | Tạo User phụ huynh mới |
+| `reuse` | Khớp 1 trường, hoặc cả 2 trỏ cùng userId | Tái dùng User cũ, chỉ tạo Enrollment mới |
+| `conflict` | email khớp User A, SĐT khớp User B (khác nhau) | Khoá convert — Admin xử lý thủ công |
+
+**Dedup student** (cùng parent): tên chuẩn hoá (normalizeName) + DOB. Nếu khớp → chỉ tạo Enrollment mới, không tạo Student trùng (AC4).
+
+```ts
+export function studentMatches(
+  a: { name: string; dob: Date | null },
+  b: { name: string; dob: Date | null },
+): boolean {
+  if (normalizeName(a.name) !== normalizeName(b.name)) return false;
+  const ad = a.dob?.toISOString().slice(0, 10) ?? null;
+  const bd = b.dob?.toISOString().slice(0, 10) ?? null;
+  return ad === bd;
+}
+```
+
+---
+
+## 4. Messenger 2 chiều
+
+Flow Messenger theo SR.QD.217 (Messenger-first). Chi tiết UI inbox/reply tại [Admin CRM tuyển sinh](/admin/crm-tuyen-sinh/).
+
+### 4.1 Ghi nhận tin nhắn đến (`recordIncomingMessage`)
+
+```
+lib/crm/messenger-service.ts
+```
+
+- Idempotent theo `externalEventId` (= `mid` của Meta): tìm `MessengerMessage.externalEventId` trước — nếu đã có thì trả về `{ deduped: true }`, không ghi lại.
+- Upsert `MessengerConversation` theo `(pageId, psid)` unique — không tạo trùng hội thoại.
+- `centerId` hội thoại suy từ `FacebookPageMapping` (page→scope HO\|CENTER) → cách ly cơ sở (C1.4).
+- Set `firstMessageAt` chỉ 1 lần (tin nhắn IN đầu tiên).
+
+### 4.2 Ghi tin nhắn đi (`recordOutgoingMessage`)
+
+- Set `respondedAt` trên conversation nếu chưa có (tin OUT đầu).
+- Direction: `IN` (đến) \| `OUT` (đi từ CRM).
+
+### 4.3 Ánh xạ Page → Cơ sở (`FacebookPageMapping`)
+
+Admin cấu hình qua `upsertPageMapping`: mỗi Page ID ánh xạ vào `scopeType` HO\|CENTER. Page CENTER bắt buộc `centerId`; page HO thì `centerId = null`.
+
+---
+
+## 5. Webhook replay
+
+```
+lib/crm/webhook-replay.ts — R1-11
+```
+
+Khi delivery gặp lỗi DB/mạng tạm thời (status `FAILED`), admin có thể phát lại:
+
+```ts
+// lib/crm/webhook-replay.ts
+export async function replayDelivery(deliveryId: string): Promise<{ created: number }> {
+  const d = await db.webhookDelivery.findUnique({ where: { id: deliveryId } });
+  if (!d) throw new ReplayError("DELIVERY_NOT_FOUND", "Không tìm thấy bản ghi webhook.");
+
+  if (d.source !== "facebook-messenger") {
+    throw new ReplayError("SOURCE_UNSUPPORTED", `Chưa hỗ trợ replay source "${d.source}".`);
+  }
+  const created = await ingestMessengerEvents(d.payload); // idempotent (mid)
+
+  await db.webhookDelivery.update({
+    where: { id: d.id },
+    data: { status: "PROCESSED", processedAt: new Date(), retryCount: { increment: 1 }, errorMessage: null },
+  });
+  return { created };
+}
+```
+
+**Cơ chế đảm bảo độ tin cậy:**
+- Payload gốc được lưu trong `WebhookDelivery.payload` ngay khi nhận (trước khi xử lý) → không mất dữ liệu dù xử lý lỗi.
+- `replayDelivery` tái gọi `ingestMessengerEvents(d.payload)` — idempotent qua `externalEventId` (mid) → replay nhiều lần không tạo trùng.
+- Mỗi lần replay: `retryCount` tăng 1; `status` → `PROCESSED`.
+- Hiện tại chỉ hỗ trợ source `"facebook-messenger"` — Lead Ads replay chưa triển khai (dùng `ingestLead.eventId` idempotency thay thế).
+- `getFailedDeliveries(take=100)` trả danh sách FAILED mới nhất để UI admin hiển thị và trigger replay.
+
+---
+
+## Liên kết
+
+- [Phiếu lead & pipeline tuyển sinh](/crm/phieu-lead/) — state machine Lead, qualify, assign
+- [Admin CRM tuyển sinh](/admin/crm-tuyen-sinh/) — UI inbox Messenger, reply, hội thoại

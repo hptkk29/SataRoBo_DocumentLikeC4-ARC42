@@ -1,0 +1,565 @@
+---
+title: "LMS chi tiết — Đánh giá năng lực & Học bạ"
+description: Subsystem đánh giá GV, khảo sát trung tâm và học bạ học viên — state machine, công thức tính điểm, xuất PDF — đọc thẳng từ code.
+sidebar:
+  order: 7
+---
+
+> Đào sâu **Đánh giá năng lực & Học bạ** — 2 subsystem song song: (1) `Eval*` (đánh giá GV + khảo sát PH), (2) `ReportCard` (học bạ học viên). Mọi mô tả lấy từ code thật (`lib/eval/`, `lib/lms/report-card*.ts`, `lib/pdf/report-card.tsx`, `prisma/schema.prisma`).
+
+## Vị trí code
+
+| Subsystem | File |
+|---|---|
+| Schema/validate câu hỏi (pure, safe client) | `lib/eval/schema.ts` |
+| Form builder + edit-lock + clone | `lib/eval/forms.ts` |
+| Vòng đánh giá CRUD + đóng/mở | `lib/eval/rounds.ts` |
+| Điều kiện đủ tư cách (eligibility, pure + DB) | `lib/eval/eligibility.ts` |
+| Tổng hợp kết quả (aggregate, pure + DB) | `lib/eval/aggregate.ts` |
+| Học bạ — logic thuần (pure, safe client) | `lib/lms/report-card-core.ts` |
+| Học bạ — DB layer + re-export core | `lib/lms/report-card.ts` |
+| Xuất PDF học bạ (@react-pdf) | `lib/pdf/report-card.tsx` |
+| Kỹ năng robotics (labels + thang điểm) | `lib/lms/skills.ts` |
+| Feature flag | `lib/flags.ts` → `isEvalV2Enabled()` |
+| Admin UI — form/rounds/kết quả | `app/(admin)/admin/evaluations/` |
+| Admin UI — học bạ + tiêu chí | `app/(admin)/admin/report-cards/` |
+| Portal — HV đánh giá GV | `app/(portal)/portal/danh-gia-gv/` |
+| Portal — PH khảo sát trung tâm | `app/(portal)/portal/khao-sat/` |
+
+## Feature flag `isEvalV2Enabled()`
+
+```ts
+// lib/flags.ts
+export function isEvalV2Enabled(): boolean {
+  return process.env.EVAL_V2_ENABLED === "true"; // mặc định OFF
+}
+```
+
+Mặc định **OFF** — khi OFF, menu đánh giá trên portal và admin bị ẩn, luồng nộp response bị chặn. Không ảnh hưởng Survey NPS cũ (bảng khác). Bật dần: set `EVAL_V2_ENABLED=true` trên môi trường target.
+
+---
+
+## 1. Mô hình đánh giá
+
+### Enum Prisma (nguồn gốc từ `schema.prisma`)
+
+| Enum | Giá trị |
+|---|---|
+| `EvalScope` | `TEACHER_EVAL` · `CENTER_SURVEY` |
+| `EvalFormStatus` | `DRAFT` · `ACTIVE` · `ARCHIVED` |
+| `EvalQuestionType` | `STAR_RATING` · `RADIO` · `CHECKBOX` · `TEXTBOX` |
+| `EvaluationRoundStatus` | `DRAFT` · `OPEN` · `CLOSED` |
+
+### Quan hệ tổng thể
+
+```mermaid
+erDiagram
+    EvalForm ||--o{ EvalQuestion : "có"
+    EvalForm ||--o{ EvaluationRound : "dùng cho"
+    EvaluationRound ||--o{ EvalResponse : "nhận"
+    EvalResponse ||--o{ EvalAnswer : "gồm"
+    EvalAnswer }o--|| EvalQuestion : "tham chiếu"
+
+    EvalForm {
+        string id
+        string title
+        EvalScope scope
+        EvalFormStatus status
+    }
+    EvalQuestion {
+        EvalQuestionType type
+        string label
+        Json options
+        int order
+    }
+    EvaluationRound {
+        EvalScope scope
+        string name
+        string centerId
+        string courseId
+        DateTime opensAt
+        DateTime closesAt
+        EvaluationRoundStatus status
+    }
+    EvalResponse {
+        string enrollmentId
+        string teacherId
+        string parentUserId
+        string studentId
+    }
+    EvalAnswer {
+        Int valueNumber
+        Json valueOptions
+        String valueText
+    }
+```
+
+### Luồng: EvalForm → EvaluationRound → EvalResponse → ReportCard
+
+```mermaid
+flowchart TD
+    A[Đào tạo tạo EvalForm\nDRAFT] --> B[Kích hoạt ACTIVE]
+    B --> C[Mở EvaluationRound\n scope + centerId? + courseId?]
+    C --> D{isRoundOpen?}
+    D -- "status=OPEN\ntrong khoảng opensAt–closesAt" --> E[HV/PH đủ điều kiện nộp]
+    D -- "status≠OPEN\nhoặc ngoài cửa sổ" --> F[Chặn nộp]
+    E --> G[EvalResponse + EvalAnswer\nchống trùng unique constraint]
+    G --> H[aggregateRound\nkết quả ẩn danh]
+    H --> I[Admin/GV xem báo cáo]
+
+    J[GV nhập ReportCard] --> K[DRAFT → PENDING_REVIEW]
+    K --> L{Duyệt?}
+    L -- PUBLISHED --> M[PH xem portal\nxuất PDF]
+    L -- Trả lại --> K
+    M --> N[snapshot đóng băng\nbuildPublishedSnapshot]
+```
+
+---
+
+## 2. Loại câu hỏi & validate đáp án
+
+4 loại câu hỏi được định nghĩa tại `lib/eval/schema.ts` như một hằng số đóng:
+
+```ts
+// lib/eval/schema.ts
+export const QUESTION_TYPES = ["STAR_RATING", "RADIO", "CHECKBOX", "TEXTBOX"] as const;
+export type QuestionType = (typeof QUESTION_TYPES)[number];
+export const TEXTBOX_MAX = 2000;
+```
+
+Validation rule per type (`validateAnswers` — pure, dùng chung portal HV + PH):
+
+| Loại | Rule |
+|---|---|
+| `STAR_RATING` | `valueNumber` 1–5 (integer); nếu `required` → bắt buộc có |
+| `RADIO` | `valueOptions` đúng 1 phần tử, phải nằm trong `options[]` |
+| `CHECKBOX` | `valueOptions` ≥1 (nếu required), dedupe, mỗi item phải trong `options[]` |
+| `TEXTBOX` | `valueText`.trim(), tối đa `TEXTBOX_MAX` (2000) ký tự |
+
+`RADIO` và `CHECKBOX` bắt buộc tối thiểu 2 lựa chọn khi **tạo** form (`evalFormInputSchema.superRefine`); `STAR_RATING`/`TEXTBOX` không cho phép `options`.
+
+### Edit-lock (AC2)
+
+```ts
+// lib/eval/forms.ts
+export async function formHasResponses(formId: string): Promise<boolean> {
+  const count = await db.evalResponse.count({ where: { round: { formId } } });
+  return count > 0;
+}
+
+export async function replaceQuestions(formId, questions) {
+  if (await formHasResponses(formId)) {
+    return { ok: false, error: "Form đã có phản hồi — không thể sửa câu hỏi. Hãy lưu trữ + nhân bản." };
+  }
+  // ...xóa cũ + tạo mới trong $transaction
+}
+```
+
+Nếu form đã có response → chỉ cho phép **clone** thành DRAFT mới (`cloneForm`), không sửa câu hỏi gốc.
+
+---
+
+## 3. Vòng đánh giá — state machine & điều kiện mở
+
+### State machine `EvaluationRoundStatus`
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT : createRound
+    DRAFT --> OPEN : setRoundStatus("OPEN")\n→ publish event eval.opened
+    OPEN --> CLOSED : setRoundStatus("CLOSED")
+    CLOSED --> [*]
+```
+
+Khi chuyển sang `OPEN`, hệ thống **publish DomainEvent** `eval.opened` (dedupeKey ổn định theo `roundId` — replay an toàn):
+
+```ts
+// lib/eval/rounds.ts
+if (status === "OPEN") {
+  await publishEvent(
+    "eval.opened",
+    { roundId: round.id, scope: round.scope, centerId: round.centerId, courseId: round.courseId },
+    { dedupeKey: `eval.opened:${round.id}` },
+  );
+}
+```
+
+Handler `eval-notif` nhận event này để thông báo HV/PH đủ điều kiện (R7-17).
+
+### Cửa sổ thời gian (`isRoundOpen`)
+
+```ts
+// lib/eval/rounds.ts
+export function isRoundOpen(
+  round: { status: EvaluationRoundStatus; opensAt: Date | null; closesAt: Date | null },
+  now: Date = new Date(),
+): boolean {
+  if (round.status !== "OPEN") return false;
+  if (round.opensAt && now < round.opensAt) return false;
+  if (round.closesAt && now > round.closesAt) return false;
+  return true;
+}
+```
+
+Đợt `OPEN` nhưng `now < opensAt` → vẫn chưa mở thực tế. `closesAt` null → mở vô thời hạn đến khi `setRoundStatus("CLOSED")`.
+
+---
+
+## 4. Điều kiện đủ tư cách (eligibility)
+
+### TEACHER_EVAL — HV đánh giá GV
+
+```ts
+// lib/eval/eligibility.ts
+export const TAUGHT_STATUSES: EnrollmentStatus[] = [
+  "ACTIVE", "CONFIRMED", "STUDYING", "PAUSED", "COMPLETED",
+];
+```
+
+HV được đánh giá GV (chính + trợ giảng) của **từng lớp** mình đã/đang học. Mỗi cặp `(enrollmentId × teacherId)` tạo 1 entry riêng — unique constraint DB chặn nộp trùng.
+
+```ts
+// lib/eval/eligibility.ts (filterEligibleTeacherEvals — PURE)
+export function filterEligibleTeacherEvals(
+  enrollments: EnrollmentForEval[],
+  round: RoundScope,
+): EligibleTeacherEval[] {
+  // Lọc theo TAUGHT_STATUSES + courseId (nếu đợt giới hạn khóa) + centerId (nếu giới hạn CS)
+  // Gom cả GV chính (role "GV") + trợ giảng (role "Trợ giảng")
+  // Chống nhân đôi qua seen Set<"enrollmentId|teacherId">
+}
+```
+
+Scope đợt:
+- `round.courseId` đặt → chỉ enrollment thuộc khóa đó.
+- `round.centerId` đặt → chỉ enrollment thuộc cơ sở đó.
+
+### CENTER_SURVEY — PH khảo sát cơ sở
+
+```ts
+// lib/eval/eligibility.ts
+export const CURRENTLY_STUDYING_STATUSES: EnrollmentStatus[] = [
+  "ACTIVE", "CONFIRMED", "STUDYING", "PAUSED",
+];
+
+export function isParentEligibleForCenter(
+  childEnrollments: Array<{ status: EnrollmentStatus; classCenterId: string | null }>,
+  roundCenterId: string | null,
+): boolean {
+  if (!roundCenterId) return childEnrollments.length > 0; // đợt không gắn CS → mọi PH có con
+  return childEnrollments.some(
+    (e) => CURRENTLY_STUDYING_STATUSES.includes(e.status) && e.classCenterId === roundCenterId,
+  );
+}
+```
+
+PH đủ điều kiện khi **ít nhất 1 con** đang học (status ∈ `CURRENTLY_STUDYING_STATUSES`) tại cơ sở của đợt. `COMPLETED` không tính (đã kết thúc). Unique constraint `@@unique([roundId, parentUserId])` chặn PH nộp 2 lần cùng đợt.
+
+---
+
+## 5. Tổng hợp điểm (aggregate)
+
+Hàm `aggregateAnswers` (pure, `lib/eval/aggregate.ts`) nhận danh sách câu hỏi + đáp án (không có danh tính), trả `RoundAggregate` an toàn để hiển thị ẩn danh cho GV (AC4).
+
+```ts
+// lib/eval/aggregate.ts
+export function aggregateAnswers(
+  questions: QuestionMeta[],
+  answers: AnswerRow[],
+  responseCount: number,
+): RoundAggregate {
+  // Nhóm answers theo questionId
+  const byQ = new Map<string, AnswerRow[]>();
+  // Sắp xếp theo question.order
+  const ordered = [...questions].sort((x, y) => x.order - y.order);
+
+  const out: QuestionAggregate[] = ordered.map((q) => {
+    const rows = byQ.get(q.id) ?? [];
+
+    if (q.type === "STAR_RATING") {
+      const nums = rows.map((r) => r.valueNumber).filter((n): n is number => n != null);
+      const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+      for (const n of nums) distribution[n] += 1;
+      const avg = nums.length ? nums.reduce((s, n) => s + n, 0) / nums.length : null;
+      return { ..., avg: avg == null ? null : Math.round(avg * 100) / 100, distribution };
+    }
+
+    if (q.type === "RADIO" || q.type === "CHECKBOX") {
+      // Khởi tạo count=0 cho MỌI option (giữ thứ tự)
+      const counts = new Map<string, number>();
+      for (const opt of parseOptions(q.options)) counts.set(opt, 0);
+      let answered = 0;
+      for (const r of rows) {
+        const picked = parseOptions(r.valueOptions);
+        if (picked.length) answered += 1;
+        for (const p of picked) counts.set(p, (counts.get(p) ?? 0) + 1);
+      }
+      return { ..., count: answered, optionCounts: [...counts.entries()].map(([option, count]) => ({ option, count })) };
+    }
+
+    // TEXTBOX — thu thập tất cả text (ẩn danh)
+    const texts = rows.map((r) => (r.valueText ?? "").trim()).filter((t) => t.length > 0);
+    return { ..., count: texts.length, texts };
+  });
+
+  return { responseCount, questions: out };
+}
+```
+
+**Công thức tóm tắt per loại câu hỏi:**
+
+| Loại | Output |
+|---|---|
+| `STAR_RATING` | `avg = Σ(stars) / count`, làm tròn 2 chữ số thập phân; `distribution` đếm theo mức 1–5 |
+| `RADIO` / `CHECKBOX` | Đếm số người chọn mỗi option; `count` = số response có ít nhất 1 lựa chọn |
+| `TEXTBOX` | Danh sách text thu gom; `count` = số text không rỗng |
+
+### DB-backed: `aggregateRound`
+
+```ts
+// lib/eval/aggregate.ts
+export async function aggregateRound(
+  roundId: string,
+  opts?: { teacherId?: string },
+): Promise<RoundAggregate>
+```
+
+`opts.teacherId` tùy chọn: TEACHER_EVAL lọc responses theo GV → GV chỉ thấy tổng hợp **về chính mình**. Không có `teacherId` → admin xem toàn đợt.
+
+`getRoundDetail` (cùng file) trả kèm danh tính người trả lời — chỉ được gọi sau `assertCan(..., 'evaluations:view-detail')`.
+
+---
+
+## 6. Học bạ (ReportCard)
+
+### State machine `ReportCardStatusValue`
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT : GV tạo học bạ
+    DRAFT --> PENDING_REVIEW : nộp duyệt\n(capability=manage)
+    PENDING_REVIEW --> PUBLISHED : phát hành\n(capability=review)
+    PENDING_REVIEW --> DRAFT : trả lại + lý do\n(capability=review)
+    PUBLISHED --> RECALLED : thu hồi + lý do\n(capability=review)
+    RECALLED --> PENDING_REVIEW : sửa xong nộp lại\n(capability=manage)
+```
+
+Đồ thị đầy đủ tại `REPORT_CARD_TRANSITIONS` (`lib/lms/report-card-core.ts`):
+
+```ts
+// lib/lms/report-card-core.ts
+export const REPORT_CARD_TRANSITIONS: Record<ReportCardStatusValue, TransitionRule[]> = {
+  DRAFT:          [{ to: "PENDING_REVIEW", capability: "manage", reasonRequired: false }],
+  PENDING_REVIEW: [
+    { to: "PUBLISHED", capability: "review", reasonRequired: false },
+    { to: "DRAFT",     capability: "review", reasonRequired: true },
+  ],
+  PUBLISHED: [{ to: "RECALLED", capability: "review", reasonRequired: true }],
+  RECALLED:  [{ to: "PENDING_REVIEW", capability: "manage", reasonRequired: false }],
+};
+```
+
+- `capability=manage` → GV nhập/nộp lại.
+- `capability=review` → QL/Đào tạo duyệt, trả lại, thu hồi.
+- `reasonRequired=true` → `reason` bắt buộc không rỗng (trả lại + thu hồi).
+
+Nội dung học bạ (fields text) chỉ được sửa ở `DRAFT` hoặc `RECALLED` (`isReportCardEditable`).
+
+### T5 scope — cách ly cơ sở
+
+```ts
+// lib/lms/report-card-core.ts
+export function checkEnrollmentScope(input: {
+  actor: ScopeActor; centerId: string | null; classId: string; capabilities: ReportCardCapability[];
+}): { ok: boolean; error?: string } {
+  if (actor.isSuperAdmin || actor.isHoLevel) return { ok: true };
+  // Mọi vai khác: centerId của lớp phải ∈ actor.visibleCenterIds
+  if (!centerId || !actor.visibleCenterIds.includes(centerId)) {
+    return { ok: false, error: "Học bạ ngoài phạm vi cơ sở của bạn" };
+  }
+  // GV (capability=manage only, KHÔNG review): classId phải ∈ actor.assignedClassIds
+  const isReviewer = capabilities.includes("review");
+  if (!isReviewer && !actor.assignedClassIds.has(classId)) {
+    return { ok: false, error: "Bạn chỉ được nhập học bạ lớp mình phụ trách" };
+  }
+  return { ok: true };
+}
+```
+
+---
+
+## 7. Cấu trúc học bạ & công thức tính (`report-card-core.ts`)
+
+`ReportCardMetrics` là cấu trúc số liệu động (tính live mỗi lần xem, đóng băng vào `publishedSnapshot` lúc phát hành):
+
+```ts
+// lib/lms/report-card-core.ts
+export interface ReportCardMetrics {
+  attendance: AttendanceSummary & { rate: number };
+  exams: { count: number; passed: number; averageScore: number | null };
+  assignments?: { count: number; graded: number; averageScore: number | null }; // LMS-13
+  skills?: { count: number; averageLevel: number | null;
+             items: { skill: string; level: number }[] };               // LMS-13
+  computedAt: string; // ISO timestamp
+}
+```
+
+### 7.1 Chuyên cần
+
+```ts
+// lib/lms/report-card-core.ts
+export function computeAttendanceRate(att: AttendanceSummary): number {
+  return att.total > 0 ? Math.round((att.attended / att.total) * 100) : 0;
+}
+```
+
+`attendanceSummary(enrollmentId)` (từ `lib/attendance/summary`) trả `{ total, attended, madeUp }`.
+Tỉ lệ = `round(attended / total × 100)`, 0% nếu chưa có buổi nào.
+
+### 7.2 Điểm bài kiểm tra (ExamAttempt)
+
+```ts
+// lib/lms/report-card-core.ts
+export function computeExamAverage(attempts: ExamAttemptLite[]): {
+  count: number; passed: number; averageScore: number | null;
+} {
+  const scored = attempts.filter((a) => a.totalScore != null);
+  const sum = scored.reduce((s, a) => {
+    const pts = a.totalPoints && a.totalPoints > 0 ? a.totalPoints : 10; // default thang 10
+    return s + ((a.totalScore ?? 0) / pts) * 10;  // chuẩn hoá về thang 10
+  }, 0);
+  return { count: scored.length, passed, averageScore: Math.round((sum / count) * 10) / 10 };
+}
+```
+
+**Lưu ý LMS-12 (thi lại):** DB layer (`computeReportCardMetrics`) loại duplicate, chỉ giữ **lượt điểm cao nhất** mỗi đề trước khi truyền vào `computeExamAverage`:
+
+```ts
+// lib/lms/report-card.ts — thi lại: bestByExam
+const bestByExam = new Map<string, (typeof examRows)[number]>();
+for (const r of examRows) {
+  const prev = bestByExam.get(r.examId);
+  if (!prev || (r.totalScore ?? 0) > (prev.totalScore ?? 0)) bestByExam.set(r.examId, r);
+}
+```
+
+### 7.3 Điểm bài tập (AssignmentSubmission — LMS-13)
+
+```ts
+// lib/lms/report-card-core.ts
+export function computeAssignmentAverage(subs: AssignmentSubmissionLite[]): {
+  count: number; graded: number; averageScore: number | null;
+} {
+  const gradedSubs = subs.filter((s) => s.status === "GRADED" && s.score != null);
+  const sum = gradedSubs.reduce((acc, s) => {
+    const pts = s.totalPoints && s.totalPoints > 0 ? s.totalPoints : 10;
+    return acc + ((s.score ?? 0) / pts) * 10; // chuẩn hoá thang 10
+  }, 0);
+  return { count: subs.length, graded, averageScore: Math.round((sum / graded) * 10) / 10 };
+}
+```
+
+`count` = tổng bài đã nộp; `graded` = số bài status `GRADED` có điểm; `averageScore` = trung bình của bài `GRADED` (bài chưa chấm không tính vào TB).
+
+### 7.4 Kỹ năng robotics (StudentSkillAssessment — LMS-13)
+
+10 kỹ năng (`RoboticsSkill`): `MECH_ASSEMBLY` · `ALGORITHM` · `PROGRAMMING` · `SENSOR` · `MOTOR_CONTROL` · `PROBLEM_SOLVING` · `TEAMWORK` · `PRESENTATION` · `CREATIVITY` · `COMPETITION_READY`.
+
+Thang `SkillLevel` → điểm số (`LEVEL_SCORE` từ `lib/lms/skills.ts`):
+
+| SkillLevel | Điểm |
+|---|---|
+| `NEED_SUPPORT` | 1 |
+| `BASIC` | 2 |
+| `GOOD` | 3 |
+| `EXCELLENT` | 4 |
+
+```ts
+// lib/lms/report-card-core.ts
+export function computeSkillSummary(items: SkillAssessmentLite[]): {
+  count: number; averageLevel: number | null;
+  items: { skill: string; level: number }[];
+} {
+  const avg = items.reduce((s, i) => s + i.levelScore, 0) / items.length;
+  return { count: items.length, averageLevel: Math.round(avg * 10) / 10, items: [...] };
+}
+```
+
+DB layer lấy **bản đánh giá mới nhất** mỗi skill (orderBy `assessedAt desc`, seen Set chặn trùng).
+
+### 7.5 Snapshot — đóng băng lúc phát hành
+
+`buildPublishedSnapshot` đóng băng **toàn bộ** số liệu tại thời điểm `PUBLISHED` vào cột `publishedSnapshot` (JSON). Portal và PDF đọc snapshot, **không tính lại live**, nên số liệu bất biến dù sau này thêm buổi học.
+
+```ts
+// lib/lms/report-card-core.ts
+export interface ReportCardSnapshot {
+  version: 1;
+  metrics: ReportCardMetrics;
+  finalComment: string | null;
+  completionStatus: string | null;
+  periodComments: PeriodComment[];      // [{ period, comment }]
+  scores: ReportCardSnapshotScore[];    // [{ criterionId, name, level 1-4, note }]
+  student: { name: string; studentCode: string | null };
+  course: { name: string };
+  className: string;
+  publishedAt: string; // ISO
+}
+```
+
+`periodComments` lưu JSON lỏng trong DB → `normalizePeriodComments` chuẩn hoá về `{ period, comment }[]` khi đọc.
+
+**Chống IDOR portal:** `getPublishedReportCardForStudent(reportCardId, studentId)` kiểm tra `enrollment.studentId === studentId` trước khi trả snapshot. Học bạ `RECALLED` → trả `null` (PH thấy 404 ngay khi GV thu hồi).
+
+---
+
+## 8. Xuất PDF học bạ (`lib/pdf/report-card.tsx`)
+
+Component `ReportCardPdf` dùng `@react-pdf/renderer`, nhận `PublishedReportCardView` (snapshot đã parse).
+
+**Cấu trúc tài liệu A4:**
+
+```
+Document
+└── Page (A4, padding 36, font NotoSans)
+    ├── Text "SATA ROBO" (brand — màu tím #7C3AED, bold 16)
+    ├── Text "HỌC BẠ HỌC VIÊN" (title bold 14)
+    ├── Text meta (tên HV · mã HV · khóa học · lớp · ngày phát hành)
+    ├── View summaryBox — chuyên cần + học bù + bài tập pass + điểm TB
+    ├── [nếu scores.length > 0]
+    │   ├── Text "Đánh giá năng lực" (section — màu cam #F97316)
+    │   ├── Header row (Tiêu chí / Mức)
+    │   └── Row[] → criterionName · level · LEVEL_LABEL · note?
+    ├── [nếu periodComments.length > 0]
+    │   ├── Text "Nhận xét theo giai đoạn" (section)
+    │   └── Text[] → "period: comment"
+    ├── [nếu completionStatus]
+    │   ├── Text "Kết quả" (section)
+    │   └── Text completionStatus
+    └── [nếu finalComment]
+        ├── Text "Nhận xét tổng kết" (section)
+        └── Text finalComment
+```
+
+`LEVEL_LABEL` trong PDF (`lib/pdf/report-card.tsx`):
+
+| Mức | Nhãn |
+|---|---|
+| 1 | Cần cố gắng |
+| 2 | Đạt |
+| 3 | Khá |
+| 4 | Tốt |
+
+Font: `NotoSans-Regular.ttf` / `NotoSans-Bold.ttf` từ `public/fonts/` (hỗ trợ tiếng Việt đầy đủ).
+
+---
+
+## 9. Cross-link UI Admin
+
+| UI | Đường dẫn | Chức năng |
+|---|---|---|
+| Quản lý form/rounds/kết quả đánh giá | [`/admin/evaluations/`](/admin/cskh-phu-huynh/) | Tạo form, mở đợt, xem tổng hợp |
+| Chi tiết kết quả 1 đợt | `/admin/evaluations/results/[roundId]/` | GV xem tổng hợp ẩn danh về mình |
+| Học bạ học viên | [`/admin/report-cards/`](/admin/hoc-vien/) | GV nhập, QL duyệt, phát hành |
+| Tiêu chí năng lực theo khóa | `/admin/report-cards/criteria/` | Đào tạo cấu hình `ReportCardCriterion` |
+| Hồ sơ học viên (xem học bạ) | `/admin/hoc-vien/[id]/` | Xem danh sách học bạ của 1 HV |

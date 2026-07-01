@@ -1,0 +1,361 @@
+---
+title: "CMS chi tiết — Hệ thống & Cấu hình"
+description: Khu vực Hệ thống & Cấu hình của Admin CMS — tài khoản người dùng, RBAC, email, audit log, tích hợp ngoài và cấu hình vận hành, đọc thẳng từ code.
+sidebar:
+  order: 11
+---
+
+> Trang này mô tả **đúng theo code hiện tại** (`app/(admin)/admin/users/`, `roles/`, `email-templates/`, `email-logs/`, `audit-log/`, `tich-hop/`, `cau-hinh-van-hanh/`, `settings/`). Mọi tên hàm, enum, quyền đều lấy nguyên từ source.
+
+## Vị trí code
+
+| Module | Route | File chính |
+|---|---|---|
+| Tài khoản | `/admin/users` | `app/(admin)/admin/users/` |
+| Vai trò & quyền RBAC | `/admin/roles` | `app/(admin)/admin/roles/` |
+| Email Templates | `/admin/email-templates` | `app/(admin)/admin/email-templates/` |
+| Email Logs | `/admin/email-logs` | `app/(admin)/admin/email-logs/` |
+| Audit Log | `/admin/audit-log` | `app/(admin)/admin/audit-log/` |
+| Tích hợp ngoài | `/admin/tich-hop` | `app/(admin)/admin/tich-hop/` |
+| Cấu hình vận hành | `/admin/cau-hinh-van-hanh` | `app/(admin)/admin/cau-hinh-van-hanh/` |
+| Cài đặt | `/admin/settings` | `app/(admin)/admin/settings/` |
+
+Thư viện hỗ trợ: `lib/auth/permissions.ts` (matrix tĩnh v1), `lib/auth/check-permission.ts` (RBAC v2 shadow), `lib/audit/log.ts`, `lib/email/` (queue + trigger + send + render), `lib/settings/registry.ts` (cấu hình vận hành), `lib/flags.ts` (feature flags).
+
+---
+
+## 1. Quản lý Tài khoản (`/admin/users`)
+
+### 1.1 Action surface
+
+Tất cả `"use server"` trong `users/_actions.ts`. Guard chung: `requireUsersManage()` gọi `auth()` + `can(session.user, "users:manage")` — quyền này hiện chỉ thuộc `SUPER_ADMIN`.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createUserAction(formData)` | `users:manage` | Tạo user: hash password (bcrypt 10 rounds), ghi `roles[]` + `primaryRole`, suy `centerId` từ `orgUnitId`, ghi `UserAuditLog` trong transaction |
+| `updateUserAction(id, formData)` | `users:manage` | Cập nhật hồ sơ; nếu `roles` thay đổi → `tokenVersion++` (force logout) + ghi `ROLE_CHANGE` audit |
+| `toggleUserActiveAction(id)` | `users:manage` | Enable/Disable; luôn `tokenVersion++`; nếu disable SALES\_CSM → `reassignOpenLeads` (best-effort) |
+| `deleteUserAction(id)` | `users:manage` | Soft delete (`deletedAt = now`) — chỉ với user đã `isActive=false` |
+| `resetUserPasswordAction(id, formData)` | `users:manage` | Đặt lại mật khẩu + `tokenVersion++`; **không log giá trị hash** |
+
+**Guards bảo vệ:**
+- Không tự disable/xóa chính mình.
+- Không tự đổi vai trò của chính mình (chống tự khoá).
+- Last SUPER\_ADMIN guard: không demote/disable/delete khi không còn SUPER\_ADMIN active nào khác (xét `User.roles[]` bằng Prisma `roles: { has: "SUPER_ADMIN" }`).
+
+### 1.2 Per-user Permission Grant
+
+Route: `/admin/users/[id]/permissions` — actions trong `users/[id]/permissions/_actions.ts`.
+
+| Action | Tác dụng |
+|---|---|
+| `addGrantAction(userId, formData)` | Thêm `UserPermissionGrant` + `tokenVersion++` + ghi `PermissionGrantAuditLog` |
+| `updateGrantAction(grantId, formData)` | Cập nhật loại grant (ALLOW/DENY) + `tokenVersion++` + audit |
+| `removeGrantAction(grantId)` | Xoá grant + `tokenVersion++` + audit |
+
+> SUPER\_ADMIN không thể bị cấp grant (bypass toàn bộ — cấp grant vào account này bị từ chối ngay).
+
+### 1.3 Vai trò theo OrgUnit (`UserOrgRole`)
+
+Route: `/admin/users/[id]/org-roles` — gọi `listRoles()` + `listUserOrgRoles()` từ `lib/auth/rbac-service`. Quyền: `roles:assign` (SUPER\_ADMIN).
+
+---
+
+## 2. Mô hình RBAC — hiện trạng & đích
+
+### 2.1 Matrix tĩnh v1 (đang chạy)
+
+File `lib/auth/permissions.ts`. 8 vai trò (enum `Role` Prisma): `SUPER_ADMIN`, `CENTER_MANAGER`, `HR`, `SALES_CSM`, `TEACHER`, `MARKETING`, `ACCOUNTANT`, `PARENT`.
+
+**Multi-role (Đợt 3B):**
+- `User.role` (primary — fallback) + `User.roles[]` (union quyền — ưu tiên nếu không rỗng).
+- Quyền hữu hiệu = **union** của mọi vai trò: true nếu BẤT KỲ vai trò nào được phép.
+
+```ts
+// lib/auth/permissions.ts — hàm can() thực tế
+export function can(
+  userOrRole: CanUser | Role | Role[] | string | null | undefined,
+  action: Action,
+): boolean {
+  // ...
+  // 2a. SUPER_ADMIN bypass — không thể bị DENY override
+  if (effective.includes("SUPER_ADMIN")) {
+    return PERMISSIONS[action]?.includes("SUPER_ADMIN") ?? false;
+  }
+
+  // 2b. Per-user grants — DENY > ALLOW > role fallback
+  const grant = user.grants?.find((g) => g.action === action);
+  if (grant?.grant === "DENY") return false;
+  if (grant?.grant === "ALLOW") return true;
+
+  // 2c. Union role matrix fallback
+  return roleListAllows(effective, action);
+}
+```
+
+**Resolution order:** SUPER\_ADMIN bypass → grant DENY → grant ALLOW → union role matrix.
+
+**Quyền liên quan khu vực Hệ thống & Cấu hình:**
+
+| Action | Vai trò được phép |
+|---|---|
+| `users:manage` | `SUPER_ADMIN` |
+| `roles:manage` | `SUPER_ADMIN` |
+| `roles:assign` | `SUPER_ADMIN` |
+| `emails:view` | `SUPER_ADMIN`, `CENTER_MANAGER`, `MARKETING`, `ACCOUNTANT` |
+| `emails:manage` | `SUPER_ADMIN`, `CENTER_MANAGER`, `MARKETING` |
+| `audit-logs:view` | `SUPER_ADMIN`, `CENTER_MANAGER` |
+| `settings:view` | `SUPER_ADMIN`, `CENTER_MANAGER` |
+| `settings:edit` | `SUPER_ADMIN` |
+
+**Field-level visibility (Employee) — `getEmployeeFieldVisibility(role)`:**
+
+| Group | Trường | Vai trò thấy |
+|---|---|---|
+| `basic` | name, jobTitle, department, avatar, bio, joinedAt | Tất cả nhân viên |
+| `contact` | phone, email | `SUPER_ADMIN`, `CENTER_MANAGER`, `HR` |
+| `salary` | salaryRank, salaryLevel, bhxhBase | `SUPER_ADMIN`, `HR`, `ACCOUNTANT` |
+| `personal` | dateOfBirth, gender, contractType, nationalId | `SUPER_ADMIN`, `HR` |
+
+### 2.2 RBAC động v2 (đã build, chưa bật)
+
+Schema DB đã có đủ: `RoleDef` · `RolePermission` (action + `ScopeType`) · `UserOrgRole` (user × orgUnit × role, có `effectiveFrom`/`effectiveTo`/`status`).
+
+`ScopeType` enum: `GLOBAL`, `CENTER`, `CLASS`, `OWN`, `CHILDREN`, `ASSIGNED`.
+
+**Trạng thái (xác nhận từ `lib/flags.ts`):**
+
+```ts
+// lib/flags.ts
+export function isRbacV2Enabled(): boolean {
+  return process.env.RBAC_V2_ENABLED === "true";
+}
+```
+
+**RBAC\_V2 hiện mặc định OFF.** `lib/auth/check-permission.ts` chạy v1 và v2 song song (shadow mode), ghi lệch vào `PermissionShadowLog`, nhưng **trả kết quả v1** cho đến khi `RBAC_V2_ENABLED=true`. Route `/admin/roles` (quản lý `RoleDef`) và `/admin/users/[id]/org-roles` (gán `UserOrgRole`) hoạt động nhưng chưa ảnh hưởng runtime quyền.
+
+### 2.3 UI components — `users/_components/`
+
+| File | Mô tả |
+|---|---|
+| `user-form.tsx` | Form tạo/sửa user (roles[], primaryRole, orgUnitId, employeeId) |
+| `user-row-actions.tsx` | Dropdown actions: Sửa, Enable/Disable, Xoá (2-click confirm) |
+| `role-badge.tsx` | Badge hiển thị role với màu theo loại |
+| `reset-password-form.tsx` | Form đặt lại mật khẩu (newPassword + confirmPassword, min 8 ký tự) |
+
+Sub-routes:
+- `users/[id]/permissions/_components/`: `add-grant-form.tsx`, `effective-matrix.tsx`, `grants-table.tsx`
+- `users/[id]/org-roles/_components/`: `org-roles-manager.tsx`
+
+---
+
+## 3. Vai trò & quyền RBAC (`/admin/roles`)
+
+Route: `/admin/roles`. Quyền gate: `roles:manage` (SUPER\_ADMIN).
+
+Server Actions trong `roles/actions.ts` — gọi qua `lib/auth/rbac-service`:
+
+| Action | Tác dụng |
+|---|---|
+| `createRoleAction(input)` | Tạo `RoleDef` mới + ghi `RbacAuditLog` (reason bắt buộc) |
+| `updateRoleAction(roleId, input)` | Cập nhật tên/trạng thái `RoleDef` + audit |
+| `deleteRoleAction(roleId, reason)` | Xoá `RoleDef` (chỉ role không phải `isSystem`, không còn `UserOrgRole`) + audit |
+| `setRolePermissionsAction(roleId, input)` | Ghi lại tập `RolePermission` (action + `ScopeType`) cho role + audit |
+
+Mọi action đều qua `RbacActor` (lấy từ session: `id`, `name`, `role`, `roles`, `grants`). Lỗi business logic ném `RbacError`, Zod lỗi dữ liệu.
+
+Component: `roles/_components/create-role-form.tsx`.
+
+---
+
+## 4. Email Templates & Logs
+
+### 4.1 Schema
+
+**`EmailTemplate`** — bảng template mẫu:
+- `code` (unique), `name`, `trigger` (`EmailTemplateTrigger` enum), `isActive`
+- `subject`, `bodyText`, `bodyHtml` (hỗ trợ `{{var}}` / `{{var:currency}}` / `{{var:date}}` / `{{var:datetime}}`)
+- `fromName`, `replyTo`, `availableVariables[]`
+- `sentCount`, `lastSentAt` (tự tăng mỗi lần gửi thành công)
+
+**`EmailTemplateTrigger` enum** (7 giá trị):
+`ORDER_CONFIRMATION` · `PAYMENT_RECEIPT` · `RESERVATION_NOTICE` · `WITHDRAWAL_NOTICE` · `RENEWAL_REMINDER` · `CLASS_REMINDER` · `MANUAL`
+
+**`EmailLog`** — bản ghi mỗi lần gửi:
+- `toEmail`, `toName`, `subject`, `bodyText`, `bodyHtml`
+- `status`: `PENDING` / `SENT` / `FAILED` / `BOUNCED`
+- `resendId` (từ Resend API), `failureReason`
+- `contextType` + `contextId` (liên kết đối tượng gây ra email)
+- `triggeredByUserId` + `triggeredByName`, `triggerType` (`USER_ACTION` / `SYSTEM` / `MANUAL`)
+
+**`EmailQueue`** — hàng đợi async:
+- `templateKey` (lookup `EmailTemplate.code`) hoặc inline `subject`/`bodyText`/`bodyHtml`
+- `status`: `PENDING` / `SENT` / `FAILED`; `attempts` / `maxAttempts` (mặc định 3); retry sau 5 phút mỗi lần thất bại
+
+### 4.2 Luồng gửi email
+
+```mermaid
+flowchart TD
+    A[Nghiệp vụ trigger] -->|"lib/email/triggers.ts\nenqueueEmail()"| Q[EmailQueue PENDING]
+    B[sendEmailForTrigger trigger] -->|"lib/email/trigger.ts\nfindFirst template isActive"| R[Render nội dung]
+    R --> S[sendEmail]
+    C[Vercel Cron\n/api/cron/email-queue] -->|"processEmailQueue(limit=25)"| P[Lấy PENDING đến hạn]
+    P -->|"lookup EmailTemplate\nrenderTemplate"| S
+    S -->|"getResendClient\n.emails.send()"| RESEND[Resend API]
+    RESEND -->|ok| LOG1[EmailLog SENT\nEmailQueue SENT]
+    RESEND -->|error| LOG2[EmailLog FAILED\n+ retry schedule]
+    Q --> P
+```
+
+**Cơ chế render template** (`lib/email/render.ts`):
+- Pattern `{{var_name}}` — raw substitution
+- `{{var_name:currency}}` → format VND (`1.500.000 đ`)
+- `{{var_name:date}}` → `dd/MM/yyyy` (Vietnamese locale)
+- `{{var_name:datetime}}` → `dd/MM/yyyy HH:mm`
+
+**Inline triggers có sẵn** (`lib/email/triggers.ts`):
+- `enqueueAccountActivated` — tài khoản PH kích hoạt
+- `enqueueEnrollmentConfirmation` — xác nhận đăng ký khoá
+- `enqueueDebtReminder` — nhắc thanh toán hoá đơn
+- `enqueueNewFeedback` — có nhận xét mới
+- `enqueueNewAssignment` — bài tập mới
+- `enqueueAssignmentGraded` — bài đã chấm điểm
+
+### 4.3 UI `/admin/email-templates`
+
+- Quyền xem: `emails:view` (`SUPER_ADMIN`, `CENTER_MANAGER`, `MARKETING`, `ACCOUNTANT`)
+- Quyền sửa/tạo: `emails:manage` (`SUPER_ADMIN`, `CENTER_MANAGER`, `MARKETING`)
+- Bảng nhóm theo `trigger`, hiển thị `code`, `name`, `subject`, `sentCount`, badge `isActive`
+
+### 4.4 UI `/admin/email-logs`
+
+- Quyền: `emails:view`
+- Tìm kiếm theo email/subject, lọc status (`PENDING`/`SENT`/`FAILED`/`BOUNCED`), lọc template
+- Phân trang 30 bản/trang, hiển thị `failureReason` nếu có
+- Hiện `triggeredByName` (người gửi thủ công) hoặc "Hệ thống" (cron/auto)
+
+---
+
+## 5. Audit Log (`/admin/audit-log`)
+
+### 5.1 Kiến trúc — nhiều bảng hiện tại
+
+Viewer tại `/admin/audit-log`, quyền gate hiển thị menu: `audit-logs:view`. **Lưu ý:** actions trong `_actions.ts` hiện guard bằng `users:manage` (không nhất quán với gate menu — đã ghi chú trong code).
+
+5 tab xem tương ứng 5 bảng audit riêng biệt:
+
+| Tab | Bảng Prisma | Actions được log |
+|---|---|---|
+| `user` | `UserAuditLog` | `CREATE`, `UPDATE`, `DISABLE`, `ENABLE`, `PASSWORD_RESET`, `ROLE_CHANGE` |
+| `grant` | `PermissionGrantAuditLog` | `ADD`, `UPDATE`, `REMOVE` |
+| `lead` | `LeadAuditLog` | `CREATE`, `UPDATE`, `DELETE`, `ASSIGN`, `STATUS_CHANGE` |
+| `class` | `ClassAuditLog` | `CREATE`, `UPDATE`, `DELETE` |
+| `student` | `StudentAuditLog` | `CREATE`, `UPDATE`, `DELETE` |
+
+Ngoài ra còn `RbacAuditLog` (RBAC động) và `PaymentMethodAuditLog`, `VoucherAuditLog`, `ProductAuditLog` — không có tab riêng trong viewer hiện tại.
+
+**Bảng `AuditLog` hợp nhất (A0-06)** đã có trong schema (module + entityType + orgUnitId scope) nhưng viewer chưa tích hợp — sẽ dùng cho các phase sau.
+
+### 5.2 Helper `lib/audit/log.ts`
+
+Các helper viết audit log dùng chung `getRequestMetadata()` (lấy IP + userAgent từ request header) và `getAuditActor(session)` (trả `actorId` + `actorName`, fallback "System" cho cron jobs). Tất cả hỗ trợ truyền `tx` (Prisma transaction client) để ghi audit trong cùng transaction nghiệp vụ.
+
+```ts
+// Ví dụ — ghi audit user trong transaction
+await logUserAudit({
+  userId: created.id,
+  action: "CREATE",
+  actorId,
+  actorName,
+  newValues: { email, role, roles, centerId, isActive },
+  tx,           // Prisma.TransactionClient
+});
+```
+
+### 5.3 Tính năng viewer
+
+- Phân trang cursor-based (20 bản/trang), tìm kiếm theo `targetIdSearch` (userId/leadId/classId...), lọc theo `actorId`, `action`, khoảng ngày
+- Export CSV (tối đa 5000 bản mỗi export) — file UTF-8 BOM để Excel mở đúng tiếng Việt
+- Dọn log cũ (`cleanupOldAuditLogs`) — xoá bản ghi quá 365 ngày trong cùng transaction 5 bảng
+
+---
+
+## 6. Tích hợp ngoài (`/admin/tich-hop`)
+
+Quyền: `settings:view` (xem), `settings:edit` (sửa — SUPER\_ADMIN). Trang hiển thị trạng thái 3 adapter ngoài; khi thiếu credential, hệ thống tự fallback an toàn (không ném lỗi).
+
+| Adapter | Biến môi trường | Trạng thái |
+|---|---|---|
+| **VietQR** | `VIETQR_*` | Cấu hình số tài khoản + ngân hàng (component `VietQrConfig`) |
+| **Zalo OA / ZNS** | `ZALO_APP_ID`, `ZALO_OA_ACCESS_TOKEN`, `ZALO_LIVE` | Bảng log 30 bản gần nhất (`ZaloMessageLog`); cột `fallbackEmailed` cho thấy email dự phòng đã gửi chưa |
+| **MISA AMIS** | `MISA_CLIENT_ID`, `MISA_SECRET`, `MISA_API_URL`, `MISA_LIVE` | Toggle enable/disable qua `MisaControls`; bảng log 30 bản gần nhất (`IntegrationLog`) |
+
+Tất cả log đọc từ `db.zaloMessageLog` và `db.integrationLog` — read-only trong trang này.
+
+---
+
+## 7. Cấu hình vận hành (`/admin/cau-hinh-van-hanh`)
+
+Quyền xem: `settings:view`. Quyền sửa: `settings:edit` (chỉ SUPER\_ADMIN).
+
+Nguồn: `lib/settings/registry.ts` — SETTINGS object (type-safe, Zod schema mỗi key). Mọi thay đổi có hiệu lực ngay (không cần deploy), mỗi thay đổi yêu cầu lý do và ghi audit.
+
+**Các nhóm cấu hình (16 group):**
+
+| Group | Ví dụ key | Default | `centerOverridable` |
+|---|---|---|---|
+| `student` | `student.nearEndThreshold` | 5 buổi | true |
+| `student` | `student.absenceUrgentThresholdDays` | 3 ngày | true |
+| `risk` | `risk.careTaskDueDays` | 2 ngày | true |
+| `class` | `class.minStudents.default` | 5 | true |
+| `class` | `class.maxStudents.default` | 20 | true |
+| `shift` | `shift.toleranceMinutes` | 5 phút | true |
+| `shift` | `shift.emergencyMonthlyLimit` | 3 ca/tháng | true |
+| `shift` | `shift.geofenceRadiusMeters` | 100m | true |
+| `shift` | `shift.proposalWindow` | `{ fromDay: 25, toDay: 28 }` | true |
+| `contact` | `contact.hotlines` | CS1 + CS2 | false |
+| `contact` | `contact.emails` | thongtin@ + tuyendung@ | false |
+| `finance` | `finance.debtReminderDaysBefore` | 14 ngày | true |
+| `enrollment` | `enrollment.suspendMaxMonths` | 6 tháng | false |
+| `crm` | `crm.dedupWindowDays` | 90 ngày | false |
+| `crm` | `crm.sla.respondMinutes` | 5 phút | false |
+| `otp` | `otp.ttlMinutes` | 5 phút | false |
+| `lms` | `homework.showScoreToParent` | false | true |
+| `storage` | `storage.presignTtlSec` | 300 giây | false |
+| `public` | `public.leadRateLimitMax` | 5 lần | false |
+| `cron` | `cron.renewalReminderMinDays` | 13 ngày | false |
+| `makeup` | `makeup.crossCenterEnabled` | true | true |
+| `content` | `content.internalAwards` | _data/awards | false |
+
+`centerOverridable: true` = cơ sở có thể override riêng (qua `CenterSetting`). `false` = chỉ GLOBAL.
+
+Key không có trong registry → từ chối ghi (validate trước khi upsert).
+
+---
+
+## 8. Cài đặt cá nhân (`/admin/settings`)
+
+Không có quyền gate riêng (mọi staff đăng nhập đều vào được).
+
+**Tính năng:**
+- Hiển thị thông tin tài khoản: tên, email, vai trò (`session.user.role`)
+- Đổi mật khẩu: component `ChangePasswordForm` (tối thiểu 8 ký tự, phải có chữ hoa + số)
+- Danh sách cơ sở (`Center`) — chỉ SUPER\_ADMIN thấy
+- Thông tin môi trường (`NODE_ENV`, `NEXT_PUBLIC_APP_URL`, Meta Pixel ID, GA4 ID) — chỉ SUPER\_ADMIN thấy
+
+---
+
+## 9. Feature Flags (`lib/flags.ts`)
+
+| Hàm | Biến env | Default | Mô tả |
+|---|---|---|---|
+| `isRbacV2Enabled()` | `RBAC_V2_ENABLED` | **OFF** | RBAC động đọc quyền từ DB — hiện shadow mode |
+| `isCommonLoginEnabled()` | `COMMON_LOGIN_ENABLED` | **ON** | Login chung satarobo.vn/login + redirect theo role |
+| `isDispatcherEnabled()` | `DISPATCHER_ENABLED` | **ON** | Dispatcher DomainEvent (cron) |
+| `isConvertV2Enabled()` | `CONVERT_V2_ENABLED` | **OFF** | Convert v2 (guard payment + multi-student + dedupe) |
+| `isSessionLifecycleV2Enabled()` | `SESSION_LIFECYCLE_V2` | **OFF** | Session state machine v2 |
+| `isMediaSignedUrlEnabled()` | `MEDIA_SIGNED_URL` | **OFF** | Signed URL R2 cho ảnh lớp |
+| `isEvalV2Enabled()` | `EVAL_V2_ENABLED` | **OFF** | Module đánh giá GV + khảo sát NPS v2 (gate menu sidebar) |
+| `isScormEnabled()` | `SCORM_ENABLED` | **OFF** | SCORM player (gate menu sidebar + route /admin/scorm) |
+
+Flag `eval` và `scorm` kiểm soát menu sidebar — ẩn hoàn toàn khi OFF, không ảnh hưởng các module khác.

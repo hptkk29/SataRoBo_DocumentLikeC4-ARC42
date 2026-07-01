@@ -1,0 +1,53 @@
+---
+title: Tổng quan SIS / Finance
+description: Bản đồ hệ thống học vụ + tài chính Sata Robo — chuỗi tiền chạy atomic và các bất biến.
+sidebar:
+  order: 1
+---
+
+import C4View from "../../../components/C4View.astro";
+
+> Bản đồ **SIS (học vụ) + Finance (tài chính)** theo code thật. Engine ở `lib/codegen.ts`, `lib/finance/*`, `lib/orders/*`, `lib/enrollments/*`. Phần UI quản trị xem [Admin → Tài chính](/admin/tai-chinh/) và [Admin → Học viên](/admin/hoc-vien/).
+
+## Drill-down C4 — 6 engine SIS/Finance
+
+<C4View view="sisDetail" height={420} />
+
+## Bản đồ engine → trang chi tiết
+
+| Engine | lib/ | Trang |
+|---|---|---|
+| **Học viên & Sinh mã** | `codegen.ts` (11 loại mã) · `Counter` | [→](/sis-finance/hoc-vien-codegen/) |
+| **Enrollment & Định giá** | `enrollments/status.ts` · `finance/pricing.ts` | [→](/sis-finance/enrollment-pricing/) |
+| **Đơn hàng & Trả góp** | `orders/{code,installments,status}.ts` | [→](/sis-finance/don-hang/) |
+| **Thanh toán & Biên lai** | `finance/{payment,receipt,invoice-code}.ts` | [→](/sis-finance/thanh-toan-bien-lai/) |
+| **Hoàn phí & Công nợ** | `finance/{refund,debt}.ts` | [→](/sis-finance/hoan-phi-cong-no/) |
+
+## Chuỗi tiền (data flow)
+
+```mermaid
+flowchart LR
+    Student[(Học viên — mã CSx-YY-RANDOM)] --> Enr[Enrollment + snapshot giá]
+    Enr --> Order[(Order — ORD-YYMMDD-NNNNNN)]
+    Order -->|trả góp 2 đợt| Inst[OrderInstallment]
+    Order --> Pay[Payment]
+    Pay -->|Sale ghi nhận| Sale[PaymentSaleStatus]
+    Pay -->|Kế toán xác nhận| Acc[PaymentAccountantStatus]
+    Acc -->|CONFIRMED| Receipt[Biên lai RCP-...]
+    Acc --> Debt[Công nợ AR]
+    Enr -->|rút khoá| Refund[Refund PRORATE_SESSION]
+    Refund --> Debt
+    Pay -.PaymentConfirmed.-> Events[[DomainEvent]]
+```
+
+## Bất biến tài chính cốt lõi (từ code)
+
+- **Tiền luôn atomic**: tạo đơn, xác nhận thanh toán, hoàn phí, kiểm sĩ số đều trong `db.$transaction` (có chỗ Serializable + retry P2034/P2002).
+- **Snapshot giá bất biến**: 4 field (`listPrice/discountType/discountAmount/finalPrice`) ghi vào `Enrollment` lúc convert, không đổi sau; `finalPrice = max(0, listPrice − min(discount, listPrice))`.
+- **Xác nhận 2 người**: Sale ghi nhận (`PaymentSaleStatus`) ≠ Kế toán xác nhận (`PaymentAccountantStatus`); **AC5** `recordedById !== confirmedById`.
+- **Chống double-confirm 2 lớp**: `updateMany where accountantStatus=PENDING` (AC8) + bảng `IdempotencyKey` trong cùng tx (FIX-H8); sửa/hoàn dùng optimistic lock `updatedAt` (FIX-H9).
+- **Sổ cái bất biến**: hoàn phí = tạo `Payment` âm `adjustmentOfId` trỏ bản gốc (không sửa bản gốc); biên lai `VOID` khi khoản bị REJECTED.
+- **Mã tuần tự an toàn race**: `Counter.upsert` (`ON CONFLICT DO UPDATE increment`) chạy trong tx — 11 loại mã (HV, ORD, RCP, INV, ENR…).
+- **Hoàn phí theo buổi**: `earned = finalPrice × sessionsUsed / sessionsTotal`; `refundable = max(0, confirmedPaid − earned)`.
+
+→ Bắt đầu với [Học viên & Sinh mã](/sis-finance/hoc-vien-codegen/).

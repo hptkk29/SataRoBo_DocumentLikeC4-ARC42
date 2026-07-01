@@ -1,0 +1,120 @@
+---
+title: arc42 — Tài liệu kiến trúc
+description: 12 chương arc42 cho hệ thống Sata Robo, liên kết tới các trang chi tiết grounded từ code.
+sidebar:
+  order: 2
+---
+
+import C4View from "../../../components/C4View.astro";
+
+Tài liệu kiến trúc theo khung **arc42** (12 chương). Mỗi chương tóm tắt + trỏ tới trang chi tiết đã viết từ code thật.
+
+## 1. Giới thiệu & Mục tiêu
+
+Sata Robo VN = brand hub + Admin CMS + Portal phụ huynh cho trung tâm giáo dục robot (Đà Nẵng), chạy **một app Next.js** trên 3 tên miền. Vận hành đào tạo **offline** Sata 1–8 + Combo, tuyển sinh **Messenger-first**.
+
+**Mục tiêu chất lượng hàng đầu:**
+
+| # | Mục tiêu | Hiện thực hoá |
+|---|---|---|
+| 1 | **Toàn vẹn tiền** | tiền/enrollment trong `$transaction`, idempotency, sổ cái bất biến — [SIS/Finance](/sis-finance/tong-quan/) |
+| 2 | **Cách ly cơ sở & quyền riêng tư** | [scopedDb](/auth/scoped-db/), [ownership portal](/portal/bao-mat-truy-cap/), [StudentConsent](/portal/hinh-anh-consent/) |
+| 3 | **Hiệu năng client** | Lighthouse ≥85 mobile, LCP `< 2.5s` — [Public/SEO](/public/seo-tracking/) |
+| 4 | **Mở rộng không sửa code** | OrgUnit tree, RBAC động — [RBAC v2](/auth/rbac-v2/) |
+
+**Stakeholder:** phụ huynh, 7 vai trò nhân viên (SUPER_ADMIN, CENTER_MANAGER, HR, SALES_CSM, TEACHER, MARKETING, ACCOUNTANT), ban điều hành.
+
+## 2. Ràng buộc
+
+- **Tech stack FROZEN**: Next.js 16 · React 19 · TS strict · Tailwind v4 · shadcn/ui · Prisma 5 · PostgreSQL (Supabase) · Auth.js v5 · Cloudflare R2 · Resend · Upstash · Sentry · Vercel (hnd1) + Cron.
+- **KHÔNG** microservice (modular monolith) · **KHÔNG** message broker (DB-backed queue + Cron).
+- **Quy ước**: server-first (RSC), Server Actions cho mutation, Zod là source of truth, no `any`, UI split (Magic UI/Motion client-only, Recharts admin-only).
+- Loại khỏi scope: AI camera/sinh trắc, Web3/NFT, marketplace, student login riêng, online video LMS, AI learning-path (nhu cầu "dự báo" làm rule-based).
+
+## 3. Bối cảnh & Phạm vi
+
+Bối cảnh hệ thống (C4 L1) — actor + hệ thống ngoài:
+
+<C4View view="context" height={440} />
+
+Chi tiết: [Bối cảnh C4 L1](/tong-quan/boi-canh/). Hệ thống ngoài: Resend (email), Meta (Messenger/CAPI/Pixel), GA4, MISA (kế toán), Sentry; hạ tầng Supabase/Upstash/R2.
+
+## 4. Chiến lược giải pháp
+
+| Vấn đề | Chiến lược | Trang |
+|---|---|---|
+| Tách module nhưng 1 codebase | Modular monolith (`modules/*` + ESLint boundary) | — |
+| Side-effect không atomic | DomainEvent outbox, handler idempotent | [Luồng tổng quát](/tong-quan/luong-tong-quat/) |
+| Tiền/enrollment | Transaction + idempotency | [Thanh toán](/sis-finance/thanh-toan-bien-lai/) |
+| Phân quyền linh hoạt | RBAC động (DB) + scope; shadow trước khi flip | [RBAC v2](/auth/rbac-v2/) |
+| Cách ly dữ liệu cơ sở | scopedDb (Prisma extension) | [scopedDb](/auth/scoped-db/) |
+| Gọi hệ thống ngoài | Một cửa `modules/integration` | — |
+
+## 5. Building Block View
+
+**C4 L2 — Container:**
+
+<C4View view="containers" height={420} />
+
+**C4 L3 — Component (Next.js App):**
+
+<C4View view="components" height={560} />
+
+Drill-down từng module: [adminDetail](/admin/tong-quan/) · [crmDetail](/crm/tong-quan/) · [lmsDetail](/lms/tong-quan/) · [authDetail](/auth/tong-quan/) · [portalDetail](/portal/tong-quan/) · [sisDetail](/sis-finance/tong-quan/). Cấu trúc dữ liệu: [ERD](/co-so-du-lieu/tong-quan/).
+
+## 6. Runtime View
+
+Các kịch bản runtime chính (sơ đồ dynamic C4 + sequence):
+
+- **Đăng nhập & định tuyến host** → [chi tiết](/auth/dinh-tuyen-host/) (view `loginFlow`)
+- **Lead → Enrollment** → [convert](/crm/convert/) (view `leadToEnroll`)
+- **Điểm danh & SCORM → Portal** → [luồng học](/lms/luong-hoc/) (view `attendanceScorm`)
+- **Xác nhận thanh toán 2 người** → [thanh toán](/sis-finance/thanh-toan-bien-lai/)
+
+## 7. Deployment View
+
+Prod chạy **serverless** trên Vercel (region hnd1) + Supabase pooler + Upstash + R2; **không** Docker (Docker chỉ cho Postgres test). Chi tiết: [Deployment](/trien-khai/deployment/) · [Docker & Container](/trien-khai/docker/).
+
+## 8. Khái niệm xuyên suốt (Cross-cutting)
+
+- **Phân quyền**: [v1 matrix](/auth/phan-quyen-v1/) (đang chạy) + [v2 động shadow](/auth/rbac-v2/).
+- **Cách ly dữ liệu**: [scopedDb](/auth/scoped-db/).
+- **Audit & PII**: AuditLog hợp nhất + audit riêng; mask theo quyền; field-visibility nhân sự.
+- **Idempotency**: webhook + payment + convert (`IdempotencyKey`).
+- **Sinh mã**: [Counter + codegen](/sis-finance/hoc-vien-codegen/).
+- **Sự kiện**: [DomainEvent outbox](/tong-quan/luong-tong-quat/).
+- **i18n**: UI tiếng Việt; error code EN, message VI.
+
+## 9. Quyết định kiến trúc (ADR)
+
+Xem [danh mục ADR](/kien-truc/adr/) — 12 quyết định (modular monolith, OrgUnit, RBAC động, scopedDb, DomainEvent, login chung, idempotency…).
+
+## 10. Yêu cầu chất lượng
+
+- **Hiệu năng**: client ≥85 Lighthouse mobile, LCP `< 2.5s`, CLS `< 0.1`; admin ≥90, animation ≤300ms (Recharts).
+- **Bảo mật**: auth gate + `assertCan` mọi action; scopedDb; ownership portal; webhook verify HMAC; consent-gated tracking.
+- **Test (T1–T12)**: Vitest + Playwright phủ 12 nhóm; mỗi phase Task→Test→Check.
+
+## 11. Rủi ro & Nợ kỹ thuật
+
+| Hạng mục | Trạng thái |
+|---|---|
+| **RBAC v2 chưa bật** | `RBAC_V2_ENABLED` OFF — chạy shadow, cần 7 ngày 0 lệch để flip |
+| **219 file dùng `@/lib/db` trần** | chưa qua scopedDb (allowlist) — mục tiêu → 0, ESLint sẽ chặn |
+| **`ReportCard`/`EvaluationRound` SCOPE_EXEMPT** | scope thủ công — nợ kỹ thuật có ghi chú |
+| **Audit kép** | AuditLog hợp nhất + nhiều bảng audit riêng song song |
+| **2 flag OFF** | `SCORM_ENABLED`, `EVAL_V2_ENABLED` (+ `CONVERT_V2`, `MEDIA_SIGNED_URL`) |
+| **Bảng 2-phase** | `TrialClass` v1 đọc-only cạnh `TrialClassV2` |
+
+## 12. Thuật ngữ (Glossary)
+
+| Thuật ngữ | Nghĩa |
+|---|---|
+| **OrgUnit** | Đơn vị tổ chức (ROOT → HO, CS1, CS2 ngang hàng) |
+| **HO / CS** | Hội sở / Cơ sở; HO độc lập, không thuộc CS |
+| **SR.QD.217** | Quy trình tuyển sinh phễu L1→L2→L3 |
+| **scopedDb** | Prisma extension ép cách ly cơ sở |
+| **Snapshot** | Dữ liệu đóng băng bất biến (giá enrollment, publishedSnapshot học bạ) |
+| **DomainEvent** | Sự kiện outbox tách side-effect, handler idempotent |
+| **PHƯƠNG ÁN A** | Học sinh không có account; phụ huynh chọn "con" qua cookie HMAC |
+| **MakeupNeed** | Nhu cầu học bù sinh khi vắng (ABSENT) |

@@ -1,0 +1,366 @@
+---
+title: "CMS chi tiết — Nhân sự & Giáo viên"
+description: Module Nhân sự, Giáo viên và Chấm công trong Admin — field-level visibility, action surface, và luồng checkin→duyệt ca đọc thẳng từ code.
+sidebar:
+  order: 7
+---
+
+> Đào sâu nhóm **Nhân sự & Giáo viên** — bao gồm 4 khu vực code: `nhan-su/`, `teachers/`, `cham-cong/`, và `jobs/`+`honors/`. Mọi mô tả lấy từ file `actions.ts` / `_actions.ts` + `lib/auth/permissions.ts` + `prisma/schema.prisma` thật.
+
+## Vị trí code
+
+| Module | Route | File chính |
+|---|---|---|
+| Nhân sự (hồ sơ + role) | `/admin/nhan-su` | `app/(admin)/admin/nhan-su/actions.ts` |
+| Nhập Excel NV | `/admin/nhan-su/import` | `app/(admin)/admin/nhan-su/import/` |
+| Chi tiết NV — edit / lịch ca | `/admin/nhan-su/[id]/edit` | `app/(admin)/admin/nhan-su/[id]/edit/` |
+| Giáo viên (hồ sơ chuyên môn) | `/admin/teachers` | `app/(admin)/admin/teachers/_actions.ts` |
+| Chấm công — tổng hợp | `/admin/cham-cong` | `app/(admin)/admin/cham-cong/actions.ts` |
+| Checkin QR | `/admin/cham-cong/checkin` | `app/(admin)/admin/cham-cong/checkin/` |
+| Màn hình QR cơ sở | `/admin/cham-cong/man-hinh` | `app/(admin)/admin/cham-cong/man-hinh/` |
+| Checklist cơ sở | `/admin/cham-cong/checklist-co-so` | `app/(admin)/admin/cham-cong/checklist-co-so/_actions.ts` |
+| Lịch ca cá nhân | `/admin/cham-cong/lich-ca` | `app/(admin)/admin/cham-cong/lich-ca/_actions.ts` |
+| Lịch ca nhân viên (xem) | `/admin/cham-cong/lich-ca-nhan-vien` | `app/(admin)/admin/cham-cong/lich-ca-nhan-vien/` |
+| Yêu cầu chỉnh công (NV gửi) | `/admin/cham-cong/yeu-cau-cong` | `app/(admin)/admin/cham-cong/chinh-cong/_actions.ts` |
+| Duyệt chỉnh công (quản lý) | `/admin/cham-cong/chinh-cong` | `app/(admin)/admin/cham-cong/chinh-cong/_actions.ts` |
+| Duyệt ca (import Excel) | `/admin/cham-cong/duyet-ca` | `app/(admin)/admin/cham-cong/duyet-ca/_actions.ts` |
+| Tuyển dụng | `/admin/jobs` | `app/(admin)/admin/jobs/actions.ts` |
+| Vinh danh | `/admin/honors` | `app/(admin)/admin/honors/actions.ts` |
+
+---
+
+## 1. Action surface — Nhân sự (`nhan-su/actions.ts`)
+
+Tất cả `"use server"`. Guard dùng `assertCan(session.user, permission)` + `hasRole`.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createEmployeeAction(input, isHO?)` | `employees:create` | Tạo NV mới; nếu `isHO=true` → `centerId=null` + upsert `EmployeeOrgAssignment` PRIMARY tới OrgUnit HO; chặn tạo nếu chưa có OrgUnit HO |
+| `updateEmployeeAction(id, input, isHO?)` | `employees:edit` | Sửa hồ sơ; CENTER_MANAGER bị strip `salaryRank`/`salaryLevel` trước khi ghi; đồng bộ HO assignment khi `isHO` thay đổi |
+| `deleteEmployeeAction(id)` | `employees:delete` | Hard delete; **chặn** nếu NV còn `Honor` records liên kết |
+| `toggleEmployeeActiveAction(id)` | `employees:edit` | Bật/tắt `isActive` |
+| `toggleEmployeePublicAction(id)` | `employees:edit` | Bật/tắt `isPublic` (hiện trên trang vinh danh công khai) |
+| `changeEmployeeRoleAction(input)` | `SUPER_ADMIN` only (hard `hasRole`) | Đổi `role` (chính) + `roles[]` (union) của User account liên kết; bắt buộc `reason` ≥ 5 ký tự; tự chặn đổi vai trò chính mình; bump `tokenVersion` → force re-login; ghi `RoleAuditLog` |
+
+### Đào sâu: `changeEmployeeRoleAction` (transaction + audit)
+
+```ts
+// nhan-su/actions.ts — rút gọn
+export async function changeEmployeeRoleAction(input) {
+  // Guard: SUPER_ADMIN only
+  if (!hasRole(session.user, "SUPER_ADMIN"))
+    return { ok: false, error: "Chỉ SUPER_ADMIN mới được thay đổi vai trò" };
+
+  // Chống tự khoá
+  if (employee.userAccount.id === session.user.id)
+    return { ok: false, error: "Không thể tự đổi vai trò của chính mình (tránh tự khoá quyền)." };
+
+  await db.$transaction([
+    db.user.update({
+      where: { id: employee.userAccount.id },
+      // bump tokenVersion → token cũ vô hiệu ngay request kế (buộc re-login)
+      data: { role: primaryRole, roles, tokenVersion: { increment: 1 } },
+    }),
+    db.roleAuditLog.create({
+      data: {
+        employeeId: employee.id,
+        fromRole,
+        toRole: primaryRole,
+        changedByUserId: session.user.id ?? null,
+        changedByName: ...,
+        reason: `${reason} · vai trò: [${roles.join(", ")}] (chính: ${primaryRole})`,
+      },
+    }),
+  ]);
+}
+```
+
+**Guard bổ sung:** `changeRoleSchema` yêu cầu `primaryRole` phải nằm trong `roles[]` (refine); `PARENT` bị loại khỏi `ASSIGNABLE_ROLES` nên không thể gán.
+
+---
+
+## 2. Field-level visibility — `getEmployeeFieldVisibility`
+
+Hàm trong `lib/auth/permissions.ts` (line 584–605). Trả về 4 nhóm boolean dựa trên **union roles** của user:
+
+```ts
+export function getEmployeeFieldVisibility(
+  roleOrRoles: Role | string | (Role | string)[] | null | undefined,
+): {
+  basic: boolean;    // name, jobTitle, department, avatar, bio, joinedAt
+  contact: boolean;  // phone, email
+  salary: boolean;   // salaryRank, salaryLevel, bhxhBase
+  personal: boolean; // dateOfBirth, gender, contractType, managerId, nationalId
+} {
+  const any = (allowed: Role[]) => roles.some((r) => allowed.includes(r));
+  return {
+    basic: true,   // luôn hiện nếu có bất kỳ role nào
+    contact: any(["SUPER_ADMIN", "CENTER_MANAGER", "HR"]),
+    salary:  any(["SUPER_ADMIN", "HR", "ACCOUNTANT"]),
+    personal: any(["SUPER_ADMIN", "HR"]),
+  };
+}
+```
+
+### Ma trận quyền xem field
+
+| Nhóm field | Fields | SUPER_ADMIN | CENTER_MANAGER | HR | ACCOUNTANT | TEACHER / MARKETING / SALES_CSM |
+|---|---|---|---|---|---|---|
+| **basic** | tên, chức danh, phòng ban, avatar, bio, ngày vào | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **contact** | điện thoại, email NV | ✅ | ✅ | ✅ | ❌ | ❌ |
+| **salary** | bậc lương, hệ số, BHXH base | ✅ | ❌ | ✅ | ✅ | ❌ |
+| **personal** | ngày sinh, giới tính, loại hợp đồng, mã NV, CCCD | ✅ | ❌ | ✅ | ❌ | ❌ |
+
+> CENTER_MANAGER không xem lương/personal; khi `updateEmployeeAction` nhận CENTER_MANAGER (không kèm SUPER_ADMIN) → `salaryRank` và `salaryLevel` bị strip khỏi data trước khi ghi DB.
+
+---
+
+## 3. Action surface — Giáo viên (`teachers/_actions.ts`)
+
+Guard chung: `requireTeacherManager(targetUserId)` — `can(session.user, "employees:edit")` + CENTER_MANAGER scoped theo `centerId`.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `updateTeacherProfile(input)` | `employees:edit` (qua `requireTeacherManager`) | Upsert `TeacherProfile` (rank, employmentType, status, bio); thay toàn bộ `TeacherCourse[]`; tự động thêm `"TEACHER"` vào `User.roles[]` nếu chưa có — transaction |
+| `assignClassToTeacher(input)` | `employees:edit` | Gán GV chính (`teacherId`) hoặc trợ giảng (`assistantId`) cho lớp; CENTER_MANAGER chỉ lớp trong cơ sở mình |
+| `unassignClassFromTeacher(input)` | `employees:edit` | Gỡ GV khỏi lớp (set null) |
+| `addTeacherReview(input)` | `employees:edit` | Thêm `TeacherReview` (score 1–5, note); upsert `TeacherProfile` nếu chưa tồn tại |
+
+### Enums Giáo viên (`@prisma/client`)
+
+| Enum | Giá trị |
+|---|---|
+| `TeacherRank` | `TRAINEE` · `JUNIOR` · `ADVANCED` · `SENIOR` · `EXPERT` |
+| `EmploymentType` | `FULLTIME` · `PARTTIME` |
+| `TeacherStatus` | `ACTIVE` · `ON_LEAVE` · `INACTIVE` |
+
+---
+
+## 4. Luồng Chấm công
+
+### 4.1 Enums chấm công
+
+| Enum | Giá trị |
+|---|---|
+| `CheckinType` | `CHECK_IN` · `CHECK_OUT` |
+| `WorkShift` | `CA_SANG` · `CA_CHIEU` · `CA_TOI` |
+| `ShiftRegStatus` | `REGISTERED` · `LEAVE_REQUESTED` · `APPROVED` |
+| `AdjustStatus` | `PENDING` · `APPROVED` · `REJECTED` |
+| `AttendanceStatus` | `PRESENT` · `ABSENT` · `LATE` · `EXCUSED` · `ABSENT_EXCUSED` · `ABSENT_UNEXCUSED` |
+
+### 4.2 Luồng chính
+
+```mermaid
+sequenceDiagram
+    participant NV as Nhân viên
+    participant QR as Màn hình QR (man-hinh)
+    participant SV as recordCheckin (actions.ts)
+    participant DB as EmployeeCheckin
+
+    NV->>QR: Scan QR cố định cơ sở
+    QR->>SV: centerId + token + type + GPS
+    SV->>SV: verifyQrToken(token, centerId)
+    SV->>DB: Kiểm tra địa lý (geofence ~100m)
+    SV->>DB: Kiểm tra trùng hôm nay (findFirst ≥ startOfDay)
+    SV->>DB: EmployeeCheckin.create (type=CHECK_IN|CHECK_OUT)
+    DB-->>NV: ok / error (ngoài geofence, đã checkin)
+```
+
+```mermaid
+flowchart TD
+    A[NV đăng ký ca\nsaveMyShifts] -->|≥ 2 ngày trước| B[ShiftReg REGISTERED]
+    A -->|< 2 ngày \nneedsLeaveRequest| C[ShiftReg LEAVE_REQUESTED]
+    C -->|emergencyLimit ≤ giới hạn tháng| D{Quản lý xem\nyeu-cau-cong}
+    B --> E[Quản lý import Excel\nimportApprovedShifts]
+    D --> E
+    E --> F[ShiftReg APPROVED\nxoá+tạo lại theo tháng]
+    F --> G[NV checkin\nrecordCheckin]
+    G -->|OK| H[EmployeeCheckin\nCHECK_IN / CHECK_OUT]
+    H -->|thiếu/sai giờ| I[NV gửi yêu cầu\ncreateAdjustmentRequest]
+    I --> J[TimesheetAdjustmentRequest\nstatus=PENDING]
+    J --> K{Quản lý duyệt\nreviewAdjustmentRequest}
+    K -->|APPROVED + checkIn/Out| L[applyCorrection\nEmployeeCheckin update/create\n+ TimesheetEditLog]
+    K -->|REJECTED| M[status=REJECTED]
+    K -->|Direct edit\nadjustTimesheetDirect| L
+    L --> N[TimesheetAdjustmentRequest\nstatus=APPROVED]
+```
+
+### 4.3 Cửa sổ thời gian chỉnh công (`canAdjustTimesheet`)
+
+Hàm `lib/attendance/adjust.ts::canAdjustTimesheet` kiểm tra:
+- SUPER_ADMIN: không giới hạn thời gian.
+- CENTER_MANAGER: chỉ được sửa trong `shift.managerEditWindowDays` ngày (cấu hình qua `getSetting`).
+- Ngày làm > cửa sổ → trả `{ ok: false, reason }`.
+
+---
+
+## 5. Đào sâu: Duyệt chỉnh công (`reviewAdjustmentRequest`)
+
+```ts
+// cham-cong/chinh-cong/_actions.ts — rút gọn
+export async function reviewAdjustmentRequest(input: unknown): Promise<Result> {
+  // Guard
+  if (!can(session.user, "hr_attendance:adjust")) return { ok: false, error: "Không có quyền" };
+
+  // Load yêu cầu
+  const req = await db.timesheetAdjustmentRequest.findUnique({ where: { id: p.id } });
+  if (req.status !== "PENDING") return { ok: false, error: "Yêu cầu đã xử lý" };
+
+  // Scope: CENTER_MANAGER chỉ duyệt cơ sở mình
+  if (isCM && !isSuper && req.centerId !== session.user.centerId)
+    return { ok: false, error: "Yêu cầu thuộc cơ sở khác" };
+
+  if (p.decision === "APPROVED" && (p.checkIn || p.checkOut)) {
+    // Kiểm tra cửa sổ thời gian chỉnh công
+    const gate = canAdjustTimesheet({ isSuperAdmin, isCenterManager, workDate, now },
+                                    await getSetting("shift.managerEditWindowDays"));
+    if (!gate.ok) return { ok: false, error: gate.reason };
+
+    // Áp chỉnh: upsert EmployeeCheckin + ghi TimesheetEditLog
+    await applyCorrection({ userId, centerId, dateStr, checkIn, checkOut, reason,
+                            editorId, editorName, requestId: req.id });
+  }
+
+  // Đóng yêu cầu
+  await db.timesheetAdjustmentRequest.update({
+    where: { id: req.id },
+    data: {
+      status: p.decision,           // "APPROVED" | "REJECTED"
+      reviewNote: p.reviewNote || null,
+      reviewedById: actorId,
+      reviewedByName: actorName,
+      reviewedAt: new Date(),
+    },
+  });
+  revalidatePath("/cham-cong/chinh-cong");
+  revalidatePath("/cham-cong/yeu-cau-cong");
+}
+```
+
+`applyCorrection` (internal) ghi `TimesheetEditLog` cho từng field (CHECK_IN / CHECK_OUT) với `fromValue` và `toValue` — audit trail đầy đủ cho mọi chỉnh sửa bản ghi công.
+
+---
+
+## 6. Các tác vụ chấm công khác
+
+### 6.1 Checkin QR (`recordCheckin`)
+
+Quyền: `hr_attendance:checkin` (mọi nhân viên trừ PARENT).
+
+Luồng verify:
+1. `verifyQrToken(token, centerId)` — token cố định theo cơ sở (không hết hạn).
+2. Geofence: `distanceMeters(lat, lng, center.lat, center.lng)` ≤ `center.allowedRadiusMeters` (hoặc setting `shift.geofenceRadiusMeters` nếu center không override).
+3. Trùng hôm nay: `findFirst` `checkedAt ≥ startOfDay` theo `type` → chặn.
+4. Ghi `EmployeeCheckin` với `withinGeofence`, `distanceMeters`, `qrToken = centerId:YYYY-MM-DD`.
+
+### 6.2 Lịch ca cá nhân (`saveMyShifts`)
+
+Quyền: `hr_attendance:checkin` (tự cập nhật ca ngày của chính mình).
+
+Logic:
+- `needsLeaveRequest(now, workDate)` → `true` nếu workDate < 2 ngày từ now → status `LEAVE_REQUESTED`.
+- `emergencyLimitReached(used, limit)` — đếm `LEAVE_REQUESTED` trong tháng; nếu ≥ `shift.emergencyMonthlyLimit` → chặn.
+- Upsert `ShiftRegistration` (unique `[userId, date]`); ca rỗng + normal → xoá; ca rỗng + LEAVE_REQUESTED → giữ record để quản lý thấy.
+
+### 6.3 Duyệt ca Excel (`importApprovedShifts`)
+
+Quyền: `hr_attendance:view`; CENTER_MANAGER scoped theo centerId.
+
+Tác dụng: **ĐÈ HOÀN TOÀN** lịch tháng của cơ sở — transaction `deleteMany` tháng cũ rồi `createMany` APPROVED. Tối đa 5000 dòng/lần import.
+
+### 6.4 Checklist cơ sở (`saveCenterChecklist`)
+
+Quyền: `hr_attendance:view`. Upsert `CenterDayChecklist` (unique `[centerId, date]`) với 11 boolean flag:
+
+**Mở cửa:** `openPower` · `openDevices` · `openRoomsReady` · `openCleanCommon` · `openSecurity`
+
+**Đóng cửa:** `closePower` · `closeDevices` · `closeLock` · `closeKpiBoard` · `closeSafety` · `closeHandover`
+
+---
+
+## 7. Tuyển dụng (`jobs/actions.ts`)
+
+Quyền: `CAN_EDIT = ['SUPER_ADMIN', 'CENTER_MANAGER']` (inline check) cho create/update/duplicate/changeStatus; SUPER_ADMIN-only cho delete.
+
+| Action | Tác dụng |
+|---|---|
+| `createJobAction(input)` | Tạo tin tuyển dụng mới |
+| `updateJobAction(id, input)` | Sửa tin |
+| `duplicateJobAction(id)` | Nhân bản tin (clone) |
+| `changeJobStatusAction(id, status)` | Đổi trạng thái đăng tin |
+| `deleteJobAction(id)` | Xoá (SUPER_ADMIN only) |
+
+---
+
+## 8. Vinh danh (`honors/actions.ts`)
+
+Quyền: `CAN_EDIT = ['SUPER_ADMIN', 'CENTER_MANAGER']`; một số thao tác SUPER_ADMIN-only.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `createHonorAction(input)` | `CAN_EDIT` | Tạo bản ghi vinh danh; validator `honorCreateSchema` |
+| `updateHonorAction(id, input)` | `CAN_EDIT` | Sửa |
+| `deleteHonorAction(id)` | `SUPER_ADMIN` only | Xoá |
+| `toggleFeaturedAction(id)` | `CAN_EDIT` | Bật/tắt nổi bật |
+| `togglePublishedAction(id)` | `CAN_EDIT` | Bật/tắt xuất bản (hiện trang công khai) |
+| `createTimelineAction(input)` | `CAN_EDIT` | Thêm mốc timeline; validator `timelineCreateSchema` |
+| `updateTimelineAction(id, input)` | `CAN_EDIT` | Sửa mốc |
+| `deleteTimelineAction(id)` | `SUPER_ADMIN` only | Xoá mốc |
+| `updatePageContentAction(input)` | `CAN_EDIT` | Sửa nội dung trang Vinh danh; validator `sitePageContentUpdateSchema` |
+
+`revalidateAll()` trong `nhan-su/actions.ts` tự động invalidate cả `/vinh-danh/*` và `/ve-chung-toi` khi thay đổi hồ sơ NV — vì Employee là nguồn dữ liệu của Honor.
+
+---
+
+## 9. UI Components chính
+
+### `nhan-su/[id]/edit/_components/`
+- `user-account-section.tsx` — phần link/tạo User account cho NV, gọi `changeEmployeeRoleAction`
+
+### `teachers/[id]/_components/`
+- `profile-form.tsx` — form hồ sơ chuyên môn (rank, employmentType, status, bio, courseIds)
+- `class-assignment.tsx` — gán/gỡ lớp học, gọi `assignClassToTeacher` / `unassignClassFromTeacher`
+- `weekly-schedule.tsx` — hiển thị lịch tuần của GV
+- `evaluations.tsx` — danh sách + thêm `TeacherReview`, gọi `addTeacherReview`
+
+### `cham-cong/checkin/_components/`
+- `checkin-client.tsx` — Client Component: scan QR + lấy GPS, gọi `recordCheckin`
+
+### `cham-cong/man-hinh/_components/`
+- `qr-screen.tsx` — màn hình QR cố định hiển thị ở quầy cơ sở
+
+### `cham-cong/checklist-co-so/_components/`
+- `checklist-form.tsx` — form 11 flag mở/đóng cửa, gọi `saveCenterChecklist`
+
+### `cham-cong/duyet-ca/_components/`
+- `shift-approval.tsx` — upload + parse Excel lịch ca, gọi `importApprovedShifts`
+
+### `cham-cong/lich-ca/_components/`
+- `my-shifts-calendar.tsx` — lịch tháng nhân viên tự chọn ca, gọi `saveMyShifts`
+
+### `cham-cong/chinh-cong/_components/`
+- `review-row.tsx` — dòng bảng yêu cầu chỉnh công, gọi `reviewAdjustmentRequest`
+
+---
+
+## 10. Lịch ca cá nhân — chi tiết
+
+Route `/admin/cham-cong/lich-ca` + `/admin/cham-cong/lich-ca-nhan-vien` (xem của NV khác).
+
+Model `ShiftRegistration` (unique `[userId, date]`):
+- `shifts WorkShift[]` — mảng ca trong ngày (CA_SANG/CA_CHIEU/CA_TOI, tối đa 3)
+- `status ShiftRegStatus` — `REGISTERED` (bình thường) · `LEAVE_REQUESTED` (khẩn, < 2 ngày) · `APPROVED` (import Excel chính thức)
+- `centerId`, `orgUnitId` — scope cơ sở
+- `note` — ghi chú tuỳ chọn
+
+Model `WorkShiftConfig` (unique `[centerId, code]`) — cấu hình giờ ca per-cơ sở: `startTime`, `endTime`, `toleranceMinutes`.
+
+---
+
+:::caution[Bảo vệ dữ liệu lương]
+`CENTER_MANAGER` không có quyền `salary` trong `getEmployeeFieldVisibility`. Khi `updateEmployeeAction` nhận request từ CENTER_MANAGER (không kèm SUPER_ADMIN), các field `salaryRank` và `salaryLevel` bị **xoá khỏi data object** trước khi `db.employee.update` — không phụ thuộc vào UI để ẩn field.
+:::
+
+:::note[Audit trail chỉnh công]
+Mỗi lần chỉnh giờ vào/ra (dù qua duyệt yêu cầu hay `adjustTimesheetDirect`) đều tạo `TimesheetEditLog` với `fromValue`/`toValue`/`reason`/`editedById` — không cần `AuditLog` chung; có audit trail riêng cho nghiệp vụ nhạy cảm này.
+:::

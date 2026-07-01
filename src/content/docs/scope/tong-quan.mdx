@@ -1,0 +1,116 @@
+---
+title: Bảng điều khiển tiến độ dự án
+description: Tổng quan mức độ hoàn thành SataRobo VN — % toàn dự án, theo module, mức sẵn sàng vận hành, tồn đọng & chi phí.
+sidebar:
+  order: 1
+---
+
+import { Card, CardGrid } from "@astrojs/starlight/components";
+
+> **Bản đồ kiểm soát một-trang** cho chủ dự án & khách hàng. Số liệu chấm ngày **2026-06-30**, đối chiếu code `main` commit `bfd2ca3`, từ audit có cấu trúc ~200 tính năng con.
+
+<CardGrid>
+  <Card title="🎯 Hoàn thành tính năng" icon="approve-check">
+    **≈ 82–83%** toàn dự án (trung bình có trọng số 13 module).
+  </Card>
+  <Card title="🛡️ Sẵn sàng vận hành an toàn" icon="warning">
+    **≈ 75%** — thấp hơn do khoảng trống bảo mật đa cơ sở & toàn vẹn tiền.
+  </Card>
+  <Card title="⏳ Thời gian hoàn thành" icon="rocket">
+    **~3–4 tháng** (đội 2–3 người). Go-live an toàn tối thiểu: **~5–6 tuần**.
+  </Card>
+  <Card title="💰 Kinh phí hoàn thành" icon="seti:money">
+    **~400 triệu VND** (dải 300–700tr). Bản tối thiểu: ~145tr.
+  </Card>
+</CardGrid>
+
+## Bức tranh tổng thể
+
+Hệ thống **đã được xây dựng phần lớn và đang vận hành** (riêng Admin có ~196 trang). Đây là dự án ở **giai đoạn hoàn thiện & gia cố**, không phải khởi tạo mới. Phần còn lại chủ yếu là *đóng nợ kỹ thuật + bật/dọn feature-flag + gia cố bảo mật/tiền*.
+
+```mermaid
+pie showData
+  title Tỷ trọng công sức theo module (%)
+  "CRM & Tuyển sinh" : 10.6
+  "LMS & Đào tạo" : 10.6
+  "Auth & RBAC" : 9.4
+  "SIS — Học viên" : 9.4
+  "Tài chính" : 9.4
+  "Hệ thống/Báo cáo" : 8.2
+  "Tầng dữ liệu" : 8.2
+  "Portal phụ huynh" : 8.2
+  "HR & Chấm công" : 5.9
+  "Sản phẩm & Kho" : 5.9
+  "Public/Marketing" : 4.7
+  "Hạ tầng & Triển khai" : 4.7
+  "UX Flows" : 4.7
+```
+
+## Tiến độ 13 module (nhìn nhanh)
+
+| Module | Tiến độ | % | Trạng thái |
+|---|---|:---:|---|
+| Sản phẩm & Kho | `█████████░` | 92 | Hoàn thiện nhất |
+| UX Flows | `█████████░` | 89 | UI đa số đã nối |
+| Nhân sự & Chấm công | `█████████░` | 88 | ⚠️ import ca đè cả tháng |
+| LMS & Đào tạo | `████████░░` | 84 | ⚠️ SCORM/Eval V2 flag OFF |
+| Portal phụ huynh | `████████░░` | 84 | ⚠️ ảnh lộ URL thô |
+| Public / Marketing | `████████░░` | 84 | 🔴 GA4/Pixel có thể chưa mount |
+| SIS — Học viên | `████████░░` | 83 | 2 hệ ghi danh song song |
+| Tài chính | `████████░░` | 83 | 🔴 2 luồng hoàn tiền tách rời |
+| Hệ thống / Báo cáo | `████████░░` | 82 | 🔴 dashboard rò liên cơ sở |
+| CRM & Tuyển sinh | `████████░░` | 81 | 🔴 convert v1 bỏ guard tiền |
+| Auth & RBAC | `████████░░` | 80 | 🔴 write-scope chưa chặn |
+| Tầng dữ liệu (ERD) | `████████░░` | 78 | Nhiều 2-phase chưa đóng |
+| Hạ tầng & Triển khai | `███████░░░` | 72 | DR chưa drill |
+| **TOÀN DỰ ÁN** | `████████░░` | **82.8** | **Sẵn sàng an toàn ~75%** |
+
+:::tip[Cách tính % toàn dự án]
+`% toàn dự án = Σ(% module × trọng số) / Σ(trọng số) = 7041 / 85 ≈ 82.8%`. Trọng số = ước lượng công sức xây dựng của module so với toàn dự án.
+:::
+
+## 3 điều quan trọng nhất
+
+:::danger[Cần xử lý ngay]
+1. **Cách ly dữ liệu đa cơ sở mới chặn chiều ĐỌC, chưa chặn chiều GHI** (`scopedDb`) → CS1 có thể ghi/sửa dữ liệu CS2. Vi phạm mục tiêu cốt lõi #1. **Ưu tiên số 1.**
+2. **Fix tiền/ghi danh đang ở "working tree, CHƯA COMMIT"** (PH-1/PH-2/C4/C5 + migration `20260629142518`). Phải **commit + chạy migration** ngay.
+3. **2 luồng convert** (v1 bỏ guard thanh toán) và **2 luồng hoàn tiền** tách rời → rủi ro toàn vẹn tiền.
+:::
+
+## Phân loại 10 tồn đọng nghiêm trọng (HIGH)
+
+```mermaid
+flowchart LR
+  subgraph SEC["🛡️ Bảo mật & cách ly"]
+    H1["H1 · write-scope chưa chặn"]
+    H4["H4 · dashboard raw db"]
+    H9["H9 · ảnh lộ URL thô (PII)"]
+  end
+  subgraph MONEY["💵 Toàn vẹn tiền"]
+    H2["H2 · convert bỏ guard"]
+    H3["H3 · hoàn tiền tách rời"]
+  end
+  subgraph OPS["⚙️ Vận hành & tính năng"]
+    H5["H5 · TRAINING thiếu quyền học bạ"]
+    H6["H6 · import ca đè cả tháng"]
+    H7["H7 · GA4/Pixel chưa mount"]
+    H8["H8 · SCORM/Eval V2 flag OFF"]
+    H10["H10 · DR chưa drill"]
+  end
+```
+
+→ Chi tiết bằng chứng + giải pháp: **[Tồn đọng & Rủi ro](/scope/ton-dong-rui-ro/)** · Kế hoạch xử lý: **[Kế hoạch triển khai](/scope/ke-hoach/)** · Ngân sách: **[Chi phí & Ngân sách](/scope/chi-phi/)**.
+
+## Lộ trình hoàn thành (tóm tắt)
+
+```mermaid
+flowchart LR
+  A["Tuần 1<br/>Commit B0 + chặn rủi ro<br/>write-scope, dashboard, GA4"] --> B["Tháng 1<br/>Toàn vẹn tiền<br/>hợp nhất convert + hoàn tiền"]
+  B --> C["Tháng 2-3<br/>Gỡ 5 feature-flag<br/>đóng 2-phase migration"]
+  C --> D["Tháng 3-4<br/>DR drill + cổng thanh toán<br/>QA + nghiệm thu"]
+  B -.->|đạt| GL(["✅ Go-live an toàn"])
+```
+
+:::note[Độ tin cậy]
+% là ước lượng từ **tài liệu phản chiếu mã nguồn** (không soi trực tiếp repo), sai số kỳ vọng ±5–8%/module. Nên cho 1 dev đối chiếu ~15 hàm/Phase với repo thật (~1–2 ngày) trước khi chốt ngân sách.
+:::

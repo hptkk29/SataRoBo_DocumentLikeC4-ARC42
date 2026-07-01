@@ -1,0 +1,295 @@
+---
+title: "CRM chi tiết — Chia & Bàn giao Lead"
+description: Thuật toán tự động chia lead (ROUND_ROBIN / CLOSE_RATE / MANUAL), bàn giao liên cơ sở, và cấu hình chế độ theo cơ sở — đọc thẳng từ code.
+sidebar:
+  order: 4
+---
+
+> Đào sâu cụm **chia & bàn giao lead** trong CRM Sata Robo. Mọi mô tả lấy từ `lib/lead/assign-strategy.ts`, `lib/lead/auto-assign.ts`, `lib/lead/assign.ts`, `lib/crm/handover.ts`, `lib/lead-handover/service.ts` và `app/(admin)/admin/leads/actions.ts`.
+
+## Vị trí code
+
+| File | Vai trò |
+|---|---|
+| `lib/lead/assign-strategy.ts` | Pure functions: `pickRoundRobin`, `pickByCloseRate`, `pickCenterEvenly` — không chạm DB |
+| `lib/lead/auto-assign.ts` | Orchestrator chính: `autoAssignNewLead`, `reassignForCenter`, `manualAssignLead`, `getSaleStats`, `getCenterMode` |
+| `lib/lead/assign.ts` | Phiên bản round-robin đơn thuần (Phase T1.3): `autoAssignLead`, `reassignOpenLeads`, `distributeRoundRobin` |
+| `lib/crm/handover.ts` | Phễu SR.QD.217: `handoverLead` (HO→CS), `confirmReceived`, `assignSale`, `recordFirstContact` |
+| `lib/lead-handover/service.ts` | Bàn giao hàng loạt khi sale nghỉ: `bulkReassignLeads`, `previewHandover` |
+| `app/(admin)/admin/leads/actions.ts` | Server Actions bề mặt: `autoAssignLeadAction`, `autoAssignNewLeadAction`, `assignLeadToSaleAction`, `setCenterAssignModeAction`, `transferLead`, `reassignLeadsFromAction` |
+
+---
+
+## 1. Ba chế độ chia (LeadAssignMode)
+
+Enum trong `prisma/schema.prisma`:
+
+```prisma
+enum LeadAssignMode {
+  ROUND_ROBIN  // luân phiên đều
+  CLOSE_RATE   // theo tỷ lệ chốt tháng gần nhất
+  MANUAL       // quản lý gán tay
+}
+```
+
+Mỗi cơ sở lưu cấu hình trong bảng `LeadAssignmentConfig` (`centerId UNIQUE`, `mode DEFAULT ROUND_ROBIN`). Nếu chưa có bản ghi → `getCenterMode()` trả về `"ROUND_ROBIN"`.
+
+| Chế độ \| Cách hệ thống chọn sale \| Khi nào dùng |
+|---|---|---|
+| **ROUND_ROBIN** | Chọn sale có số lead mở (`openCount`) **nhỏ nhất**; tie-break theo `id` lexicographic để ổn định | Mặc định — cân bằng tải đơn giản |
+| **CLOSE_RATE** | Chọn sale có `openCount / weight` **nhỏ nhất**, trong đó `weight = 0.5 + closeRate` (0.5–1.5); sale chốt cao "gánh được nhiều lead hơn trước khi đầy" | Cơ sở muốn ưu tiên sale giỏi nhận thêm lead |
+| **MANUAL** | Không tự chia — trả về `assignedToId: null`, chờ quản lý gán tay | Cơ sở kiểm soát chặt, cần review trước khi giao |
+
+---
+
+## 2. Thuật toán chia (assign-strategy.ts)
+
+Tệp `lib/lead/assign-strategy.ts` chỉ chứa **pure functions** — không gọi DB, test được độc lập.
+
+### 2a. ROUND_ROBIN — `pickRoundRobin`
+
+```ts
+/** Round-robin: sale ít lead mở nhất; tie-break id. */
+export function pickRoundRobin(candidates: { id: string; openCount: number }[]): string | null {
+  if (candidates.length === 0) return null;
+  return [...candidates].sort(
+    (a, b) => a.openCount - b.openCount || a.id.localeCompare(b.id),
+  )[0].id;
+}
+```
+
+**Giải thích:** Sắp xếp tăng dần theo `openCount`. Hai sale cùng tải → lấy `id` nhỏ hơn (lexicographic) để kết quả không thay đổi khi gọi lại. Hàm nhận snapshot tải tại thời điểm gọi, không giữ state.
+
+### 2b. CLOSE_RATE — `pickByCloseRate`
+
+```ts
+/** Tỷ lệ chốt = closed / handled (0 nếu chưa có mẫu). */
+export function computeCloseRate(closed: number, handled: number): number {
+  if (handled <= 0) return 0;
+  return closed / handled;
+}
+
+/**
+ * Chọn sale theo TỶ LỆ CHỐT: sale tỷ lệ chốt cao nhận nhiều hơn. Deterministic
+ * (không random) — chọn sale có (openCount / weight) NHỎ NHẤT, weight = 0.5 +
+ * closeRate (0.5..1.5) → chốt cao gánh được nhiều lead hơn trước khi "đầy".
+ */
+export function pickByCloseRate(candidates: SaleStat[]): string | null {
+  if (candidates.length === 0) return null;
+  const scored = candidates.map((c) => {
+    const weight = 0.5 + computeCloseRate(c.closed, c.handled); // 0.5..1.5
+    return { id: c.id, score: c.openCount / weight };
+  });
+  scored.sort((a, b) => a.score - b.score || a.id.localeCompare(b.id));
+  return scored[0].id;
+}
+```
+
+**Giải thích:** `weight` dao động từ `0.5` (chưa chốt lần nào / `closeRate=0`) đến `1.5` (luôn chốt 100% / `closeRate=1`). `score = openCount / weight` — sale có `closeRate` cao cùng số lead mở sẽ có **score thấp hơn** (chọn trước). Ví dụ: sale A có 10 lead mở + closeRate 0.8 → `score = 10 / 1.3 ≈ 7.7`; sale B có 10 lead mở + closeRate 0.2 → `score = 10 / 0.7 ≈ 14.3` → A được chọn trước.
+
+**Nguồn dữ liệu `SaleStat`** (`getSaleStats` trong `auto-assign.ts`):
+- `openCount`: số lead đang mở (status không phải `ENROLLED / LOST / DUPLICATE`) hiện tại.
+- `closed`: số lead status `ENROLLED` trong **30 ngày gần nhất**.
+- `handled`: số lead status `ENROLLED` hoặc `LOST` trong **30 ngày gần nhất** (mẫu đã xử lý xong).
+
+### 2c. Chia đều giữa các cơ sở — `pickCenterEvenly`
+
+Áp dụng khi lead chưa chọn cơ sở cụ thể:
+
+```ts
+/**
+ * Lead CHƯA chọn cơ sở → chia ĐỀU giữa các cơ sở: chọn cơ sở có ÍT lead mở hơn.
+ * Tie-break theo centerId để ổn định. Số cơ sở do caller truyền (động, không cố định 2).
+ */
+export function pickCenterEvenly(centers: CenterLoad[]): string | null {
+  if (centers.length === 0) return null;
+  return [...centers].sort(
+    (a, b) => a.openCount - b.openCount || a.centerId.localeCompare(b.centerId),
+  )[0].centerId;
+}
+```
+
+**Lưu ý:** Caller (`autoAssignNewLead`) lấy toàn bộ `Center` đang `isActive: true` từ DB — CS3/CS4 thêm sau không cần sửa code. HO không có row Center → tự loại khỏi phân phối.
+
+---
+
+## 3. Auto-assign khi lead mới về
+
+Flow chính trong `autoAssignNewLead` (`lib/lead/auto-assign.ts`):
+
+```mermaid
+flowchart TD
+    A([Lead mới tạo]) --> B{Lead đã có\nassignedToId?}
+    B -- Có --> C([Bỏ qua — skip])
+    B -- Không --> D{Lead đã có\ntương tác sale?\nCALL/MESSAGE/EMAIL/HANDOVER\nhoặc NOTE không phải system}
+    D -- Có --> C
+    D -- Không --> E{Lead có\ncenterId?}
+    E -- Có --> G
+    E -- Không --> F[pickCenterEvenly\ntrên các Center isActive\nDB dual-write centerId + orgUnitId]
+    F --> G{getCenterMode\ncủa cơ sở}
+    G -- MANUAL --> H([Dừng — chờ gán tay\nassignedToId: null])
+    G -- ROUND_ROBIN --> I[getSaleStats centerId\nfallback toàn hệ thống\npickRoundRobin]
+    G -- CLOSE_RATE --> J[getSaleStats centerId\nfallback toàn hệ thống\npickByCloseRate]
+    I --> K{Có sale?}
+    J --> K
+    K -- Không --> H
+    K -- Có --> L[db.$transaction\nupdate lead assignedToId\nstatus NEW→ASSIGNED\nlogLeadAudit ASSIGN\nleadActivity NOTE system]
+    L --> M([Kết thúc — ok: true])
+```
+
+**Điểm quan trọng:**
+- Lead đã có bất kỳ tương tác nào của sale → **khoá auto** (`hasSaleInteraction`), không tự chia lại. Tránh ghi đè sale đang chăm sóc.
+- Fallback: nếu cơ sở không có SALES_CSM active → `getSaleStats(null)` lấy toàn bộ hệ thống.
+- Chỉ đổi status `NEW → ASSIGNED` khi tìm được sale (status khác giữ nguyên).
+
+---
+
+## 4. Bàn giao & chuyển liên cơ sở
+
+### 4a. Chuyển đơn lẻ — `transferLead` (actions.ts)
+
+Server Action `transferLead` xử lý cả **đổi sale** lẫn **đổi cơ sở** trong một lần gọi:
+
+```ts
+const transferSchema = z.object({
+  leadId: z.string().min(1),
+  toSaleId: z.string().trim().optional().or(z.literal('')),
+  toCenterId: z.string().trim().optional().or(z.literal('')),
+  handoverNote: z.string().trim().min(5, 'Bắt buộc ghi đã tư vấn gì cho khách (≥5 ký tự)').max(2000),
+  reason: z.string().trim().max(500).optional().or(z.literal('')),
+})
+```
+
+**Logic xác định sale nhận:**
+1. Nếu `toSaleId` có → dùng trực tiếp (validate role `SALES_CSM`).
+2. Nếu không có `toSaleId` nhưng `toCenterId` khác cơ sở hiện tại → gọi `reassignForCenter(toCenterId, lead.assignedToId)` — chia theo chế độ cơ sở mới, loại trừ sale cũ.
+3. Không có sale mới mà cũng không đổi cơ sở → trả lỗi.
+
+**Guard quyền:** Sale `view-own` (không có `leads:view-all`) chỉ chuyển được lead **của mình**. Quản lý/SUPER_ADMIN chuyển mọi lead.
+
+**Transaction ghi:**
+```ts
+await db.$transaction(async (tx) => {
+  // 1. Cập nhật lead: centerId, assignedToId, handoverNote
+  await tx.lead.update({ where: { id: lead.id }, data: {
+    centerId: toCenterId,
+    assignedToId: toSaleId,
+    handoverNote: d.handoverNote,
+    ...(lead.status === 'NEW' && toSaleId ? { status: 'ASSIGNED' } : {}),
+  }});
+
+  // 2. Activity type HANDOVER (khoá auto-assign từ đây trở đi)
+  await tx.leadActivity.create({ data: {
+    type: 'HANDOVER', content: d.handoverNote,
+    metadata: { fromSaleId, toSaleId, fromCenterId, toCenterId, reason },
+  }});
+
+  // 3. LeadTransfer — log lịch sử chuyển (từ/tới cơ sở + sale)
+  await tx.leadTransfer.create({ data: { leadId, fromCenterId, toCenterId, fromSaleId, toSaleId,
+    note: d.handoverNote, reason, transferredById, transferredByName } });
+
+  // 4. AuditLog ASSIGN
+  await logLeadAudit({ action: 'ASSIGN', changedFields: ['assignedToId', 'centerId'], ... });
+});
+```
+
+**Ghi activity type `HANDOVER`** → `hasSaleInteraction()` trả `true` → lead bị **khoá auto-assign** sau lần chuyển này.
+
+Schema model `LeadTransfer` lưu đầy đủ: `fromCenterId`, `toCenterId`, `fromSaleId`, `toSaleId`, `note` (bắt buộc ≥5 ký tự), `reason` (tuỳ chọn).
+
+### 4b. Phễu HO→CS — `handoverLead` (lib/crm/handover.ts)
+
+Tuân theo quy trình SR.QD.217, chia thành 4 bước riêng biệt:
+
+```ts
+// C5.1 — HO bàn giao lead về cơ sở: set handedAt + centerId
+export async function handoverLead(input: {
+  actor: AuditActor; leadId: string; toCenterId: string; reason?: string;
+}): Promise<Lead>
+
+// C5.2 — CS xác nhận tiếp nhận: set receivedConfirmedAt
+export async function confirmReceived(input: { actor: AuditActor; leadId: string }): Promise<Lead>
+
+// C5.3 — Phân sale cho lead: set assignedToId + assignedAt
+export async function assignSale(input: { actor: AuditActor; leadId: string; saleUserId: string }): Promise<Lead>
+
+// C5.3 — Sale liên hệ lần đầu: set firstContactAt (chỉ set 1 lần, không ghi đè)
+export async function recordFirstContact(input: { actor: AuditActor; leadId: string }): Promise<Lead>
+```
+
+**Mốc thời gian trên Lead:**
+
+| Field \| Khi set \| Ý nghĩa |
+|---|---|---|
+| `handedAt` | `handoverLead` | HO xác nhận đã giao |
+| `receivedConfirmedAt` | `confirmReceived` | CS xác nhận đã nhận |
+| `assignedAt` | `assignSale` | Sale được giao |
+| `firstContactAt` | `recordFirstContact` | Sale gọi/nhắn lần đầu (không đổi sau) |
+
+Mỗi bước gọi `writeAudit` (module `lib/audit/audit-log`) với `orgUnitId = toCenterId` — đảm bảo audit trail có scope cơ sở.
+
+**Cách ly cơ sở:** `handoverLead` ghi `centerId = toCenterId` lên Lead → `scopedDb(actor)` tự động lọc đúng cơ sở khi CS query.
+
+### 4c. Bàn giao hàng loạt khi sale nghỉ — `bulkReassignLeads` (lib/lead-handover/service.ts)
+
+```ts
+export async function bulkReassignLeads(params: {
+  fromUserId: string;
+  toUserId: string;
+  filters: HandoverFilters; // { statuses?, campaign?, onlyActive? }
+  actorId: string | null;
+  actorName: string;
+  reason?: string | null;
+}): Promise<{ ok: boolean; error?: string; moved: number; tasksMoved: number }>
+```
+
+**Bộ lọc (`HandoverFilters`):** lọc theo `statuses[]`, `utmCampaign`, hoặc `onlyActive` (loại `ENROLLED/LOST/DUPLICATE`). Gọi `previewHandover(fromUserId, filters)` để đếm số lead ảnh hưởng **trước khi chạy**.
+
+**Mỗi lead trong vòng lặp chạy 1 transaction độc lập:**
+1. `lead.update` đổi `assignedToId` → toUser + ghi `handoverNote`.
+2. `leadAssignmentHistory.create` — log từ/tới sale (model `LeadAssignmentHistory`).
+3. `leadTask.updateMany` — chuyển luôn **task đang mở** (`status: 'OPEN'`) của sale cũ sang sale mới → trả về `tasksMoved`.
+4. `logLeadAudit` action `ASSIGN`.
+
+**Guard:** `fromUserId === toUserId` → trả lỗi ngay. `toUser` phải `isActive: true` và không bị soft-delete.
+
+---
+
+## 5. Cấu hình chế độ chia theo cơ sở
+
+Server Action `setCenterAssignModeAction`:
+
+```ts
+export async function setCenterAssignModeAction(
+  centerId: string,
+  mode: string, // 'ROUND_ROBIN' | 'CLOSE_RATE' | 'MANUAL'
+): Promise<{ ok: boolean; error?: string }>
+```
+
+**Phân quyền:**
+- `leads:assign` bắt buộc.
+- `CENTER_MANAGER` (không kèm `SUPER_ADMIN`) → chỉ đặt được `centerId === session.user.centerId`.
+- `SUPER_ADMIN` → đặt mọi cơ sở.
+
+**Ghi DB:** `leadAssignmentConfig.upsert` — tạo mới nếu chưa có, cập nhật nếu đã có. Sau đó `revalidatePath('/leads/cau-hinh-chia')`.
+
+---
+
+## 6. Chia lại lead khi sale nghỉ (round-robin cũ)
+
+`reassignOpenLeads` trong `lib/lead/assign.ts` (Phase T1.3, round-robin thuần):
+
+1. Lấy toàn bộ lead mở (`status NOT IN [ENROLLED, LOST, DUPLICATE]`) của `userId`.
+2. Gọi `getSalesLoad(centerId)` — loại trừ `userId` (phòng trường hợp gọi trước khi deactivate).
+3. `distributeRoundRobin(leadIds, load)` — phân phối toàn bộ trong RAM, cân bằng trên tải hiện có từng bước.
+4. Batch transaction: mỗi lead `update assignedToId` + `logLeadAudit` + `leadActivity NOTE`.
+
+Hàm này được expose qua `reassignLeadsFromAction(userId)` — quyền `leads:assign`.
+
+---
+
+## Cross-links
+
+- [Phiếu Lead & Pipeline](/crm/phieu-lead/) — state machine trạng thái lead, timeline activity
+- [Tổng quan CRM](/crm/tong-quan/) — kiến trúc module CRM, nguồn lead Messenger
+- [Admin CRM tuyển sinh](/admin/crm-tuyen-sinh/) — giao diện Kanban, bộ lọc, close deal

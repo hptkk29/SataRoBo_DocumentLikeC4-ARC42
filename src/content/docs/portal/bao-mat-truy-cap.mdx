@@ -1,0 +1,265 @@
+---
+title: "Portal chi tiết — Bảo mật & Ownership"
+description: Cơ chế xác thực quyền sở hữu học sinh trong Portal phụ huynh — cookie HMAC activeSite, ba hàm cổng, và các lớp chống IDOR đọc thẳng từ code.
+sidebar:
+  order: 2
+---
+
+> Đây là thiết kế bảo mật quan trọng nhất của portal. Mọi mô tả lấy trực tiếp từ `lib/portal/session.ts`, `lib/portal/active-site-token.ts`, và `app/(portal)/portal/layout.tsx`.
+
+## Vị trí code
+
+```
+lib/portal/
+├── session.ts           — getPortalContext / requireActiveStudent / assertOwnsStudent / makeActiveSiteToken
+└── active-site-token.ts — makeToken / verifyToken (ký HMAC SHA-256, không server-only)
+
+app/(portal)/portal/
+├── layout.tsx           — auth gate + role guard (hasStaffRole → /dashboard)
+└── actions.ts           — setActiveSite (Server Action ghi cookie)
+```
+
+## Phương án A — học sinh không có tài khoản
+
+**Quyết định kiến trúc (Phase T2.2):** học sinh Sata Robo **không có account riêng**. Phụ huynh (role `PARENT`) đăng nhập bằng 1 tài khoản duy nhất, sau đó **chọn "site con"** (`activeSite`) để xem dữ liệu của con đó. Nếu phụ huynh có nhiều con, họ chuyển đổi qua component `SiteSwitcher` trên header — không cần đăng xuất/đăng nhập lại.
+
+Nhận xét từ comment trong code:
+
+> *"Học sinh KHÔNG có account riêng. Phụ huynh (role PARENT) đăng nhập rồi chọn 'site con' (activeSite). activeSite lưu cookie httpOnly có ký HMAC; mọi truy cập data học sinh PHẢI verify studentId thuộc parent đang login (server-side)."*
+> — `lib/portal/session.ts:9–13`
+
+## Mô hình ownership
+
+```mermaid
+erDiagram
+    User {
+        string id PK
+        string role "PARENT"
+    }
+    Student {
+        string id PK
+        string parentUserId FK "nullable — liên kết PH"
+        string studentCode "CSx-YY-RANDOM"
+        string name
+        datetime deletedAt "soft delete"
+    }
+    ActiveSiteCookie {
+        string value "portal_active_site"
+        string format "studentId.HMAC-SHA256"
+        bool httpOnly
+    }
+
+    User ||--o{ Student : "parentUserId (1 PH → nhiều con)"
+    User ||--o| ActiveSiteCookie : "ghi khi chọn con"
+    ActiveSiteCookie }o--|| Student : "trỏ đến 1 con đang xem"
+```
+
+**Quan hệ schema (`prisma/schema.prisma`):**
+
+```
+// Phase T2.2 — liên kết tài khoản phụ huynh (portal "site con").
+// 1 PARENT User ↔ nhiều Student (các con). Học sinh KHÔNG có account riêng.
+parentUserId String?
+parentUser   User?   @relation("ParentChildren", fields: [parentUserId], references: [id], onDelete: SetNull)
+```
+
+Trường `parentUserId` được đặt là `nullable` và dùng `onDelete: SetNull` để khi xoá tài khoản phụ huynh, các record học sinh không bị mất theo — chỉ mất liên kết.
+
+## Cookie HMAC activeSite
+
+### Tại sao cần ký HMAC?
+
+Cookie `portal_active_site` lưu `studentId` — nếu ghi thẳng dạng plaintext, bất kỳ ai có DevTools có thể đổi giá trị sang `studentId` của học sinh khác (bao gồm con của phụ huynh khác). Để chặn điều này, giá trị được **ký HMAC-SHA256** bằng `NEXTAUTH_SECRET`.
+
+### Triển khai (`lib/portal/active-site-token.ts`)
+
+```ts
+import { createHmac, timingSafeEqual } from "crypto";
+
+export function signValue(value: string, secret: string): string {
+  return createHmac("sha256", secret).update(value).digest("base64url");
+}
+
+/** Tạo token `<value>.<sig>` cho cookie. */
+export function makeToken(value: string, secret: string): string {
+  return `${value}.${signValue(value, secret)}`;
+}
+
+/** Verify token → trả value nếu chữ ký hợp lệ, null nếu bị sửa (timing-safe). */
+export function verifyToken(token: string, secret: string): string | null {
+  const dot = token.lastIndexOf(".");
+  if (dot < 0) return null;
+  const value = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const a = Buffer.from(sig);
+  const b = Buffer.from(signValue(value, secret));
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  return value;
+}
+```
+
+**Định dạng cookie:** `<studentId>.<base64url-HMAC-SHA256>`
+
+**Bảo vệ timing-safe:** so sánh chữ ký dùng `timingSafeEqual` (Node.js `crypto`) thay vì `===`. Điều này ngăn timing attack — kẻ tấn công không thể đo thời gian phản hồi để đoán từng byte của chữ ký.
+
+**Secret:** hàm `secret()` trong `session.ts` lấy `NEXTAUTH_SECRET ?? AUTH_SECRET`. Nếu biến môi trường trống, server ghi `console.warn` nhưng không crash — cần đảm bảo secret được set trên production.
+
+### Thuộc tính cookie (`app/(portal)/portal/actions.ts`)
+
+```ts
+(await cookies()).set(ACTIVE_SITE_COOKIE, makeActiveSiteToken(studentId), {
+  httpOnly: true,       // JS client không đọc được
+  sameSite: "lax",      // chặn CSRF cross-origin
+  secure: process.env.NODE_ENV === "production",  // HTTPS-only trên prod
+  path: "/",
+  maxAge: 60 * 60 * 24 * 30,  // 30 ngày
+});
+```
+
+Tên cookie: `portal_active_site` (hằng số `ACTIVE_SITE_COOKIE` export từ `session.ts`).
+
+## Ba hàm cổng
+
+### 1. `getPortalContext()` — ngữ cảnh đầy đủ
+
+```ts
+export async function getPortalContext(): Promise<PortalContext | null> {
+  const session = await auth();
+  if (!session?.user || session.user.role !== "PARENT") return null;
+
+  const parentUserId = session.user.id;
+  const children = await getChildren(parentUserId);
+
+  let activeStudent: PortalChild | null = null;
+  if (children.length > 0) {
+    const raw = (await cookies()).get(COOKIE_NAME)?.value;
+    const studentId = raw ? verifySigned(raw) : null;
+    // Chỉ chấp nhận nếu studentId thuộc danh sách con (chống tamper / chuyển con).
+    activeStudent =
+      (studentId && children.find((c) => c.id === studentId)) || children[0];
+  }
+
+  return { parentUserId, parentName, children, activeStudent };
+}
+```
+
+Trả `PortalContext` (parentUserId, parentName, children[], activeStudent) hoặc `null` nếu không phải `PARENT`. Hàm này luôn **double-check**: sau khi verify chữ ký cookie, còn filter thêm `children.find(c => c.id === studentId)` — đảm bảo `studentId` lấy từ cookie phải nằm trong danh sách con hiện tại của phụ huynh đang login.
+
+**Fallback an toàn:** nếu cookie trống hoặc chữ ký sai → chọn `children[0]` (con đầu tiên theo alphabet), không redirect lỗi.
+
+### 2. `requireActiveStudent()` — gate cho page/action cần data học sinh
+
+```ts
+export async function requireActiveStudent(): Promise<{
+  ctx: PortalContext;
+  studentId: string;
+}> {
+  const ctx = await getPortalContext();
+  if (!ctx) redirect("/login");
+  if (!ctx.activeStudent) redirect("/");
+  return { ctx, studentId: ctx.activeStudent.id };
+}
+```
+
+Dùng đầu mỗi Server Component page hoặc Server Action cần truy cập data học sinh. Redirect về `/login` nếu không có phiên PARENT hợp lệ, redirect về `/` nếu phụ huynh chưa được liên kết với bất kỳ học sinh nào.
+
+### 3. `assertOwnsStudent()` — verify trước khi đổi cookie
+
+```ts
+export async function assertOwnsStudent(studentId: string): Promise<boolean> {
+  const session = await auth();
+  if (!session?.user || session.user.role !== "PARENT") return false;
+  const owned = await db.student.findFirst({
+    where: { id: studentId, parentUserId: session.user.id, deletedAt: null },
+    select: { id: true },
+  });
+  return !!owned;
+}
+```
+
+Truy vấn DB với điều kiện `AND parentUserId = session.user.id` — không tin vào tham số đầu vào. Hàm này chạy **mỗi khi phụ huynh đổi con** qua `SiteSwitcher`, trước khi ghi cookie mới.
+
+### Luồng request → verify ownership
+
+```mermaid
+flowchart TD
+    A[Request tới trang portal] --> B{session.user.role === PARENT?}
+    B -- Không --> C[redirect /login]
+    B -- Có --> D[getChildren parentUserId từ DB]
+    D --> E{cookie portal_active_site có giá trị?}
+    E -- Không --> F[activeStudent = children-0 fallback]
+    E -- Có --> G[verifyToken cookie với NEXTAUTH_SECRET]
+    G --> H{chữ ký hợp lệ?}
+    H -- Không --> F
+    H -- Có --> I{studentId nằm trong children?}
+    I -- Không --> F
+    I -- Có --> J[activeStudent = student khớp]
+    F --> K[render page với activeStudent]
+    J --> K
+
+    subgraph "Đổi con SiteSwitcher"
+        L[Phụ huynh chọn con khác] --> M[setActiveSite studentId]
+        M --> N[assertOwnsStudent studentId]
+        N --> O{DB: studentId AND parentUserId?}
+        O -- Không khớp --> P[return error Không có quyền]
+        O -- Khớp --> Q[set cookie portal_active_site đã ký]
+    end
+```
+
+## Chống IDOR
+
+IDOR (Insecure Direct Object Reference) là lỗ hổng khi kẻ tấn công đoán/sửa ID trên URL hoặc request để truy cập dữ liệu của người khác.
+
+### Lớp 1 — studentId không lộ trên URL
+
+Portal KHÔNG truyền `studentId` trên query string hay path param. Mọi page đọc `studentId` từ `requireActiveStudent()` — tức là từ cookie HMAC đã verify. Kẻ tấn công không có URL nào để thay studentId.
+
+### Lớp 2 — mọi truy vấn AND parentUserId
+
+Mẫu truy vấn trong `getChildren()`:
+
+```ts
+return db.student.findMany({
+  where: { parentUserId, deletedAt: null },
+  select: { id: true, name: true, studentCode: true, avatarUrl: true },
+});
+```
+
+Dù có bypass được cookie, truy vấn vẫn filter `parentUserId = session.user.id`. Học sinh của phụ huynh khác không bao giờ xuất hiện trong kết quả.
+
+### Lớp 3 — double-check sau verify chữ ký
+
+`getPortalContext()` không dừng lại ở bước verify HMAC. Sau khi giải mã được `studentId`, nó còn kiểm tra `children.find(c => c.id === studentId)`. Nếu token hợp lệ về mặt chữ ký nhưng `studentId` không thuộc danh sách con hiện tại (ví dụ: con đã bị gỡ liên kết sau khi cookie được set), hệ thống fallback về con đầu tiên thay vì chấp nhận truy cập.
+
+### Lớp 4 — defense-in-depth tại layout
+
+`app/(portal)/portal/layout.tsx` thực hiện hai kiểm tra trước khi render bất kỳ nội dung nào:
+
+```ts
+const session = await auth();
+if (!session?.user) redirect("/login");
+// Defense-in-depth: portal chỉ cho PARENT. Có BẤT KỲ vai trò nhân viên nào
+// (đa vai trò 3B) → đẩy về admin dashboard.
+if (hasStaffRole(session.user)) redirect("/dashboard");
+```
+
+Hàm `hasStaffRole()` từ `lib/auth/permissions.ts` kiểm tra: nếu user có **bất kỳ role nào không phải `PARENT`** (nhân viên có thể đa vai trò), họ bị redirect sang admin dashboard. Điều này ngăn nhân viên vô tình xem portal với ngữ cảnh PARENT.
+
+Metadata layout cũng đặt `robots: { index: false, follow: false }` — Google không index các trang portal.
+
+## Liên kết admin → portal
+
+Phụ huynh được liên kết với học sinh qua luồng admin (`app/(admin)/admin/students/`):
+
+1. Admin chạy `createParentAccount` → tạo `User` với role `PARENT` + gửi OTP kích hoạt.
+2. Admin chạy `addChildToParent` → set `Student.parentUserId = parentUser.id`.
+3. Phụ huynh nhận OTP, kích hoạt tài khoản, đăng nhập → `getPortalContext()` tự động tìm các con theo `parentUserId`.
+4. Nếu cần gỡ liên kết: `unlinkChildFromParent` → set `Student.parentUserId = null`.
+
+Xem chi tiết nhóm action này tại [Admin — Học viên (vòng đời)](/admin/hoc-vien/#4-tài-khoản-phụ-huynh--liên-kết-con).
+
+## Xem thêm
+
+- [Xác thực phiên (Auth.js)](/auth/xac-thuc-phien/) — cơ chế session, JWT, OTP kích hoạt tài khoản.
+- [Admin — Học viên (vòng đời)](/admin/hoc-vien/) — action `createParentAccount`, `addChildToParent`, `unlinkChildFromParent`.
+- [Portal — Tổng quan](/portal/tong-quan/) — danh sách tính năng, ràng buộc media/consent.

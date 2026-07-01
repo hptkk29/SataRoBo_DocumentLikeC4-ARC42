@@ -1,0 +1,300 @@
+---
+title: "Auth chi tiết — Phân quyền v1 (matrix tĩnh)"
+description: Hệ thống RBAC đang chạy thực tế của Sata Robo — ma trận role→action tĩnh, thuật toán can(), field-level visibility nhân sự, và per-user grant ghi đè.
+sidebar:
+  order: 4
+---
+
+> **Đây là RBAC đang chạy thực tế (v1).** Mọi cuộc gọi `can()` / `assertCan()` trong production đều đi qua file này. RBAC v2 (động, đọc từ DB) đang chạy **song song dạng shadow** — xem [`/auth/rbac-v2/`](/auth/rbac-v2/) để so sánh. Khi v2 được bật, file này trở thành fallback.
+
+## Vị trí code
+
+| Thành phần | File |
+|---|---|
+| Enum `Role`, type `Action`, ma trận `PERMISSIONS`, `can()`, `assertCan()`, `getEmployeeFieldVisibility()` | `lib/auth/permissions.ts` |
+| Registry action hợp lệ (`ACTION_REGISTRY`, `isValidAction()`) | `lib/auth/action-registry.ts` |
+| Nhãn tiếng Việt + group theo resource | `lib/auth/action-labels.ts` |
+| Schema `UserPermissionGrant`, `User.roles[]`, `GrantType` | `prisma/schema.prisma` |
+
+---
+
+## 1. 8 vai trò (`enum Role`)
+
+Enum `Role` trong `prisma/schema.prisma` — 8 giá trị (Phase T0.1, đã đổi tên `MANAGER→CENTER_MANAGER`, `SALES→SALES_CSM`, thêm `PARENT`):
+
+| Enum value | Mô tả ngắn |
+|---|---|
+| `SUPER_ADMIN` | Quản trị viên toàn hệ thống — bypass mọi kiểm tra ma trận, không thể bị DENY |
+| `CENTER_MANAGER` | Quản lý cơ sở (CS1 hoặc CS2) — quyền rộng trong cơ sở mình phụ trách |
+| `HR` | Nhân sự — quản lý hồ sơ nhân viên, hợp đồng, bảng lương |
+| `SALES_CSM` | Tư vấn & chăm sóc học viên — tiếp cận lead, đăng ký, theo dõi thanh toán |
+| `TEACHER` | Giáo viên — lớp mình dạy, bài tập, điểm danh, chấm bài |
+| `MARKETING` | Marketing — nội dung, blog, tin tức, lead toàn hệ thống (xem), voucher |
+| `ACCOUNTANT` | Kế toán — xác nhận thanh toán, xem lương, kiểm kho, xuất báo cáo |
+| `PARENT` | Phụ huynh (portal `hocvien.satarobo.vn`) — **không có action admin nào**, không xuất hiện trong `PERMISSIONS` |
+
+`User.role` (primary) + `User.roles[]` (đa vai trò). Khi `roles[]` không rỗng, hệ thống lấy union từ mảng; khi rỗng, fallback về `role`.
+
+---
+
+## 2. Catalog action
+
+### Định nghĩa
+
+Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"<resource>:<verb>"`. Tổng cộng **143 action** (tính đến Phase 5.13).
+
+`lib/auth/action-registry.ts` export `ACTION_REGISTRY = ALL_ACTIONS` (object keys của `PERMISSIONS`) làm single source of truth cho validator và UI dropdown gán quyền.
+
+### Các nhóm action chính (resource:verb)
+
+| Nhóm | Số action | Ví dụ |
+|---|---|---|
+| `employees` | 7 | `employees:view-all`, `employees:view-salary`, `employees:view-personal` |
+| `honors` | 5 | `honors:create`, `honors:settings` |
+| `jobs` | 4 | `jobs:create`, `jobs:delete` |
+| `leads` | 7 | `leads:view-all`, `leads:view-own`, `leads:assign`, `leads:export` |
+| `trials` / `training` | 6 | `trials:manage`, `trials:assign-teacher`, `trials:override-capacity`, `training:manage` |
+| `students` | 6 | `students:view-all`, `students:view-own-class`, `students:import` |
+| `classes` / `class_group` | 8 | `classes:view-all`, `classes:view-own`, `class_group:create` |
+| `enrollments` / `completions` | 8 | `enrollments:transfer`, `enrollments:cancel`, `completions:manage` |
+| `sessions` / `attendance` | 6 | `sessions:create`, `attendance:mark`, `attendance:edit` |
+| `curriculum` / `courses` / `course-packages` | 8 | `curriculum:delete`, `courses:edit`, `course-packages:edit` |
+| `questions` / `exams` / `assignments` | 12 | `questions:author`, `exams:grade`, `assignments:grade` |
+| `evaluations` / `report-cards` / `satacoin` | 6 | `evaluations:view-aggregate`, `report-cards:review`, `satacoin:manage` |
+| `media` / `documents` | 6 | `media:approve`, `documents:upload` |
+| `hr_attendance` | 3 | `hr_attendance:checkin`, `hr_attendance:view`, `hr_attendance:adjust` |
+| `blog` / `news` | 9 | `blog:create`, `news:publish` |
+| `payroll` | 2 | `payroll:view`, `payroll:edit` |
+| `centers` / `rooms` / `holidays` | 6 | `centers:edit`, `rooms:edit`, `holidays:edit` |
+| `inventory` / `kits` | 6 | `inventory:movement`, `inventory:audit`, `kits:edit` |
+| `site-content` | 2 | `site-content:view`, `site-content:edit` |
+| `audit-logs` / `settings` / `users` / `roles` | 6 | `settings:edit`, `users:manage`, `roles:manage` |
+| `payments` / `orders` | 5 | `payments:record`, `payments:confirm`, `orders:manage` |
+| `vouchers` / `products` | 4 | `vouchers:manage`, `products:manage` |
+| `notifications` / `parent-requests` / `parent-feedback` | 3 | `notifications:manage`, `parent-feedback:view` |
+| `emails` | 2 | `emails:view`, `emails:manage` |
+
+### Verbs chuẩn
+
+`view-all` · `view-own` · `view-public` · `view-own-class` · `view-salary` · `view-personal` · `create` · `edit` · `delete` · `manage` · `settings` · `import` · `export` · `assign` · `transfer` · `cancel` · `upload` · `approve` · `publish` · `movement` · `audit` · `mark` · `author` · `grade`
+
+---
+
+## 3. Thuật toán `can()` — thứ tự resolution
+
+### Flowchart
+
+```mermaid
+flowchart TD
+    A["can(userOrRole, action)"] --> B{"Là mảng Role[]?"}
+    B -- Có --> C["roleListAllows — union mảng"]
+    C --> Z["return boolean"]
+
+    B -- Không --> D{"Là string / null / undefined?"}
+    D -- Có --> E{"role != null?"}
+    E -- Không --> F["return false"]
+    E -- Có --> G["PERMISSIONS[action].includes(role)"]
+    G --> Z
+
+    D -- Không --> H["user object: tính effective roles"]
+    H --> I{"includes SUPER_ADMIN?"}
+    I -- Có --> J["PERMISSIONS[action].includes('SUPER_ADMIN')<br/>— bypass mọi DENY"]
+    J --> Z
+
+    I -- Không --> K{"Có UserPermissionGrant<br/>khớp action không?"}
+    K -- grant=DENY --> L["return false"]
+    K -- grant=ALLOW --> M["return true"]
+    K -- Không có --> N["roleListAllows(effective, action)<br/>— union tất cả roles"]
+    N --> Z
+```
+
+### Trích code chính (`lib/auth/permissions.ts`)
+
+```ts
+export function can(
+  userOrRole: CanUser | Role | Role[] | string | null | undefined,
+  action: Action,
+): boolean {
+  // Path 0: mảng vai trò → union.
+  if (Array.isArray(userOrRole)) {
+    return roleListAllows(userOrRole, action);
+  }
+
+  // Path 1: legacy signature — role string / null / undefined
+  if (userOrRole === null || userOrRole === undefined || typeof userOrRole === "string") {
+    const role = userOrRole;
+    if (!role) return false;
+    return PERMISSIONS[action]?.includes(role as Role) ?? false;
+  }
+
+  // Path 2: user object (role + roles + grants)
+  const user = userOrRole;
+  const effective = getEffectiveRoles(user);
+
+  // 2a. SUPER_ADMIN bypass — không thể bị DENY override (chống tự khoá).
+  if (effective.includes("SUPER_ADMIN")) {
+    return PERMISSIONS[action]?.includes("SUPER_ADMIN") ?? false;
+  }
+
+  // 2b. Per-user grants — DENY > ALLOW > role fallback
+  const grant = user.grants?.find((g) => g.action === action);
+  if (grant?.grant === "DENY") return false;
+  if (grant?.grant === "ALLOW") return true;
+
+  // 2c. Union role matrix fallback
+  return roleListAllows(effective, action);
+}
+```
+
+### 4 bước resolution (tóm tắt)
+
+| Bước | Điều kiện | Kết quả |
+|---|---|---|
+| **1. SUPER_ADMIN bypass** | `effective.includes("SUPER_ADMIN")` | Tra `PERMISSIONS[action]` — nếu SUPER_ADMIN trong danh sách → `true`; không thể DENY |
+| **2. Per-user DENY** | `UserPermissionGrant.grant === "DENY"` | `false` ngay lập tức |
+| **3. Per-user ALLOW** | `UserPermissionGrant.grant === "ALLOW"` | `true` ngay lập tức |
+| **4. Union role matrix** | Không có grant cụ thể | `PERMISSIONS[action].some(r => effective.includes(r))` |
+
+**Multi-role = union:** Nếu user có `roles: ["TEACHER", "MARKETING"]`, hệ thống kiểm tra cả hai vai trò — `true` khi bất kỳ vai trò nào được phép. Gọi là "ALLOW wins": không có cơ chế DENY theo vai trò (chỉ per-user grant mới DENY được).
+
+---
+
+## 4. `assertCan()` — sử dụng trong Server Action
+
+```ts
+export function assertCan(
+  roleOrRoles: CanUser | Role | Role[] | string | undefined | null,
+  action: Action,
+): void {
+  if (!can(roleOrRoles, action)) {
+    throw new Error(`Forbidden: không có quyền ${action}`);
+  }
+}
+```
+
+**Bắt buộc** dùng `assertCan` ngay đầu mọi Server Action — layout gate (`auth() + redirect`) là chưa đủ:
+
+```ts
+'use server'
+import { auth } from '@/lib/auth'
+import { assertCan } from '@/lib/auth/permissions'
+
+export async function createLeadAction(input: unknown) {
+  const session = await auth()
+  if (!session?.user) return { ok: false, error: 'Chưa đăng nhập' }
+  try { assertCan(session.user, 'leads:create') }
+  catch { return { ok: false, error: 'Không có quyền' } }
+  // ...
+}
+```
+
+`assertCan` throw `Error("Forbidden: không có quyền <action>")` — catch trong Server Action để trả `{ ok: false }`, không để lọt lên client.
+
+---
+
+## 5. Field-level visibility — `getEmployeeFieldVisibility()`
+
+Kiểm soát **4 nhóm trường** của hồ sơ nhân viên (`Employee`). Enforce cả ở tầng query (không chỉ UI — trường lương/CCCD không được select nếu không có quyền).
+
+### Bảng quyền theo nhóm trường
+
+| Nhóm trường | Trường bao gồm | Ai thấy |
+|---|---|---|
+| `basic` | `name`, `jobTitle`, `department`, `avatar`, `bio`, `joinedAt` | **Tất cả staff** (mọi Role ≠ PARENT) |
+| `contact` | `phone`, `email` | `SUPER_ADMIN`, `CENTER_MANAGER`, `HR` |
+| `salary` | `salaryRank`, `salaryLevel`, `bhxhBase` | `SUPER_ADMIN`, `HR`, `ACCOUNTANT` |
+| `personal` | `dateOfBirth`, `gender`, `contractType`, `managerId`, `nationalId` | `SUPER_ADMIN`, `HR` |
+
+### Trích code (`lib/auth/permissions.ts`)
+
+```ts
+export function getEmployeeFieldVisibility(
+  roleOrRoles: Role | string | (Role | string)[] | null | undefined,
+): {
+  basic: boolean;    // name, jobTitle, department, avatar, bio, joinedAt
+  contact: boolean;  // phone, email
+  salary: boolean;   // salaryRank, salaryLevel, bhxhBase
+  personal: boolean; // dateOfBirth, gender, contractType, managerId, nationalId
+} {
+  const roles = (Array.isArray(roleOrRoles) ? roleOrRoles : [roleOrRoles])
+    .filter(Boolean) as Role[];
+  if (roles.length === 0) {
+    return { basic: false, contact: false, salary: false, personal: false };
+  }
+  const any = (allowed: Role[]) => roles.some((r) => allowed.includes(r));
+  return {
+    basic: true,
+    contact: any(["SUPER_ADMIN", "CENTER_MANAGER", "HR"]),
+    salary: any(["SUPER_ADMIN", "HR", "ACCOUNTANT"]),
+    personal: any(["SUPER_ADMIN", "HR"]),
+  };
+}
+```
+
+Hàm hỗ trợ multi-role — truyền mảng `["TEACHER", "MARKETING"]` sẽ tính union. Dùng trong cả form UI lẫn server query để tránh lộ PII.
+
+---
+
+## 6. Per-user grant (`UserPermissionGrant`)
+
+Sprint 5.3 thêm lớp ghi đè per-user — cho phép cấp hoặc thu hồi quyền với 1 tài khoản cụ thể mà không thay đổi vai trò.
+
+### Schema (`prisma/schema.prisma`)
+
+```prisma
+model UserPermissionGrant {
+  id        String    @id @default(cuid())
+  userId    String
+  action    String    // e.g. "leads:edit", phải match Action trong permissions.ts
+  grant     GrantType // ALLOW | DENY
+  reason    String?   @db.Text
+  grantedBy String
+  createdAt DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @db.Timestamptz(6)
+
+  user    User @relation("UserPermissionGrants",  fields: [userId],    references: [id], onDelete: Cascade)
+  grantor User @relation("UserPermissionGrantor", fields: [grantedBy], references: [id])
+
+  @@unique([userId, action])
+  @@index([userId])
+  @@index([grantedBy])
+}
+
+enum GrantType {
+  ALLOW
+  DENY
+}
+```
+
+### Lưu ý vận hành
+
+- Ràng buộc `@@unique([userId, action])` — mỗi user chỉ có 1 grant cho 1 action. Cập nhật = upsert.
+- `grantedBy` bắt buộc — truy vết ai cấp quyền.
+- `reason` khuyến nghị điền để audit rõ ràng.
+- `action` phải nằm trong `ACTION_REGISTRY` (`isValidAction()` từ `lib/auth/action-registry.ts`) — validator từ chối action ngoài registry (AC5).
+- **SUPER_ADMIN không thể bị DENY** — bước 2a trong `can()` kiểm tra trước khi xét grants.
+- Grants load vào `session.user.grants[]` tại thời điểm login; thay đổi grant yêu cầu user login lại (hoặc force session invalidate).
+
+---
+
+## 7. Helpers bổ sung
+
+| Hàm | Mô tả |
+|---|---|
+| `getEffectiveRoles(user)` | Trả `roles[]` nếu không rỗng, fallback `[role]` — nguồn đúng để tính union |
+| `hasRole(user, r)` | User có giữ vai trò `r` không (xét union) |
+| `hasAnyRole(user, allowed)` | User có giữ bất kỳ vai trò nào trong `allowed` không |
+| `hasStaffRole(user)` | User có ≥1 vai trò ≠ PARENT không |
+| `isParentOnly(user)` | User CHỈ có vai trò PARENT (không kèm staff) |
+| `canViewParentContact(user)` | Được xem SĐT/email phụ huynh (PII) — chỉ `SUPER_ADMIN`, `CENTER_MANAGER`, `ACCOUNTANT`, `SALES_CSM` |
+| `isSuperAdmin(role)` | Shortcut kiểm tra SUPER_ADMIN |
+| `isRole(role, ...allowed)` | Kiểm tra role đơn thuần (không xét roles[]) |
+| `ALL_ACTIONS` | `Object.keys(PERMISSIONS)` — danh sách 143 action, single source of truth |
+
+---
+
+## Liên kết
+
+- [RBAC v2 — phân quyền động (shadow)](/auth/rbac-v2/) — bản nâng cấp đang chạy song song; sẽ thay thế v1 khi A0-03 flip
+- [Login & routing theo host](/auth/login-routing/) — cách session được tạo và vai trò gắn vào JWT
+- [Cấu hình hệ thống](/admin/he-thong-cau-hinh/) — giao diện gán per-user grant trong Admin
