@@ -9,13 +9,17 @@ interface Props {
   height?: number;
 }
 const { view, height = 480 } = Astro.props;
+// script is:inline KHÔNG được Astro tự thêm base → phải tự ghép BASE_URL,
+// nếu để "/likec4-views.js" sẽ 404 khi deploy trong subpath → c4-view trống.
+// Chuẩn hoá đúng 1 dấu "/" (BASE_URL có thể có hoặc không có slash cuối).
+const c4Script = `${import.meta.env.BASE_URL.replace(/\/$/, "")}/likec4-views.js`;
 ---
 
 <div class="c4-embed" style={`height:${height}px`}>
   <c4-view view-id={view}></c4-view>
 </div>
 
-<script is:inline type="module" src="/likec4-views.js"></script>
+<script is:inline type="module" src={c4Script}></script>
 
 <style>
   .c4-embed {
