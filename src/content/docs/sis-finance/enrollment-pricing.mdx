@@ -237,6 +237,10 @@ model CourseDiscount {
 
 Ưu đãi áp toàn hệ thống theo `courseId` (không phân biệt center — QĐ-9). Một khóa có thể có nhiều `CourseDiscount` cùng loại; caller chọn discount phù hợp trước khi truyền vào `computeEnrollmentPrice`.
 
+:::caution[C6 — Convert KHÔNG còn áp ưu đãi (FixLMS)]
+Luồng **Convert v2** đã **bỏ hẳn field "Ưu đãi"/`discountId`**: `submitConvertV2` gọi `convertLeadV2` với `discount: null` cho mọi học viên → enrollment lưu `finalPrice = listPrice`, `discountAmount = 0`, `discountType = null`. `CourseDiscount` giờ **chỉ dùng ở đơn thủ công** (`/admin/orders/new`) và các nơi tính giá khác, không còn ở màn chốt lead. Xem [Convert Lead → Enrollment](/crm/convert/).
+:::
+
 ### Giá gói — `CoursePackage`
 
 `lib/courses/pricing.ts` cung cấp 3 field giá trên `CoursePackage`:

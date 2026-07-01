@@ -5,7 +5,11 @@ sidebar:
   order: 6
 ---
 
-> Subsystem SCORM triển khai theo R7-11 (ingest) + R7-12 (player/runtime). Mọi mô tả lấy từ `lib/scorm/`, `lib/events/handlers/scorm-ingest.ts`, `app/api/scorm/`, `app/(admin)/admin/scorm/play/[id]/page.tsx`, và `components/admin/scorm-player.tsx`.
+> Subsystem SCORM triển khai theo R7-11 (ingest) + R7-12 (player/runtime), mở rộng ở **FixLMS**: mỗi buổi có 1 **giáo án/học liệu** dạng **gói SCORM** hoặc **1 file PDF (slide)**, chung 1 khung trình chiếu. Mọi mô tả lấy từ `lib/scorm/`, `lib/events/handlers/scorm-ingest.ts`, `app/api/scorm/`, `app/(admin)/admin/scorm/play/[id]/page.tsx`, và `components/admin/{scorm-player,pdf-slide-player,slide-stage,scorm-api}.tsx`.
+
+:::caution[Bản chất: SCORM = theo dõi GV giảng, KHÔNG nối học bạ HV]
+`ScormAttempt` ghi nhận **GV/staff hoàn thành GIẢNG** một gói học liệu (delivery tracking). `learner = session.user.id` của **giáo viên**, KHÔNG phải `studentId`. Học viên **không** xem SCORM. Hệ thống **KHÔNG** ghi điểm/tiến độ HV từ SCORM và **KHÔNG** nối vào học bạ. `scoreRaw` chỉ là self-check của GV.
+:::
 
 ## 1. Vị trí code
 
@@ -13,23 +17,36 @@ sidebar:
 |---|---|
 | Guard/validate zip (pure) | `lib/scorm/ingest.ts` |
 | Parser imsmanifest.xml (pure) | `lib/scorm/manifest.ts` |
-| Launch ticket HMAC | `lib/scorm/ticket.ts` |
+| Launch ticket HMAC (asset resolver) | `lib/scorm/ticket.ts` |
 | Kiểm soát truy cập (pure) | `lib/scorm/access.ts` |
+| Publish + safe-swap giáo án buổi (SCORM & PDF) | `lib/scorm/publish.ts` |
 | Pipeline giải nén (DomainEvent handler) | `lib/events/handlers/scorm-ingest.ts` |
-| API runtime ghi điểm/hoàn thành | `app/api/scorm/runtime/route.ts` |
-| API asset resolver (presigned R2) | `app/api/scorm/asset/[...path]/route.ts` |
+| API runtime ghi tiến độ giảng của GV | `app/api/scorm/runtime/route.ts` |
+| API asset resolver (PROXY byte từ R2) | `app/api/scorm/asset/[...path]/route.ts` |
 | Trang mở player (Server Component) | `app/(admin)/admin/scorm/play/[id]/page.tsx` |
-| Player client (iframe + watermark + runtime API) | `components/admin/scorm-player.tsx` |
+| Player SCORM (iframe + runtime API) | `components/admin/scorm-player.tsx` |
+| Player PDF slide (pdf.js) | `components/admin/pdf-slide-player.tsx` |
+| Khung trình chiếu chung (watermark/blur/full) | `components/admin/slide-stage.tsx` |
+| SCORM 1.2 API adapter (in-memory cmi + POST) | `components/admin/scorm-api.ts` |
 | Feature flag | `lib/flags.ts` → `isScormEnabled()` |
-| Schema Prisma | `ScormPackage`, `ScormAttempt`, `ScormAccessLog`, `ScormVersion`, `ScormPackageStatus` |
+| Schema Prisma | `ScormPackage`, `ScormAttempt`, `ScormAccessLog`, `ScormVersion`, `ScormPackageStatus`, `ScormCompletion`, `LessonMaterialKind` |
 
 ---
 
 ## 2. Kiến trúc tổng quan
 
+Mỗi buổi (`Lesson`) có tối đa **1 giáo án đang dùng** (`isActiveForLesson`). Giáo án có 2 loại (`LessonMaterialKind`):
+
+- **SCORM** — gói `.zip` → ingest (giải nén + đọc manifest) → publish.
+- **PDF** — 1 file PDF → **publish tức thì** (không ingest), render bằng pdf.js.
+
+Cả hai hiển thị chung khung `SlideStage`; asset đều đi qua cùng 1 resolver (proxy byte từ R2).
+
 ```mermaid
 flowchart TD
-    A["Admin upload .zip\n(presigned R2 PUT)"] --> B["ScormPackage\nstatus: UPLOADING"]
+    A["Admin upload\n(.zip SCORM | .pdf slide)"] --> K0{kind?}
+    K0 -->|PDF| KP["publishAndSwapLessonMaterial()\nPUBLISHED ngay (không ingest)"]
+    K0 -->|SCORM| B["ScormPackage\nstatus: UPLOADING"]
     B --> C["DomainEvent\nscorm.uploaded"]
     C --> D["onScormUploaded()\nlib/events/handlers/scorm-ingest.ts"]
     D --> E["validateZipEntries()\n(traversal / ext / size)"]
@@ -37,14 +54,14 @@ flowchart TD
     E -->|OK| G["parseManifest()\nimsmanifest.xml"]
     G -->|Lỗi manifest| F
     G -->|OK version + launchUrl| H["PutObject từng entry lên R2\nentryCursor flush mỗi 25 tệp"]
-    H --> I["status: TESTING\nscormVersion, launchUrl, fileCount, sizeBytes"]
-    I --> J["Đào tạo xem thử\n→ Publish"]
-    J --> K["status: PUBLISHED"]
+    H --> I["status: TESTING\nĐào tạo xem thử"]
+    I --> KP
+    KP --> K["status: PUBLISHED\nisActiveForLesson=true (safe-swap)"]
     K --> L["GV mở\n/admin/scorm/play/[id]?sessionId=..."]
     L --> M["Server: canOpenScorm()\nsignScormTicket TTL 10p\nghi ScormAccessLog"]
-    M --> N["ScormPlayer (client)\niframe src=/api/scorm/asset/...?t=ticket"]
-    N --> O["window.API (1.2)\nwindow.API_1484_11 (2004)"]
-    O -->|LMSCommit / Terminate / pagehide| P["POST /api/scorm/runtime\nupsert ScormAttempt"]
+    M --> N["SlideStage (client)\niframe/canvas src=/api/scorm/asset/...?t=ticket"]
+    N -->|SCORM| O["window.API (1.2)\nwindow.API_1484_11 (2004 stub)"]
+    O -->|LMSCommit / LMSFinish / pagehide| P["POST /api/scorm/runtime\nupsert ScormAttempt (theo GV)"]
 ```
 
 ---
@@ -67,6 +84,8 @@ scorm.uploaded { packageId }
       7. PutObject từng entry (skip i < entryCursor; flush mỗi 25)
       8. update TESTING + scormVersion + launchUrl + fileCount + sizeBytes
 ```
+
+> PDF không đi qua pipeline này: file PDF chỉ cần upload lên R2 rồi gọi thẳng `publishAndSwapLessonMaterial` (mục 10) với `launchUrl = "source.pdf"`.
 
 ### 3.2 `validateZipEntries()` — `lib/scorm/ingest.ts`
 
@@ -161,7 +180,9 @@ Namespace prefix tuỳ ý (`<imsmd:schemaversion>`) được xử lý qua regex 
 
 ### 5.1 Cơ chế
 
-Ticket thay thế session cookie cho asset resolver và runtime API. Lý do: iframe content gọi API mà không mang cookie trình duyệt chính — dùng token ngắn hạn tránh truy vấn DB mỗi request.
+:::note[Ticket chỉ dùng cho asset resolver]
+Vé xác thực **request tài nguyên** của iframe/canvas (asset con gọi API mà không mang cookie session chính). Route **runtime** (`/api/scorm/runtime`) **KHÔNG** dùng vé — nó xác thực bằng `auth()` + `canOpenScorm()` (mục 6.4).
+:::
 
 ```
 ticket = base64url(JSON(payload)) + "." + HMAC-SHA256("scorm:" + body, NEXTAUTH_SECRET)
@@ -219,11 +240,11 @@ export function verifyScormTicket(
 - **`timingSafeEqual`** (`node:crypto`) — ngăn timing attack.
 - **TTL 600s (10 phút)** — đủ cho 1 buổi học mở, hết hạn tự loại vé cũ.
 - **Không có JWT dependency** — dùng `node:crypto` thuần (cùng pattern `lib/attendance/qr-token.ts`).
-- Asset resolver (`/api/scorm/asset/`) còn kiểm tra thêm `session.user.id === v.payload.userId` — chặn chia sẻ link.
+- Asset resolver (`/api/scorm/asset/`) còn kiểm tra thêm `session.user.id === v.payload.userId` — chặn chia sẻ link + PARENT/HV.
 
 ---
 
-## 6. Runtime API bridge
+## 6. Runtime API bridge — theo dõi GV giảng
 
 ### 6.1 Kiến trúc sequence
 
@@ -235,119 +256,139 @@ sequenceDiagram
     participant Runtime as POST /api/scorm/runtime
     participant DB as ScormAttempt (DB)
 
-    Page->>Player: launchTicket + launchUrl
+    Page->>Player: launchTicket + launchUrl + seed (resume)
     Player->>IFrame: src=/api/scorm/asset/...?t=ticket
-    IFrame->>Player: LMSInitialize("") / Initialize("")
-    Note over Player: window.API (1.2) / window.API_1484_11 (2004) mount
-    IFrame->>Player: LMSSetValue("cmi.core.score.raw", "85")
-    IFrame->>Player: LMSCommit("") / Commit("")
-    Player->>Runtime: POST {ticket, scoreRaw, lessonStatus, rawCmi, ...}
-    Runtime->>DB: upsert ScormAttempt (packageId+userId unique)
+    IFrame->>Player: LMSInitialize("")
+    Note over Player: window.API (1.2) mount · window.API_1484_11 = stub no-op
+    IFrame->>Player: LMSSetValue("cmi.core.lesson_status", "completed")
+    IFrame->>Player: LMSCommit("") / LMSFinish("")
+    Player->>Runtime: POST {packageId, classSessionId?, cmi, sessionStart?, finished?}
+    Runtime->>Runtime: auth() + canOpenScorm() (KHÔNG dùng vé)
+    Runtime->>DB: upsert ScormAttempt theo (packageId,userId,classSessionId)
     DB-->>Runtime: ok
     Runtime-->>Player: {ok: true}
-    Note over Player: pagehide → commit() tự động
+    Note over Player: pagehide/beforeunload → flush cuối (keepalive)
 ```
 
-### 6.2 `window.API` (SCORM 1.2) và `window.API_1484_11` (SCORM 2004)
+### 6.2 `window.API` (SCORM 1.2) — `components/admin/scorm-api.ts`
 
-`ScormPlayer` mount cả hai object trên `window` trong `useEffect`:
+`ScormPlayer` gọi `mountScorm12Api()` để set `window.API` **trước khi** iframe content chạy `LMSInitialize`. Adapter giữ model `cmi` in-memory (flat map), **seed** từ `ScormAttempt` sẵn có (resume), POST tới runtime trên `LMSCommit` (debounce 2s) / `LMSFinish` (flush ngay) / `pagehide`.
 
 ```ts
-const api12 = {
-  LMSInitialize: () => "true",
-  LMSFinish:    () => (commit(), "true"),
-  LMSGetValue:  get,
-  LMSSetValue:  set,
-  LMSCommit:    () => (commit(), "true"),
-  LMSGetLastError:   () => "0",
-  LMSGetErrorString: () => "",
+const api = {
+  LMSInitialize: () => { initialized = true; mountSec = nowSec(); return "true"; },
+  LMSFinish:    () => { cmi["cmi.core.session_time"] = ...; flushNow(true); return "true"; },
+  LMSGetValue:  (key) => cmi[key] ?? "",
+  LMSSetValue:  (key, value) => { cmi[key] = String(value ?? ""); return "true"; },
+  LMSCommit:    () => { scheduleCommit(); return "true"; }, // debounce 2s
+  LMSGetLastError:   () => lastError,
+  LMSGetErrorString: (code) => ...,
   LMSGetDiagnostic:  () => "",
 };
-const api2004 = {
-  Initialize:  () => "true",
-  Terminate:   () => (commit(), "true"),
-  GetValue:    get,
-  SetValue:    set,
-  Commit:      () => (commit(), "true"),
-  GetLastError:   () => "0",
-  GetErrorString: () => "",
-  GetDiagnostic:  () => "",
-};
-window.API        = api12;
-window.API_1484_11 = api2004;
 ```
 
-`commit()` được gọi tại: `LMSCommit` / `LMSFinish` (1.2) · `Commit` / `Terminate` (2004) · `pagehide` event.
+**SCORM 2004 (`window.API_1484_11`) chỉ là stub no-op** — tracking hiện chỉ làm cho SCORM 1.2. Gói 2004 vẫn chạy được (fail-open) nhưng không ghi tiến độ.
 
-### 6.3 Payload `commit()` → `/api/scorm/runtime`
+### 6.3 Payload `post()` → `/api/scorm/runtime`
 
 ```ts
 const payload = {
-  ticket: launchTicket,
-  scoreRaw:     numOf("cmi.core.score.raw", "cmi.score.raw"),
-  scoreMax:     numOf("cmi.core.score.max", "cmi.score.max"),
-  lessonStatus: cmi["cmi.core.lesson_status"] ?? cmi["cmi.success_status"] ?? null,
-  completion:   cmi["cmi.completion_status"] ?? null,
-  suspendData:  cmi["cmi.suspend_data"] ?? null,
-  rawCmi:       cmi,
+  packageId,
+  classSessionId,           // buổi GV mở (nullable)
+  sessionStart,             // true ở lần POST đầu của phiên → +1 sessionCount
+  finished: isFinish,       // true khi LMSFinish
+  cmi: {
+    lesson_status:   cmi["cmi.core.lesson_status"],
+    lesson_location: cmi["cmi.core.lesson_location"],
+    suspend_data:    cmi["cmi.suspend_data"],
+    score_raw:       cmi["cmi.core.score.raw"],
+    session_time:    fmtTimespan(delta),   // "HH:MM:SS" — delta từ lần POST trước
+  },
 };
 ```
 
-`numOf()` đọc theo thứ tự ưu tiên SCORM 1.2 → 2004 — tự động tương thích hai phiên bản.
+> Không còn `ticket` / `scoreMax` / `rawCmi` trong payload. Server nhận `packageId` trực tiếp và tự xác quyền.
 
 ### 6.4 Server `POST /api/scorm/runtime`
 
 ```ts
 export async function POST(req: NextRequest) {
-  const v = verifyScormTicket(body.ticket ?? "");
-  if (!v.ok) return NextResponse.json({ ok: false, error: "INVALID_TICKET" }, { status: 401 });
-  const { packageId, userId, sessionId } = v.payload;
+  if (!isScormEnabled()) return NextResponse.json({ ok: false }, { status: 404 });
 
-  // Upsert (unique: packageId + userId) — gọi nhiều lần idempotent
-  const existing = await db.scormAttempt.findUnique({
-    where: { packageId_userId: { packageId, userId } },
+  const session = await auth();                     // ← xác thực bằng session, KHÔNG vé
+  if (!session?.user) return NextResponse.json({ ok: false }, { status: 401 });
+
+  const { packageId, classSessionId, cmi, sessionStart } = parse(body);
+  const userId = session.user.id;
+  const actor = await resolveActor(userId);
+
+  // Quyền: GV phân công buổi ∪ training:manage (tái dùng canOpenScorm — không HV).
+  if (!canOpenScorm(actor, classSession)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
+
+  const completion = mapStatus(cmi.lesson_status);  // → enum ScormCompletion
+  const addSec     = parseSessionTime(cmi.session_time); // cap 12h
+
+  // UPSERT thủ công (classSessionId NULL-distinct → không dùng được @@unique compound).
+  const existing = await db.scormAttempt.findFirst({
+    where: { packageId, userId, classSessionId },
   });
   if (existing) {
-    await db.scormAttempt.update({ where: { id: existing.id }, data });
+    await db.scormAttempt.update({ where: { id: existing.id }, data: {
+      completion, totalTimeSec: { increment: addSec },
+      ...(sessionStart ? { sessionCount: { increment: 1 } } : {}),
+      lastAccessedAt: new Date(), /* + scoreRaw/lessonLocation/suspendData nếu có */
+    }});
   } else {
-    await db.scormAttempt.create({ data: { packageId, userId, ...data } });
+    await db.scormAttempt.create({ data: { packageId, userId, classSessionId, completion,
+      totalTimeSec: addSec, sessionCount: 1, lastAccessedAt: new Date(), ... } });
   }
   return NextResponse.json({ ok: true });
 }
 ```
 
-**Fail-open:** mọi lỗi mạng / DB trong `commit()` bị bắt và bỏ qua — không chặn việc học.
+`mapStatus` map `cmi.core.lesson_status` (SCORM 1.2) → `ScormCompletion`: `passed→PASSED`, `completed→COMPLETED`, `failed→FAILED`, `browsed→BROWSED`, `incomplete→INCOMPLETE`, còn lại `NOT_ATTEMPTED`.
+
+**Fail-open phía client:** mọi lỗi mạng / DB trong `post()` bị bắt và bỏ qua — không chặn việc dạy học.
 
 ### 6.5 `ScormAttempt` — schema
 
 | Field | Kiểu | Ghi chú |
 |---|---|---|
 | `packageId` | String | FK → ScormPackage |
-| `userId` | String | FK → User |
-| `classSessionId` | String? | Buổi học GV mở (truy vết) |
-| `scoreRaw` | Int? | `cmi.core.score.raw` (làm tròn) |
-| `scoreMax` | Int? | `cmi.core.score.max` |
-| `lessonStatus` | String? | `passed/completed/failed/incomplete/browsed` |
-| `completion` | String? | SCORM 2004 `completion_status` |
-| `suspendData` | String? | Tối đa 64 000 ký tự (`@db.Text`) |
-| `rawCmi` | Json? | Toàn bộ CMI buffer gốc |
+| `userId` | String | **GV/staff** (người giảng) — KHÔNG phải studentId |
+| `classSessionId` | String? | Buổi GV mở (nullable; null = xem ngoài buổi) |
+| `completion` | `ScormCompletion` | enum: `NOT_ATTEMPTED · INCOMPLETE · COMPLETED · PASSED · FAILED · BROWSED` |
+| `scoreRaw` | Float? | `cmi.core.score.raw` (self-check GV, **không phải điểm HV**) |
+| `lessonLocation` | String? (`@db.Text`) | bookmark `cmi.core.lesson_location` |
+| `suspendData` | String? (`@db.Text`) | resume `cmi.suspend_data` |
+| `totalTimeSec` | Int (default 0) | tổng thời gian tích lũy (giây, cộng dồn) |
+| `sessionCount` | Int (default 0) | số lần mở |
+| `lastAccessedAt` | DateTime | lần mở gần nhất |
 
-Unique constraint: `(packageId, userId)` — 1 attempt/user/gói, upsert ghi đè.
+**Không có** `scoreMax` / `lessonStatus` / `rawCmi`. **Không có `@@unique`** cho `(packageId, userId, classSessionId)` vì `classSessionId` nullable → NULL-distinct trong Postgres; vì vậy dùng `findFirst` + `update`/`create` thay cho `upsert`.
 
 ---
 
 ## 7. Asset resolver — `GET /api/scorm/asset/[...path]`
 
-Mỗi request tài nguyên của iframe đi qua đây. Bốn lớp bảo vệ:
+:::caution[Riêng tư — PROXY byte, KHÔNG presigned 302]
+Tài liệu bài giảng là tài liệu **nội bộ công ty**, không public ra ngoài. Route **KHÔNG** redirect sang URL public; thay vào đó **proxy luồng byte từ R2** qua chính app (cùng origin, có đăng nhập). Không còn "presigned URL 600s → 302 redirect".
+:::
+
+Mỗi request tài nguyên của iframe/canvas đi qua đây. Các lớp bảo vệ:
 
 | Lớp | Check |
 |---|---|
 | Feature flag | `isScormEnabled()` → 404 nếu OFF |
 | Chữ ký vé | `verifyScormTicket(t)` → 403 nếu sai/hết hạn |
-| Khớp user | `session.user.id === v.payload.userId` → 403 (chặn chia sẻ link, chặn PARENT/HV) |
+| Khớp user | `session.user.id === v.payload.userId` → 403 (chặn chia sẻ link + PARENT/HV) |
 | Path traversal | `isUnsafeSegments(path)` → 403 |
 
-Sau khi pass: key R2 = `storagePrefix` (lấy theo `packageId` trong vé, KHÔNG theo URL) + `path.join("/")` → ký presigned URL 600s → `302 redirect`.
+**Nguồn vé:** query `?t` ở **hop đầu** (`index.html` / `source.pdf`) HOẶC **cookie `scorm_at`** cho asset con (relative — đã mất query). Hop đầu (có `?t`) sẽ **set cookie `scorm_at`** (httpOnly, `path=/api/scorm/asset`, maxAge 600s) để asset con xác thực tiếp — same-origin nên asset con SCORM resolve đúng và `window.API` hoạt động.
+
+**Sau khi pass:** key R2 = `storagePrefix` (lấy theo `packageId` **trong vé**, KHÔNG theo URL) + `path.join("/")` → `GetObject` từ R2 → `transformToByteArray()` → trả `NextResponse` với `Content-Type` gốc và `Cache-Control: private, max-age=3600`.
 
 **Chống IDOR:** key R2 bắt buộc đi qua `packageId` từ vé — không thể thay path URL để truy cập gói khác.
 
@@ -369,7 +410,7 @@ Hai điều kiện OR:
 - **`isAssignedTeacher`**: `actor.userId` khớp `classSession.actualTeacherId` (GV thực dạy buổi) HOẶC `class.teacherId` (GV chính) HOẶC `class.assistantId` (GV hỗ trợ).
 - **`canManageTraining`**: `actor.isSuperAdmin` HOẶC có permission `"training:manage"` (đọc qua `getEffectivePermissions`).
 
-Hàm **pure** — caller (`ScormPlayPage`) resolve `Actor` + `ClassSession` từ DB trước, truyền vào.
+Hàm **pure** — caller (`ScormPlayPage`) resolve `Actor` + `ClassSession` từ DB trước, truyền vào. Ngoài ra, `ScormPlayPage` còn cho phép GV **được phân công một lớp dùng buổi này** mở slide mọi buổi lớp mình (match `curriculumId`/`courseId`) dù không mở qua `ClassSession` cụ thể.
 
 **Phân quyền xem thử/publish:**
 - GV chỉ mở gói `PUBLISHED`.
@@ -383,39 +424,47 @@ export function isScormEnabled(): boolean {
 }
 ```
 
-Env var `SCORM_ENABLED=true` bật toàn bộ route admin/scorm + API asset. Tắt → ẩn hoàn toàn, không ảnh hưởng hệ khác.
+Env var `SCORM_ENABLED=true` bật toàn bộ route admin/scorm + API asset/runtime. Tắt → ẩn hoàn toàn, không ảnh hưởng hệ khác.
 
 ---
 
-## 9. Bảo vệ chống quay lén (`ScormPlayer`)
+## 9. Khung trình chiếu & chống quay lén (`SlideStage`)
 
-Các cơ chế **fail-open** (lỗi JS không được chặn việc dạy học):
+Cả SCORM (iframe) và PDF (canvas pdf.js) render **trong chung `SlideStage`** — nên cơ chế bảo vệ đồng nhất. Các cơ chế **fail-open** (lỗi JS không được chặn việc dạy):
 
 | Cơ chế | Mô tả |
 |---|---|
-| **Blur overlay** | Ẩn iframe khi `document.hidden` / mất focus / nhấn `PrintScreen` (1.5s) |
-| **Watermark canvas** | Hiển thị `employeeCode · name · HH:mm:ss` trên overlay; đổi vị trí ngẫu nhiên 15–30s |
-| **MutationObserver** | Khôi phục `display/opacity/visibility` của watermark nếu bị sửa qua DevTools |
+| **Blur overlay** | Ẩn nội dung khi **rời thật** (đổi tab / thu nhỏ / sang app khác); bỏ qua khi focus vào iframe hoặc lúc bật/tắt toàn màn hình (guard 700ms) |
+| **Watermark lặp kín** | Phủ `mã NV · tên · giờ` chéo (18 nhãn) khắp nội dung; đổi mỗi giây — gỡ hết lớp watermark = phá luôn nội dung |
+| **Chặn phím** | Chặn chuột phải + `Ctrl/Cmd+P/S`; `PrintScreen` → ghi đè clipboard + blur 800ms |
 | **iframe sandbox** | `allow-scripts allow-same-origin allow-forms allow-popups` — **không** `allow-downloads` |
 | **referrerPolicy** | `no-referrer` — không leak URL |
+| **Toàn màn hình** | Nút full/thoát full ngay trên thanh tiêu đề |
+
+> Web **không thể** chặn chụp màn hình cấp OS (`Win+Shift+S`) — watermark truy vết là biện pháp răn đe chính.
 
 ---
 
-## 10. `ScormPackageStatus` — vòng đời gói
+## 10. Vòng đời gói (`ScormPackageStatus`) + safe-swap publish
 
 ```mermaid
 stateDiagram-v2
-    [*] --> UPLOADING: Admin tạo + upload zip (presigned PUT)
-    UPLOADING --> PROCESSING: DomainEvent scorm.uploaded → job bắt đầu
+    [*] --> UPLOADING: Admin tạo + upload (.zip | .pdf) (presigned PUT)
+    UPLOADING --> PROCESSING: (SCORM) DomainEvent scorm.uploaded → job bắt đầu
     PROCESSING --> FAILED: Lỗi nội dung (zip hỏng / validate / manifest)
     FAILED --> PROCESSING: Resume (dispatcher retry)
-    PROCESSING --> TESTING: Giải nén xong — Đào tạo xem thử
+    PROCESSING --> TESTING: (SCORM) Giải nén xong — Đào tạo xem thử
+    UPLOADING --> PUBLISHED: (PDF) publish tức thì (không ingest)
     TESTING --> PUBLISHED: Đào tạo publish
-    PUBLISHED --> ARCHIVED: Bản cũ (không xóa vật lý trong R7)
+    PUBLISHED --> ARCHIVED: bản cũ (không xóa vật lý trong R7)
 ```
+
+**Safe-swap (`publishAndSwapLessonMaterial` — `lib/scorm/publish.ts`):** dùng chung cho SCORM (sau giải nén) và PDF (ngay sau upload). Đặt gói thành `PUBLISHED` + `isActiveForLesson=true`, đồng thời **xoá các bản cũ** của cùng `lessonId` (không phải bản đang xử lý `UPLOADING`/`PROCESSING`) — cả DB (cascade `ScormAttempt`/`ScormAccessLog`) lẫn asset R2 (best-effort). Đảm bảo **1 giáo án active/buổi**: bản cũ bị xoá **trước** khi bật active (cùng transaction) → partial-unique an toàn.
+
+`ScormPackage` gắn cứng `lessonId` (1 giáo án đang dùng/buổi) + `version` (tăng theo buổi) + `kind` (SCORM|PDF) + `isActiveForLesson`.
 
 ---
 
 ## Xem thêm
 
-- [LMS / Học liệu — tổng quan module](/admin/lms-hoc-lieu/) — action surface, Curriculum/Lesson/SCORM upload flow.
+- [LMS / Học liệu — tổng quan module](/admin/lms-hoc-lieu/) — action surface, Curriculum/Lesson/SCORM+PDF upload flow.

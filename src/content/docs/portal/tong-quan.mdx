@@ -32,7 +32,8 @@ Học sinh **không có tài khoản riêng**. Phụ huynh (role `PARENT`) đăn
 
 - **Cách ly bằng `parentUserId`, không phải center-scope**: PARENT không có `UserOrgRole`, nên ownership dựa trên `Student.parentUserId`. Cookie `portal_active_site` ký HMAC-SHA256, verify `timingSafeEqual`.
 - **Chống IDOR 4 lớp**: studentId chỉ từ cookie đã verify · mọi query AND `parentUserId` · double-check thuộc `children[]` · layout đẩy staff về `/dashboard`.
-- **Chỉ đọc dữ liệu đã "chốt"**: học bạ chỉ hiện `PUBLISHED` (đọc `publishedSnapshot`, không tính lại); biên lai chỉ hiện khi `Payment.accountantStatus = CONFIRMED`; công nợ = `Order` `PENDING_PAYMENT` (không có cổng thanh toán online).
+- **Chỉ đọc dữ liệu đã "chốt"**: học bạ chỉ hiện `PUBLISHED` (đọc `publishedSnapshot`, không tính lại); biên lai chỉ hiện khi `Payment.accountantStatus = CONFIRMED`; công nợ tính từ **sổ Payment hợp nhất** (Σ `Enrollment.finalPrice` − Σ `Payment` `accountantStatus=CONFIRMED`), **không** đọc `Order` cũ; không có cổng thanh toán online.
+- **Portal V2 (merge SataUI)** — shell + dashboard phụ huynh mới, đứng sau flag `PORTAL_V2_ENABLED` (mặc định **OFF**), chạy **song song** portal hiện tại. Khi bật: layout đổi sang `PortalV2Shell`, trang chủ đổi sang `ParentDashboardV2` (đọc `getParentChildrenOverview` — dữ liệu thật theo từng con). Cùng cơ chế ownership `parentUserId`; sẽ gỡ portal cũ sau khi v2 ổn (2-phase).
 - **Bài thi chấm tự động trong transaction**: 5 guard (PUBLISHED, có câu hỏi, ownership, cửa sổ giờ, số lượt); trắc nghiệm → `GRADED`, tự luận → `SUBMITTED`.
 - **Quyền riêng tư media**: `StudentConsent` default-deny; thu hồi có hiệu lực ngay (kiểm realtime); object key không nhúng tên HS.
 

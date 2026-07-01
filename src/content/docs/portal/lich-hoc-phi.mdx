@@ -187,62 +187,59 @@ Quy tắc tính (hàm thuần `computeAttendanceSummary`):
 
 Auth gate: `session.user.role !== "PARENT"` → `redirect("/login")` (thêm trên layout). Không dùng `requireActiveStudent` vì học phí hiển thị theo **parent** (tất cả con), không theo 1 con đang chọn.
 
-### 2.2 `getParentOrders` — danh sách đơn hàng
+### 2.2 `getParentBilling` — sổ Payment hợp nhất (R7-04)
+
+:::caution[Nguồn sự thật là Payment 2 tầng, KHÔNG còn đọc Order cũ]
+Trang `/portal/hoc-phi` **không** đọc `Order` nữa. Học phí mỗi ghi danh = `Enrollment.finalPrice` (snapshot chốt tại convert R7-05) trừ Σ `Payment` đã được **kế toán xác nhận** (`accountantStatus = "CONFIRMED"`). Hàm `getParentOrders` vẫn còn trong `lib/portal/billing.ts` nhưng trang học phí đã chuyển sang `getParentBilling`.
+:::
 
 ```ts
-// lib/portal/billing.ts
-export async function getParentOrders(parentUserId: string): Promise<OrderRow[]> {
-  // Bước 1: lấy tất cả con (deletedAt: null).
-  const children = await db.student.findMany({
-    where: { parentUserId, deletedAt: null },
-    select: { id: true },
-  });
-  const childIds = children.map((c) => c.id);
-  if (childIds.length === 0) return [];
-
-  // Bước 2: Order.studentId thuộc childIds, soft-delete filter (FIX-C3).
-  const orders = await db.order.findMany({
-    where: { studentId: { in: childIds }, deletedAt: null },
-    select: {
-      id: true, code: true, type: true, status: true,
-      totalAmount: true, paidAt: true, createdAt: true,
-      student: { select: { name: true } },
-      items: { select: { itemName: true }, take: 10 },
-    },
-    orderBy: { createdAt: "desc" },
-    take: 100,
-  });
-  ...
-}
+// lib/portal/billing.ts — getParentBilling(parentUserId): ParentBilling
+const enrollments = await db.enrollment.findMany({
+  where: { studentId: { in: childIds }, finalPrice: { not: null } }, // chỉ ghi danh đã chốt giá
+  select: {
+    id: true, status: true, finalPrice: true, tuition: true,
+    student: { select: { name: true } },
+    class: { select: { name: true } },
+    // CHỈ lấy số tiền khoản CONFIRMED; PENDING/REJECTED chỉ ĐẾM (không kèm amount) — giữ AC1.
+    payments: { select: { accountantStatus: true, amount: true } },
+  },
+  orderBy: { enrolledAt: "desc" },
+  take: 100,
+});
 ```
 
-**Tính tổng chờ thanh toán** (logic trang `/portal/hoc-phi`):
+Mỗi ghi danh tính thành 1 dòng `EnrollmentBillingRow`:
 
 ```ts
-// app/(portal)/portal/hoc-phi/page.tsx
-const unpaid = orders
-  .filter((o) => o.status === "PENDING_PAYMENT")
-  .reduce((s, o) => s + o.totalAmount, 0);
+const finalPrice = e.finalPrice ?? e.tuition ?? 0;
+const confirmedPaid = e.payments
+  .filter((p) => p.accountantStatus === "CONFIRMED")
+  .reduce((s, p) => s + p.amount, 0);
+const outstanding = finalPrice - confirmedPaid;           // có thể âm (đóng thừa)
+const pendingCount  = e.payments.filter((p) => p.accountantStatus === "PENDING").length;
+const rejectedCount = e.payments.filter((p) => p.accountantStatus === "REJECTED").length;
 ```
 
-Công thức: `unpaid = Σ Order.totalAmount` với `Order.status === "PENDING_PAYMENT"` và `Order.studentId ∈ {childIds}`.
+**Tổng hợp cấp phụ huynh** (`totals` + `flags`):
 
-**Trạng thái Order** (nhãn + màu hiển thị):
+| Trường | Công thức |
+|---|---|
+| `totals.tuition` | Σ `finalPrice` mọi ghi danh đã chốt giá |
+| `totals.paid` | Σ `confirmedPaid` (chỉ Payment `CONFIRMED`) |
+| `totals.outstanding` | Σ `max(0, outstanding)` (đóng thừa lớp này KHÔNG bù nợ lớp khác) |
+| `flags.pendingCount` | Σ số khoản `PENDING` (chờ kế toán xác nhận) |
+| `flags.rejectedCount` | Σ số khoản `REJECTED` (bị từ chối) |
 
-| status | Nhãn | Màu |
-|---|---|---|
-| `DRAFT` | Nháp | neutral |
-| `PENDING_PAYMENT` | Chờ thanh toán | amber |
-| `CONFIRMED` | Đã thanh toán | emerald |
-| `COMPLETED` | Hoàn tất | emerald |
-| `CANCELLED` | Đã huỷ | neutral |
-| `REFUNDED` | Đã hoàn tiền | rose |
+Trang hiển thị 3 card tổng (Tổng học phí / Đã thanh toán / Còn nợ), danh sách **theo lớp/ghi danh** (badge trạng thái `Enrollment`: Chờ xác nhận / Đã xác nhận / Đang học / …) và danh sách **biên lai đã xác nhận** (§2.3).
 
-**Không có thanh toán online:** khi có `unpaid > 0`, portal hiển thị thông báo "Vui lòng liên hệ trung tâm (`hotlinesInline()`) để được hướng dẫn." — phụ huynh **không thể** thanh toán trực tiếp trong hệ thống. Không có nút "Thanh toán ngay", không có cổng payment trong code portal.
+**D5/G.6 — chỉ dấu trạng thái, giữ AC1:** khi `flags.pendingCount > 0` hoặc `flags.rejectedCount > 0`, portal chỉ báo **số khoản** đang chờ/bị từ chối để PH biết có hoạt động đang xử lý — **KHÔNG lộ số tiền** của khoản chưa được kế toán xác nhận (AC1). Ví dụ: "Có **N** khoản đang chờ kế toán xác nhận."
+
+**Không có thanh toán online:** khi `totals.outstanding > 0`, portal hiển thị "Vui lòng liên hệ trung tâm (`hotlinesInline()`) để được hướng dẫn thanh toán khoản còn lại." — phụ huynh **không thể** thanh toán trực tiếp trong hệ thống. Không có nút "Thanh toán ngay", không có cổng payment trong code portal.
 
 ### 2.3 `getParentConfirmedPayments` — biên lai đã xác nhận
 
-Rule AC1 (R7-04): phụ huynh **chỉ thấy khoản đã được kế toán xác nhận** (`accountantStatus = "CONFIRMED"`). Khoản Sale mới ghi nhận (`PENDING`) không hiện ra.
+Hàm này được `getParentBilling` gọi để nạp danh sách biên lai (`receipts`) hiển thị ở cuối trang học phí. Rule AC1 (R7-04): phụ huynh **chỉ thấy khoản đã được kế toán xác nhận** (`accountantStatus = "CONFIRMED"`). Khoản Sale mới ghi nhận (`PENDING`) không hiện ra.
 
 ```ts
 // lib/portal/billing.ts
@@ -291,15 +288,15 @@ export async function getParentConfirmedPayments(
 ```mermaid
 graph LR
     Enrollment -->|FK studentId| Student
-    Order -->|studentId| Student
-    Order -->|totalAmount, status| Portal_UI["Portal hiển thị\n(getParentOrders)"]
+    Enrollment -->|finalPrice| Portal_UI["Portal học phí\n(getParentBilling)"]
+    Payment -->|"accountantStatus=CONFIRMED (Σ amount)"| Portal_UI
 
-    Order -->|1:N| Payment
+    Enrollment -->|1:N| Payment
     Payment -->|accountantStatus=CONFIRMED| Receipt
     Receipt -->|status=ACTIVE| Portal_Billing["Portal biên lai\n(getParentConfirmedPayments)"]
 
-    Payment -->|saleStatus| Sale_Staff["Sale ghi nhận\n(PENDING - ẩn với PH)"]
-    Payment -->|accountantStatus=CONFIRMED| KeToan["Kế toán xác nhận\n→ PH mới thấy"]
+    Payment -->|"PENDING/REJECTED (chỉ đếm, ẩn số tiền)"| Flags["Chỉ dấu trạng thái\n(flags D5/G.6)"]
+    Payment -->|accountantStatus=CONFIRMED| KeToan["Kế toán xác nhận\n→ PH mới thấy số tiền"]
 ```
 
 ---
@@ -308,17 +305,17 @@ graph LR
 
 ```mermaid
 flowchart TD
-    A[Enrollment STUDYING] --> B[Admin tạo Order\nstatus=PENDING_PAYMENT]
-    B --> C[Sale ghi Payment\nsaleStatus=RECORDED\naccountantStatus=PENDING]
+    A[Enrollment chốt giá\nfinalPrice tại convert] --> C[Sale ghi Payment\nsaleStatus=RECORDED\naccountantStatus=PENDING]
     C --> D{Kế toán xác nhận?}
-    D -- Từ chối --> E[REJECTED\nẩn với PH]
+    D -- Từ chối --> E[REJECTED\nchỉ đếm rejectedCount\nẩn số tiền với PH]
     D -- Xác nhận --> F[accountantStatus=CONFIRMED]
     F --> G[Sinh Receipt\nRCP-CSx-YY-SEQ]
-    G --> H[Portal PH thấy\ngetParentConfirmedPayments]
-    B --> I[Portal PH thấy Order\ngetParentOrders]
-    I --> J{status=PENDING_PAYMENT?}
-    J -- Có --> K[Cảnh báo unpaid\nliên hệ trung tâm]
-    J -- Không --> L[Hiển thị trạng thái\nthường]
+    G --> H[Portal PH thấy biên lai\ngetParentConfirmedPayments]
+    A --> I[Portal học phí\ngetParentBilling]
+    F --> I
+    I --> J{outstanding = finalPrice − ΣCONFIRMED > 0?}
+    J -- Có --> K[Cảnh báo còn nợ\nliên hệ trung tâm]
+    J -- Không --> L[Đã thanh toán đủ]
 ```
 
 ---

@@ -155,6 +155,14 @@ H1 (`lib/db-scope.ts`) là **đường găng** — nhiều hạng mục khác (H
 
 > Workstream gia cố tầng tài chính - ghi danh: bảo đảm mọi mutation tiền/ghi danh là **nguyên tử**, có **một nguồn sự thật** duy nhất, hợp nhất hai luồng convert và hai luồng hoàn tiền, và đưa các fix nền đang treo vào pipeline. Phạm vi bám sát 4 hạng mục audit B0/H2/H3/M4 — không mở rộng tính năng.
 
+:::tip[Cập nhật so với thời điểm lập kế hoạch]
+Kế hoạch dưới đây viết khi **B0 còn treo** và **convert v2 còn OFF**. Trên nhánh `fixlms` hiện tại:
+- **B0 đã commit** (migration `20260629142518` + PH-1/PH-2/C4/C5) → các task **B0.1–B0.2** coi như **xong**; chỉ còn **B0.3–B0.4** (đưa `migrate deploy` vào pipeline + xác minh staging/prod).
+- **`CONVERT_V2_ENABLED` mặc định ON** (v2 là entry point duy nhất trên UI) → **H2.1** (đối chiếu staging) coi như đã đạt; trọng tâm còn lại là **H2.3–H2.4** (cắt code v1 + gỡ flag). Ngoài ra sổ thanh toán đã hợp nhất về `Payment` qua `ensureOrderPaymentRecorded` (idempotent, tự đẩy lead REGISTERED) — giảm rủi ro split-brain (PH-1).
+
+**H3 (hợp nhất 2 luồng hoàn tiền)** và **M4 (atomic side-effect / outbox)** vẫn còn nguyên giá trị.
+:::
+
 ### 1. Mục tiêu & Definition of Done
 
 - **DoD-1 (B0):** Migration `20260629142518_lead_payment_enroll_fields` và các fix PH-1/PH-2/C4/C5 đã commit + push; `prisma migrate deploy` chạy thành công trên **cả 3 môi trường** (local/staging/prod); `prisma migrate status` báo `Database schema is up to date` ở mọi env. Không còn thay đổi nào nằm ngoài Git (working tree sạch — `git status` trống).

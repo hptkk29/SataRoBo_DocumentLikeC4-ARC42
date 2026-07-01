@@ -26,7 +26,7 @@ Mỗi ADR: **Bối cảnh → Quyết định → Hệ quả → Trạng thái**
 - **Trạng thái**: ✅ Accepted. Xem [RBAC v2](/auth/rbac-v2/).
 
 ## ADR-04 — RBAC động trong DB, ALLOW thắng, flip sau shadow
-- **Bối cảnh**: matrix tĩnh v1 (8 role, 143 action) khó mở rộng theo cơ sở/phạm vi.
+- **Bối cảnh**: matrix tĩnh v1 (9 role — gồm PARENT, 147 action) khó mở rộng theo cơ sở/phạm vi.
 - **Quyết định**: `RoleDef` + `RolePermission(action, scopeType)` + `UserOrgRole`; multi-role = union, **ALLOW thắng** (chưa DENY override); chạy **shadow** (so v1/v2 → `RbacShadowDiff`) trước khi flip; cổng `isSafeToEnableRbacV2` (7 ngày 0 lệch).
 - **Hệ quả**: ✅ an toàn khi chuyển; ⚠️ `RBAC_V2_ENABLED` còn OFF — runtime vẫn v1.
 - **Trạng thái**: 🟡 Shadow (chưa flip). Xem [phân quyền v1](/auth/phan-quyen-v1/) · [v2](/auth/rbac-v2/).

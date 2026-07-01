@@ -66,6 +66,7 @@ erDiagram
         DateTime handedAt "HO bàn giao CS"
         DateTime firstContactAt "Sale liên hệ lần đầu"
         String convertedById "người chuyển đăng ký"
+        OrderKind orderKind "COURSE/PRODUCT — loại đơn dự kiến"
         DateTime lastActivityAt "SLA idle 24h"
         DateTime createdAt
     }
@@ -234,7 +235,7 @@ erDiagram
         String code UK
         String centerId "cách ly cơ sở"
         String type "TRIAL_ROBOSIM"
-        DateTime startDate
+        DateTime startDate "nullable (FL-R2 slot tái dùng)"
         String startTime
         String endTime
         Int capacity
@@ -414,7 +415,7 @@ erDiagram
         String id PK
         String centerId "null = toàn hệ thống"
         String period "YYYY-MM"
-        Int amount "VND"
+        Int targetAmount "VND"
         String note
     }
 
@@ -544,6 +545,15 @@ erDiagram
 |---|---|
 | `OPEN` | Đang xung đột, convert bị khoá |
 | `RESOLVED` | Đã gộp/sửa, convert mở khoá |
+
+### OrderKind — Loại đơn dự kiến của lead (FixLMS)
+
+`Lead.orderKind` (nullable) gợi ý nguồn item khi tạo đơn từ lead. KHÁC `OrderType` (7 giá trị, dùng cho `Order` thực tế).
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `COURSE` | Khoá học (gồm combo) |
+| `PRODUCT` | Sản phẩm (kit/cảm biến…) |
 
 ---
 

@@ -14,7 +14,7 @@ Sơ đồ tương tác (sinh từ `c4/satarobo.c4`):
 
 ## Actor & hệ thống ngoài
 
-- **Actor:** Khách public, Phụ huynh (PARENT), 7 role nhân viên (SUPER_ADMIN, CENTER_MANAGER, HR, SALES_CSM, TEACHER, MARKETING, ACCOUNTANT).
+- **Actor:** Khách public, Phụ huynh (PARENT), 8 vai trò nhân viên (SUPER_ADMIN, CENTER_MANAGER, HR, SALES_CSM, TEACHER, TRAINING, MARKETING, ACCOUNTANT). Vai trò **TRAINING** (Đào tạo) quản lý toàn bộ LMS (giáo trình/SCORM/ngân hàng câu hỏi/bài tập), khác TEACHER (chỉ lớp được giao).
 - **Hệ thống ngoài:** Resend (email), Meta (Messenger/CAPI/Pixel), GA4, MISA (kế toán), Sentry. Hạ tầng dữ liệu (Postgres/Redis/R2) hiện ở [tầng Container](/kien-truc/c4/#c4-l2--container).
 
 :::tip[External call đi qua một cửa]

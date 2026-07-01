@@ -57,6 +57,7 @@ erDiagram
         string leadChildId
         TrialEnrollmentStatus status
         string summaryNote
+        string scheduledSessionId
     }
     TrialAttendance {
         string id
@@ -243,6 +244,7 @@ Lead (NEW) → CONTACTED → TRIAL_SCHEDULED → TRIAL_ATTENDED → CONVERTED
 ```
 
 - Khi `enrollLeadChildAction` thành công: `LeadChild.trialStatus → SCHEDULED`, event `trial.assigned` phát.
+- **LD3(b) — chọn buổi cụ thể:** widget trên chi tiết lead cho phép xếp con vào **một buổi (`TrialClassSession`) cụ thể** của lớp; buổi chọn lưu ở `TrialEnrollment.scheduledSessionId` (scalar nullable — kiểm tra "buổi thuộc lớp" ở boundary của action, không dùng relation để giữ blast radius nhỏ).
 - Khi buổi cuối hoàn tất và tất cả con ATTENDED: `Lead.status → TRIAL_ATTENDED`, event `lead.trialAttended` phát — Sale nhận thông báo để chốt.
 - **Convert** (`/admin/convert/`) kiểm tra `Lead.status === "TRIAL_ATTENDED"` trước khi cho phép chuyển đổi thành `Student` + `Enrollment`.
 

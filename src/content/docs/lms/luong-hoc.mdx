@@ -20,8 +20,8 @@ flowchart TD
     HW --> Grade[Chấm rubric robotics 6 tiêu chí → GRADED]
     Att --> RC[Học bạ: chuyên cần + bài tập + đánh giá]
     Grade --> RC
-    Eval[Đánh giá năng lực] --> RC
-    Scorm[SCORM: ScormAttempt điểm/hoàn thành] --> Prog
+    Eval[Đánh giá năng lực + phiếu buổi SESSION_EVAL] --> RC
+    GVteach[GV giảng] -. mở học liệu .-> Scorm[SCORM/PDF slide: ScormAttempt = theo dõi GV giảng, KHÔNG nối học bạ HV]
     RC -->|đủ tiêu chí, admin xác nhận| Done[completeCourse → CERT-YYMMDD-XXXX]
     Done --> Cert[Chứng chỉ + Transcript PDF]
     Att --> Prog[Tiến độ 3 trục: chuyên cần · bài học · bài tập]
@@ -36,8 +36,8 @@ flowchart TD
 2. **Dạy & điểm danh** — hoàn thành buổi (`completeSession`) trong transaction + phát event `session.taught`; [điểm danh](/lms/diem-danh-hoc-bu/) upsert idempotent `(sessionId, studentId)`.
 3. **Học bù** — `ABSENT` (không phép) → `MakeupNeed`; [gợi ý buổi bù](/lms/diem-danh-hoc-bu/) lọc 6 tiêu chí, **xem chéo cơ sở**; `scheduleMakeup` re-check sức chứa trong transaction.
 4. **Bài tập** — event `session.taught` → [handler giao bài](/lms/bai-tap-ky-nang/) (idempotent, loại HV `PAUSED`); giáo viên chấm [rubric 6 tiêu chí](/lms/bai-tap-ky-nang/) → scale thang 10.
-5. **Đánh giá & Học bạ** — [vòng đánh giá](/lms/danh-gia-hoc-ba/) (flag `eval`); [học bạ](/lms/danh-gia-hoc-ba/) tổng hợp chuyên cần + điểm bài tập (chỉ `GRADED`) + đánh giá; state machine `DRAFT → PENDING_REVIEW → PUBLISHED`.
-6. **SCORM** (tùy chọn) — [bài SCORM](/lms/scorm/) ghi `ScormAttempt` qua runtime API (flag `scorm`), fail-open.
+5. **Đánh giá & Học bạ** — [vòng đánh giá](/lms/danh-gia-hoc-ba/) (flag `eval`), gồm cả **phiếu đánh giá buổi `SESSION_EVAL`** (GV đánh giá HS theo buổi); [học bạ](/lms/danh-gia-hoc-ba/) tổng hợp chuyên cần + điểm bài tập (chỉ `GRADED`) + đánh giá; state machine `DRAFT → PENDING_REVIEW → PUBLISHED`.
+6. **SCORM / PDF slide** (tùy chọn) — [học liệu buổi](/lms/scorm/) là công cụ **GV trình chiếu khi giảng**; `ScormAttempt` chỉ **theo dõi GV hoàn thành giảng** (delivery tracking, flag `scorm`, fail-open). **KHÔNG** ghi điểm/tiến độ HV, **KHÔNG** nối học bạ — nên không phải một nhánh feeding tiến độ học viên.
 7. **Hoàn thành & Chứng chỉ** — [`completeCourse`](/lms/hoan-thanh-tien-do/) (admin/giáo viên quyết định) sinh mã `CERT-YYMMDD-XXXX` + chứng chỉ/transcript PDF + email phụ huynh.
 8. **Tiến độ & Portal** — [tiến độ 3 trục](/lms/hoan-thanh-tien-do/) + `publishedSnapshot` học bạ hiển thị ở [Portal phụ huynh](/portal/tong-quan/) (chống IDOR theo `enrollment.studentId`).
 

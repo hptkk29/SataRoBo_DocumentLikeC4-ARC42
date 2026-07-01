@@ -45,18 +45,49 @@ Username dạng `postgres.<project-ref>` (KHÔNG phải `postgres`).
 | Nhóm | Biến |
 |---|---|
 | **Database** | `DATABASE_URL`, `DIRECT_URL` |
-| **Auth** | `NEXTAUTH_URL`, `NEXTAUTH_SECRET` |
+| **Auth** | `NEXTAUTH_URL`, `NEXTAUTH_SECRET`, `AUTH_SECRET`, `AUTH_TRUST_HOST` |
+| **🚩 Feature flags** | `PORTAL_V2_ENABLED`, `SCORM_ENABLED`, `EVAL_V2_ENABLED`, `SESSION_LIFECYCLE_V2`, `MEDIA_SIGNED_URL`, `RBAC_V2_ENABLED`, `CONVERT_V2_ENABLED`, `COMMON_LOGIN_ENABLED`, `DISPATCHER_ENABLED` |
+| **Cron** | `CRON_SECRET` (Bearer token bảo vệ `/api/cron/*`) |
 | **Meta** | `NEXT_PUBLIC_META_PIXEL_ID`, `META_CAPI_TOKEN`, `META_APP_ID`, `META_APP_SECRET`, `META_PAGE_ID`, `META_PAGE_ACCESS_TOKEN`, `META_AD_ACCOUNT_ID` |
-| **Email (Resend)** | `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `RESEND_REPLY_TO`, `EMAIL_FROM` |
+| **Email (Resend)** | `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `RESEND_REPLY_TO`, `EMAIL_FROM`, `CONSULT_NOTIFICATION_TO` |
+| **Storage (R2)** | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, `R2_PUBLIC_URL` |
 | **Zalo** | `ZALO_OA_ID`, `ZALO_OA_ACCESS_TOKEN`, `ZALO_APP_ID`, `ZALO_APP_SECRET`, `ZALO_OA_REFRESH_TOKEN`, `ZALO_ZNS_TEMPLATE_*`, `ZALO_LIVE` |
+| **Kế toán (MISA)** | `MISA_API_URL`, `MISA_CLIENT_ID`, `MISA_CLIENT_SECRET`, `MISA_LIVE` |
+| **OTP** | `OTP_PRIMARY_PROVIDER` |
+| **Tracking (GA4)** | `NEXT_PUBLIC_GA4_ID`, `GA4_API_SECRET` |
 | **Webhook secrets** | `WEBHOOK_FACEBOOK_VERIFY_TOKEN`, `WEBHOOK_FACEBOOK_SECRET`, `WEBHOOK_ZALO_SECRET`, `WEBHOOK_GOOGLE_FORM_SECRET` |
-| **Redis** | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` |
+| **Redis** | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` (hoặc `KV_REST_API_URL/TOKEN`) |
 | **Sentry** | `SENTRY_DSN`, `NEXT_PUBLIC_SENTRY_DSN`, `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_AUTH_TOKEN` |
+| **Tuân thủ** | `RETENTION_DAYS` |
 | **App** | `NEXT_PUBLIC_APP_URL`, `NODE_ENV` |
+
+Danh sách đầy đủ + giá trị mẫu: `.env.example` trong repo code.
 
 :::caution[Bảo mật secret]
 KHÔNG commit `.env*` (chỉ `.env.example`); KHÔNG hardcode — luôn `process.env.X`; không paste secret thật vào chat/doc.
 :::
+
+## ⚠️ "Deploy ≠ local" — feature flags & env (đọc kỹ)
+
+Nguyên nhân phổ biến nhất khiến bản deploy **không giống localhost**: nhiều tính năng ẩn sau **feature flag** (`lib/flags.ts`, đọc lúc **runtime**). Thiếu flag trên môi trường deploy → tính năng **tự tắt** dù local vẫn thấy.
+
+| Flag | Mặc định | Ý nghĩa nếu thiếu (OFF) |
+|---|---|---|
+| `PORTAL_V2_ENABLED` | OFF | Portal phụ huynh về **giao diện cũ** (không phải SataUI) |
+| `SCORM_ENABLED` | OFF | Ẩn toàn bộ menu/route SCORM + slide PDF |
+| `EVAL_V2_ENABLED` | OFF | Ẩn phiếu đánh giá buổi `SESSION_EVAL` + khảo sát trung tâm |
+| `SESSION_LIFECYCLE_V2` | OFF | Giữ checklist buổi học cũ (không "Hoàn tất buổi") |
+| `MEDIA_SIGNED_URL` | OFF | Ảnh lớp dùng URL công khai thay presigned |
+| `RBAC_V2_ENABLED` | OFF | Dùng ma trận quyền tĩnh v1 (không đọc quyền động DB) |
+| `CONVERT_V2_ENABLED` | **ON** | (giữ ON — convert per-child là entry duy nhất) |
+| `COMMON_LOGIN_ENABLED` | **ON** | Login chung `satarobo.vn/login` |
+| `DISPATCHER_ENABLED` | **ON** | Cron dispatch DomainEvent outbox |
+
+:::tip[Để deploy khớp localhost hiện tại]
+Set trên Vercel (Production + Preview): **`PORTAL_V2_ENABLED=true`, `SCORM_ENABLED=true`** (đúng giá trị `.env.local` đang bật); các flag còn lại giữ mặc định. Ngoài ra phải set đủ **secret tích hợp** (R2, Zalo, Meta, Resend, MISA, Upstash, `CRON_SECRET`) — thiếu thì upload/email/thông báo fail lúc chạy dù build vẫn PASS.
+:::
+
+Hai nguyên nhân "deploy ≠ local" còn lại: **(1) DB prod chưa `migrate deploy`** (code mới gọi field/table chưa có → Prisma lỗi) — deploy workflow chạy migrate trước; **(2) Linux (Vercel/CI) phân biệt hoa/thường** còn Windows local thì không → import sai hoa/thường build lỗi trên deploy.
 
 ## Cron jobs (`vercel.json`, 12 job)
 
@@ -77,9 +108,48 @@ KHÔNG commit `.env*` (chỉ `.env.example`); KHÔNG hardcode — luôn `process
 
 ## CI/CD
 
-- **Build command** (Vercel): `prisma generate && next build` (xem `package.json`).
-- Migration prod: `prisma migrate deploy` qua `DIRECT_URL` (session pooler).
-- Mỗi push → Vercel build + deploy; preview deploy cho branch.
+Phân biệt rõ **CI** (kiểm thử, không deploy) và **Deploy** (đưa lên prod):
+
+### CI — `.github/workflows/ci.yml`
+
+Chạy khi push/PR vào `main` hoặc `develop`. Postgres 16 service container, Node 22, pnpm 11. Ma trận job:
+
+| Job | Nội dung | Điều kiện |
+|---|---|---|
+| `quality` | `prisma generate` → `migrate deploy` (DB CI) → **typecheck + lint + boundaries (dependency-cruiser) + build** | mọi push/PR |
+| `unit-tests` | Vitest (`pnpm test:unit --run`) | sau `quality` |
+| `e2e` | Playwright smoke (build + seed + browser) | PR hoặc push `main` |
+| `e2e-a0` | E2E Phase A0 (webServer cổng 3100) | sau `quality` |
+| `e2e-r7` | E2E Phase R7 (service-level, `R7_SKIP_WEBSERVER=1`) | sau `quality` |
+| `e2e-fl` | E2E Phase FL/FixLMS (service-level, `FL_SKIP_WEBSERVER=1`) | sau `quality` |
+
+:::note[CI chạy trên Linux — khác Windows local]
+DB CI là **Postgres local `ci_test`** (không phải Supabase); `migrate deploy` apply **from scratch** → bắt lỗi migration phân kỳ (đã từng dính `P3018`) mà local DB (đã drift/resolve) không thấy. Linux **phân biệt hoa/thường** → import sai case fail ở CI dù local Windows PASS.
+:::
+
+### Deploy — `.github/workflows/deploy.yml`
+
+Chạy khi push `main` (hoặc `workflow_dispatch`). 2 job nối tiếp, thiết kế để **bản deploy chạy giống localhost**:
+
+1. **`migrate`** — `prisma migrate deploy` lên Supabase **prod** (qua `DIRECT_URL`) **trước** khi deploy code mới.
+2. **`deploy`** — `vercel pull` → `vercel build --prod` → `vercel deploy --prebuilt --prod`, **inject feature flag** qua `--build-env`/`--env` (từ GitHub Variables) để khớp local.
+
+**Secrets cần khai** (GitHub → Settings → Secrets and variables → Actions › **Secrets**):
+
+| Secret | Nguồn |
+|---|---|
+| `PROD_DATABASE_URL` | Supabase transaction pooler `:6543` |
+| `PROD_DIRECT_URL` | Supabase session pooler `:5432` |
+| `VERCEL_TOKEN` | Vercel → Account Settings → Tokens |
+| `VERCEL_ORG_ID` / `VERCEL_PROJECT_ID` | `.vercel/project.json` (sau `vercel link`) |
+
+**Variables** (…› **Variables**) — feature flag khớp local: `PORTAL_V2_ENABLED=true`, `SCORM_ENABLED=true`, còn lại theo mặc định (xem bảng flag ở trên).
+
+:::caution[Tránh deploy trùng]
+Nếu đang bật **Vercel Git-integration** tự deploy khi push `main`, `deploy.yml` sẽ deploy **trùng**. Chọn 1: (a) tắt auto-deploy nhánh `main` ở Vercel (Settings → Git) và dùng `deploy.yml` làm nguồn deploy duy nhất; hoặc (b) bỏ job `deploy`, chỉ giữ job `migrate` (Vercel vẫn tự build+deploy, workflow chỉ lo migrate prod).
+:::
+
+- **Build command** (Vercel, nếu dùng Git-integration): `prisma generate && next build` (xem `package.json`).
 
 ## Backup & DR
 

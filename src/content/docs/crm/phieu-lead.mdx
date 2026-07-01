@@ -15,7 +15,7 @@ sidebar:
 | Qualify L1→L2 | `lib/crm/lead-qualify.ts` |
 | SLA engine | `lib/crm/sla.ts` |
 | Server Actions (mutation) | `app/(admin)/admin/leads/actions.ts` |
-| Schema enum/model | `prisma/schema.prisma` — `LeadStatus`, `LeadActivityType`, `LeadTaskStatus`, `LeadChildTrialStatus`, `Lead`, `LeadActivity`, `LeadTask` |
+| Schema enum/model | `prisma/schema.prisma` — `LeadStatus`, `LeadActivityType`, `LeadTaskStatus`, `LeadChildTrialStatus`, `OrderKind`, `Lead`, `LeadActivity`, `LeadTask` |
 
 Giao diện quản trị: [/admin/crm-tuyen-sinh/](/admin/crm-tuyen-sinh/) · Bàn giao lead: [/crm/chia-ban-giao/](/crm/chia-ban-giao/) · Chuyển đổi HV: [/crm/convert/](/crm/convert/)
 
@@ -125,6 +125,20 @@ export function canTransitionLeadStatus(
   return { ok: true };
 }
 ```
+
+:::note[`hasRecordedPayment` đọc thật + auto-advance REGISTERED (FixLMS)]
+`opts.hasRecordedPayment` truyền vào guard **không còn hardcode `false`** — server đọc thật
+qua `getLeadPaymentSummary(scopedDb(actor), leadId).recordedCount > 0` (`lib/payments/summary.ts`,
+cùng reader với khối "Thanh toán" ở chi tiết lead).
+
+Ngoài ra khi ghi nhận tiền, `ensureOrderPaymentRecorded` (`lib/finance/payment.ts`) gọi
+`maybeAdvanceLeadToRegistered` → **tự đẩy** lead `AWAITING_DECISION → REGISTERED` (idempotent,
+`updateMany` có guard status) + ghi `LeadActivity(STATUS_CHANGE)`. Sale không phải bấm tay.
+:::
+
+### Loại đơn dự kiến — `Lead.orderKind`
+
+Lead có thêm field `orderKind` (enum `OrderKind { COURSE, PRODUCT }`, nullable) — chọn ở chi tiết lead qua `updateLeadOrderKind(leadId, kind)` (`leads/actions.ts`, `assertCan('leads:edit')` + `passesScope`). Dùng để **gợi ý nguồn item** khi tạo đơn (khoá học vs sản phẩm vật lý).
 
 ---
 
@@ -274,7 +288,9 @@ Model `LeadActivity` ghi mọi tương tác với Lead. Enum `LeadActivityType`:
 
 Mỗi bản ghi lưu: `leadId`, `actorId` (nullable), `actorName`, `type`, `content` (text), `metadata` (JSON), `createdAt`. Index `[leadId, createdAt]` cho timeline.
 
-Server Action: `addLeadActivity(leadId, type, content, metadata?)` trong `actions.ts` — yêu cầu `auth()` + `assertCan('leads:edit')`.
+Server Action `addLeadActivity({ leadId, type, content, metadata? })` (`actions.ts`) — `auth()` + `can('leads:edit')`. Type nhập tay chỉ nhận **`CALL` / `MESSAGE` / `NOTE` / `EMAIL`** (`STATUS_CHANGE` / `HANDOVER` do hệ thống sinh). `metadata` (JSON, optional) chứa **"ghi nhanh theo loại"** — ví dụ kết quả cuộc gọi, kênh nhắn, mốc hẹn — hiển thị lại theo từng loại hoạt động.
+
+> **UI (FixLMS):** trên chi tiết lead, "Lịch sử tương tác" chuyển thành **nút** mở panel timeline; tab "Việc cần làm" (LeadTask) đã **gỡ khỏi UI** — model `LeadTask` bên dưới vẫn giữ (đọc-only cho dashboard task).
 
 ### LeadTask — nhắc việc / task chăm lead
 
@@ -312,7 +328,8 @@ Tất cả `"use server"` trong `app/(admin)/admin/leads/actions.ts`. Mọi acti
 | Action | Quyền tối thiểu | Tác dụng |
 |---|---|---|
 | `updateLeadStatus(leadId, status)` | `leads:edit` | Chuyển trạng thái — gọi `canTransitionLeadStatus`, ghi `LeadActivity(STATUS_CHANGE)` |
-| `addLeadActivity(leadId, type, content)` | `leads:edit` | Thêm bản ghi hoạt động vào timeline |
+| `updateLeadOrderKind(leadId, kind)` | `leads:edit` | Đặt loại đơn dự kiến (`COURSE`/`PRODUCT`) — `passesScope('Lead', ...)` |
+| `addLeadActivity({ leadId, type, content, metadata? })` | `leads:edit` | Thêm bản ghi hoạt động vào timeline (ghi nhanh theo loại qua `metadata`) |
 | `addLeadTask(leadId, data)` | `leads:edit` | Tạo task nhắc việc cho Lead |
 | `completeLeadTask(taskId)` | `leads:edit` | Đánh dấu task DONE |
 

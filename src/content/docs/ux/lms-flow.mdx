@@ -105,6 +105,10 @@ Giáo viên chỉ thấy buổi thuộc lớp mình (`teacherId` / `assistantId`
 
 ### 2.2 Hoàn tất buổi (`CompleteSession`)
 
+:::note[Gác sau flag `SESSION_LIFECYCLE_V2` (mặc định OFF)]
+Nút "Hoàn tất buổi" chỉ hiện khi `isSessionLifecycleV2Enabled()` = true (bật bằng env). Khi flag OFF → giữ **checklist 9 mục** cũ ở `/sessions/[id]` (2-phase, chạy song song). Logic state machine `SCHEDULED → COMPLETED` + event `session.taught` ở `lib/lms/session-lifecycle.ts`.
+:::
+
 Nút **Hoàn tất buổi** (viền xanh lá, icon `CheckCircle2`) trong trang chi tiết buổi học `/classes/[id]/session/`. Nhấn mở inline form:
 
 - GV thực dạy (Select, mặc định theo GV lớp) · Phòng thực tế
@@ -338,6 +342,17 @@ if (to === "PUBLISHED") {
 | Khoá chưa có tiêu chí năng lực | `saveReportCardAction` trả lỗi "Khoá học chưa có tiêu chí năng lực" |
 
 ---
+
+## 7. Các luồng LMS FixLMS liên quan (gác sau flag)
+
+Ngoài các màn trên, đợt FixLMS bổ sung một số luồng LMS mới — phần lớn gác sau feature-flag, tài liệu chi tiết ở trang nghiệp vụ tương ứng:
+
+| Luồng | Mô tả ngắn | Flag | Trang chi tiết |
+|---|---|---|---|
+| **Phiếu đánh giá buổi (`SESSION_EVAL`)** | GV chấm từng học sinh theo buổi (per-student, idempotent theo round × buổi × HS); dùng cho cả **lớp trải nghiệm**. Khác với "Đánh giá năng lực" trong học bạ (§5.3 — theo cả kỳ). Nhập ở `class-eval-panel` / `session-eval-fill`, PH xem ở `/portal/nhan-xet` | `EVAL_V2_ENABLED` (OFF) | [Đánh giá & học bạ](/lms/danh-gia-hoc-ba/) |
+| **Ngân hàng câu hỏi + `AssignmentTemplate`** | Câu hỏi gắn `curriculumId/courseId`; tạo lớp → tự sinh `Assignment` (DRAFT) theo buổi từ template (idempotent, `@@unique([classId,templateId])`) | — | [Bài tập & kỹ năng](/lms/bai-tap-ky-nang/) |
+| **Giáo án theo buổi** | `Lesson` thêm `teacherGuide` / `expectedOutput` / `homeworkDefault` / `assessmentCriteria` + gắn học liệu buổi (SCORM / slide PDF) | — | [Chương trình buổi học](/lms/chuong-trinh-buoi-hoc/) |
+| **Trình chiếu SCORM / slide PDF** | Học liệu buổi hiển thị chung khung `SlideStage` (SCORM 1.2 hoặc PDF pdf.js). `ScormAttempt` = **theo dõi GV/staff giảng** (delivery tracking), KHÔNG ghi điểm/tiến độ HV | `SCORM_ENABLED` (OFF) | [SCORM & học liệu](/lms/scorm/) |
 
 ## Liên kết liên quan
 

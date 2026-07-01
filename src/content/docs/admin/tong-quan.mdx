@@ -1,6 +1,6 @@
 ---
 title: Tổng quan Admin (CMS)
-description: Phân hệ quản trị — bản đồ 13 nhóm module, cổng bảo vệ 4 lớp, và pattern Server Action thật từ code.
+description: Phân hệ quản trị — bản đồ 12 nhóm module, cổng bảo vệ 4 lớp, và pattern Server Action thật từ code.
 sidebar:
   order: 1
 ---
@@ -38,26 +38,30 @@ Mỗi khu vực sẽ có trang đào sâu riêng (state machine + action surface
 Layout chỉ chặn truy cập trang. Mọi **Server Action / API route** vẫn phải tự `auth()` + `can(...)` ở đầu hàm (xem §3).
 :::
 
-## 2. Bản đồ module — 13 nhóm (nguồn: `sidebar.tsx`)
+## 2. Bản đồ module — 12 nhóm (nguồn: `sidebar.tsx`)
 
 Menu được **lọc động theo quyền**: mỗi mục có mảng `perm`, chỉ hiện nếu `it.perm.some(p => can(user, p))`. Menu = **UNION quyền các vai trò** (`User.roles[]`). Mục không có `perm` (Dashboard) luôn hiện. Nhóm rỗng sau lọc ⇒ ẩn.
+
+`NAV_GROUPS` trong `sidebar.tsx` có **12 nhóm** (đúng theo thứ tự dưới). Vai trò `TRAINING` (Đào tạo, thêm ở FixLMS) thấy các mục LMS/đào tạo qua `curriculum:view` / `courses:create` / `training:manage`.
 
 | Nhóm | Mục (route) → quyền |
 |---|---|
 | **Tổng quan** | Dashboard `/dashboard` (luôn hiện) · CRM `/crm` → `leads:view-all` |
-| **CRM & Tuyển sinh** | Leads `/leads` → `leads:view-all\|view-own` · Cấu hình chia lead `/leads/cau-hinh-chia` → `leads:assign` · Bàn giao lead `/ban-giao-lead` · Chuyển lead liên CS `/leads/bao-cao-chuyen` · Học thử `/trials` → `trials:view` · Lớp trải nghiệm `/trial-classes` |
-| **Học viên & Đăng ký học** | Học viên `/students` → `students:view-all\|view-own-class` · Đăng ký học `/enrollments` → `enrollments:view-all` · Chuyển lớp/cơ sở `/chuyen-lop` → `enrollments:transfer` · Sắp hết khoá `/students/sap-het-khoa` · Hoàn thành khoá & chứng chỉ `/hoan-thanh-khoa` → `completions:manage` · Học bạ `/hoc-ba` · Học bạ năng lực `/report-cards` → `report-cards:manage\|review` · SataCoin `/satacoin` → `satacoin:manage` |
-| **Lớp học & Lịch học** | Lớp học `/classes` → `classes:view-all\|view-own` · Nhóm lớp `/class-groups` · Buổi học `/sessions` → `sessions:view` · Điểm danh `/attendance` → `attendance:view` · Ảnh lớp học `/media` → `media:view` · Học bù `/hoc-bu` → `parent-requests:manage` · Cơ sở `/centers` → `centers:view` · Phòng học `/rooms` → `rooms:view` · Lịch nghỉ `/holidays` → `holidays:view` |
-| **LMS / Học liệu** | Chương trình học `/curriculums` → `curriculum:view` · Khoá học/Gói học `/course-packages` → `course-packages:view` · Khoá tiên quyết `/course-prerequisites` · Tài liệu giảng dạy `/documents` → `documents:view` · Bài tập về nhà `/assignments` → `assignments:view` · **Mẫu bài tập** `/assignments/templates` → `assignments:create` · Khoá dạy `/courses` → `courses:view` · SCORM `/scorm` → `training:manage` 🚩flag `scorm` · **Học liệu giảng dạy** `/teaching-materials` → `teaching-materials:view-own-class` |
-| **CSKH & Phụ huynh** | Yêu cầu phụ huynh `/parent-requests` → `parent-requests:manage` · Đánh giá PH `/parent-feedback` → `parent-feedback:view` · Khảo sát/NPS `/khao-sat` · Đánh giá & Khảo sát `/evaluations` → `evaluations:manage` 🚩flag `eval` · Thông báo PH `/notifications` → `notifications:manage` · Cảnh báo rủi ro `/canh-bao-rui-ro` · Chăm sóc HV `/cham-soc-hv` |
-| **Nhân sự & Giáo viên** | Giáo viên `/teachers` → `employees:view-all` · Nhân sự `/nhan-su` · Chấm công `/cham-cong` → `hr_attendance:view` · Lịch ca của tôi · Yêu cầu chỉnh công · Duyệt chỉnh công → `hr_attendance:adjust` · Tổng hợp công ca · Duyệt ca (Excel) · Tuyển dụng `/jobs` → `jobs:view` · Vinh danh `/honors` → `honors:settings` |
-| **Sản phẩm & Kho** | Học cụ (Kits) `/kits` → `kits:view` · Sản phẩm bán/thuê `/products` → `products:view` |
-| **Tài chính** | Đơn hàng `/orders` → `orders:view` · Thanh toán `/payments` → `payments:manage` · Công nợ `/cong-no` · Mã khuyến mãi `/vouchers` → `vouchers:view` · Phương thức TT `/payment-methods` · **Hoàn tiền** `/hoan-tien` → `payments:manage` (duyệt: `payments:confirm`) |
-| **Website & Marketing** | Tin tức `/news` → `news:view` · Nội dung website `/site-content` → `site-content:view` · Tracking `/marketing` |
-| **Hệ thống & Cấu hình** | Tài khoản `/users` → `users:manage` · Email Templates `/email-templates` → `emails:view` · Email Logs `/email-logs` · Audit Log `/audit-log` → `audit-logs:view` · Tích hợp `/tich-hop` → `settings:view` · Cấu hình vận hành `/cau-hinh-van-hanh` · Cài đặt `/settings` |
-| **Báo cáo** | Báo cáo Lead `/bao-cao/lead` · Báo cáo trải nghiệm `/bao-cao/trial` → `trials:view` · Báo cáo đào tạo `/bao-cao/dao-tao` → `training:manage` · Báo cáo trung tâm `/bao-cao/trung-tam` → `payments:manage` · **Churn** `/bao-cao/churn` → `enrollments:view-all` · **Cohort** `/bao-cao/cohort` → `classes:view-all\|training:manage` · **Doanh thu vs mục tiêu** `/bao-cao/doanh-thu` → `payments:manage` · **Hiệu suất GV** `/bao-cao/hieu-suat-gv` → `classes:view-all\|training:manage` |
+| **CRM & Tuyển sinh** | Leads `/leads` → `leads:view-all\|view-own` · Cấu hình chia lead `/leads/cau-hinh-chia` → `leads:assign` · Bàn giao lead `/ban-giao-lead` → `leads:assign` · Chuyển lead liên CS `/leads/bao-cao-chuyen` → `leads:assign` · Học thử `/trials` → `trials:view` · Lớp trải nghiệm `/trial-classes` → `trials:view` |
+| **Học viên & Đăng ký học** | Học viên `/students` → `students:view-all\|view-own-class` · Đăng ký học `/enrollments` → `enrollments:view-all` · Chuyển lớp/cơ sở `/chuyen-lop` → `enrollments:transfer` · Sắp hết khoá `/students/sap-het-khoa` → `enrollments:view-all` · Hoàn thành khoá & chứng chỉ `/hoan-thanh-khoa` → `completions:manage` · Học bạ `/hoc-ba` → `curriculum:view` · Học bạ năng lực `/report-cards` → `report-cards:manage\|review` · SataCoin `/satacoin` → `satacoin:manage` |
+| **Lớp học & Lịch học** | Lớp học `/classes` → `classes:view-all\|view-own` · Nhóm lớp `/class-groups` → `class_group:view-all` · Buổi học `/sessions` → `sessions:view` · Điểm danh `/attendance` → `attendance:view` · Ảnh lớp học `/media` → `media:view` · Học bù `/hoc-bu` → `parent-requests:manage` · Cơ sở `/centers` → `centers:view` · Phòng học `/rooms` → `rooms:view` · Lịch nghỉ `/holidays` → `holidays:view` |
+| **LMS / Học liệu** | Chương trình học `/curriculums` → `curriculum:view` · Khoá học `/courses` → `courses:view` · Khoá tiên quyết `/course-prerequisites` → `courses:create` · Tài liệu giảng dạy `/documents` → `documents:view` · Bài tập về nhà `/assignments` → `assignments:view` · Tài liệu lớp tôi `/teaching-materials` → `teaching-materials:view-own-class` · SCORM / Bài giảng tương tác `/scorm` → `training:manage` 🚩flag `scorm` |
+| **CSKH & Phụ huynh** | **Tin nhắn** `/tin-nhan` → `parent-requests:manage\|classes:view-own` · Yêu cầu phụ huynh `/parent-requests` → `parent-requests:manage` · Đánh giá PH `/parent-feedback` → `parent-feedback:view` · Khảo sát/NPS `/khao-sat` → `parent-feedback:view` · Đánh giá & Khảo sát `/evaluations` → `evaluations:manage` 🚩flag `eval` · Thông báo PH `/notifications` → `notifications:manage` · Cảnh báo rủi ro `/canh-bao-rui-ro` → `parent-requests:manage` · Chăm sóc HV `/cham-soc-hv` → `parent-requests:manage\|students:view-own-class` |
+| **Nhân sự & Giáo viên** | Giáo viên `/teachers` → `employees:view-all` · Nhân sự `/nhan-su` → `employees:view-all` · Chấm công `/cham-cong` → `hr_attendance:view` · Lịch ca của tôi · Yêu cầu chỉnh công · Duyệt chỉnh công → `hr_attendance:adjust` · Tổng hợp công ca · Duyệt ca (Excel) · Tuyển dụng `/jobs` → `jobs:view` · Vinh danh `/honors` → `honors:settings` |
+| **Sản phẩm & Kho** | Học cụ (Kits) `/kits` → `kits:view` · Sản phẩm bán/thuê `/products` → `products:view` · **Tồn kho** `/inventory/dashboard` → `inventory:view` · **Kiểm kê kho** `/inventory/audit` → `inventory:audit` |
+| **Tài chính** | Đơn hàng `/orders` → `orders:view` · Thanh toán `/payments` → `payments:manage` · Công nợ `/cong-no` → `payments:manage` · **Hoàn tiền** `/hoan-tien` → `payments:manage` (duyệt: `payments:confirm`) · Mã khuyến mãi `/vouchers` → `vouchers:view` · Phương thức TT `/payment-methods` → `payments:manage` |
+| **Website & Marketing** | Tin tức `/news` → `news:view` · Nội dung website `/site-content` → `site-content:view` · Tracking `/marketing` → `site-content:view` |
+| **Hệ thống & Cấu hình** | Tài khoản `/users` → `users:manage` · Email Templates `/email-templates` → `emails:view` · Email Logs `/email-logs` → `emails:view` · Audit Log `/audit-log` → `audit-logs:view` · Tích hợp `/tich-hop` → `settings:view` · Cấu hình vận hành `/cau-hinh-van-hanh` → `settings:view` · Cài đặt `/settings` → `settings:view` |
+| **Báo cáo** | Báo cáo Lead `/bao-cao/lead` → `leads:view-all\|view-own` · Báo cáo trải nghiệm `/bao-cao/trial` → `trials:view` · Báo cáo đào tạo `/bao-cao/dao-tao` → `courses:create` · Báo cáo trung tâm `/bao-cao/trung-tam` → `payments:manage` · Hiệu suất GV `/bao-cao/hieu-suat-gv` → `courses:create` · Cohort tiến độ `/bao-cao/cohort` → `courses:create` · Churn `/bao-cao/churn` → `enrollments:view-all` · Doanh thu vs mục tiêu `/bao-cao/doanh-thu` → `payments:manage` |
 
 🚩 = mục gắn **feature flag**, chỉ hiện khi flag bật (`eval`, `scorm`).
+
+> **Route ngoài sidebar:** `/admin/lich` (lịch dạy tháng — `MonthCalendar`, xem [Lớp học & Lịch học](/admin/lop-lich-hoc/)) là trang standalone truy cập qua liên kết, **không** nằm trong `NAV_GROUPS`.
 
 ## 3. Pattern Server Action thật (ví dụ `students/_actions.ts`)
 

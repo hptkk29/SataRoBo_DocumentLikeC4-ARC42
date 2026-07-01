@@ -50,9 +50,7 @@ sidebar:
 |---|---|
 | **Notification** | Thông báo broadcast phụ huynh (ALL\_PARENTS / CENTER / CLASS / STUDENT) |
 | **StaffNotification** | Chuông thông báo per-user cho nhân viên (có readAt, dedupeKey) |
-| **ConversationMessage** | Tin nhắn 2 chiều PH ↔ nhân viên gắn theo enrollment (LMS-15); có đánh dấu đọc theo từng phía. |
-| **Message** | Tin nhắn trong thread PH ↔ GV/Trung tâm |
-| **MessageThread** | Thread nhắn tin theo học viên (gắn classId tuỳ chọn) |
+| **ConversationMessage** | Tin nhắn 2 chiều PH ↔ nhân viên gắn theo enrollment (LMS-15); có đánh dấu đọc theo từng phía. Là kênh nhắn tin DUY NHẤT (model `MessageThread`/`Message` của FixLMS đã gỡ khi reconcile). |
 | **Note** | Ghi chú nội bộ trên Lead (theo author) |
 | **EmailTemplate** | Template email tái sử dụng (trigger + subject + bodyHtml) |
 | **EmailQueue** | Hàng đợi email async (worker/cron gửi + retry ≤ maxAttempts) |
@@ -349,23 +347,6 @@ erDiagram
         string dedupeKey
         datetime readAt
     }
-    MessageThread {
-        string id PK
-        string studentId FK
-        string classId
-        string subject
-        datetime lastMessageAt
-    }
-    Message {
-        string id PK
-        string threadId FK
-        string senderUserId
-        string senderRole
-        string senderName
-        string body
-        datetime parentReadAt
-        datetime staffReadAt
-    }
     EmailTemplate {
         string id PK
         string code "unique"
@@ -423,7 +404,6 @@ erDiagram
         datetime readByStaffAt "null = chưa đọc"
     }
 
-    MessageThread ||--o{ Message : "threadId"
     EmailTemplate ||--o{ EmailLog : "templateId"
     Enrollment ||--o{ ConversationMessage : "enrollmentId"
 ```

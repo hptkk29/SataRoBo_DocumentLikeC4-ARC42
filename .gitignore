@@ -17,6 +17,9 @@ Thumbs.db
 # logs
 *.log
 
+# checklist rà doc (file làm việc cục bộ — KHÔNG đưa lên main)
+DOC-UPDATE-CHECKLIST.md
+
 # C4 render output (sinh bởi `npm run diagrams` / prebuild)
 public/likec4-views.js
 public/diagrams/*.svg

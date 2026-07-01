@@ -34,10 +34,29 @@ erDiagram
         AssignmentKind kind
         string classId FK
         string lessonId FK
+        string templateId FK "FL — nguồn template (nullable)"
         float totalPoints
         DateTime dueAt
         AssignmentStatus status
         string createdById FK
+    }
+
+    AssignmentTemplate {
+        string id PK
+        string title
+        string description
+        AssignmentKind kind
+        string lessonId FK
+        string curriculumId FK
+        float totalPoints
+        string createdById
+    }
+
+    AssignmentTemplateQuestion {
+        string id PK
+        string templateId FK
+        string questionId FK
+        int order
     }
 
     AssignmentSubmission {
@@ -95,6 +114,9 @@ erDiagram
     Assignment ||--o{ AssignmentSubmission : "1 bài → nhiều bài nộp"
     AssignmentSubmission ||--o{ SubmissionRubricScore : "1 bài nộp → 6 rubric score"
     Assignment ||--o{ AssignmentDocument : "đính kèm tài liệu"
+    AssignmentTemplate ||--o{ Assignment : "sinh bài giao (templateId)"
+    AssignmentTemplate ||--o{ AssignmentTemplateQuestion : "ngân hàng câu hỏi"
+    AssignmentTemplateQuestion }o--|| Question : "link Question"
     HomeworkAssignment }o--|| ClassSession : "gắn buổi dạy"
     StudentSkillAssessment }o--|| Student : "đánh giá kỹ năng HV"
 ```
@@ -137,6 +159,81 @@ Chỉ bài ở `DRAFT` mới `publish` được (`publishAssignment` kiểm tra 
 | `SUBMITTED` | HV đã nộp |
 | `GRADED` | Đã chấm |
 | `MISSED` | Bỏ qua / trễ hạn |
+
+---
+
+## 3B. Ngân hàng câu hỏi + `AssignmentTemplate` → tự sinh bài theo buổi (FixLMS)
+
+FixLMS tách **template bài tập** (nguồn theo khung chương trình/buổi) khỏi **bài giao cho lớp** (`Assignment`). Khi tạo lớp, hệ thống clone các template gắn buổi thành `Assignment` `DRAFT` cho lớp đó.
+
+### Ngân hàng câu hỏi (`Question` mở rộng)
+
+`Question` thêm các field để lọc theo khung chương trình + chấm điểm:
+
+```prisma
+model Question {
+  // ...
+  curriculumId String?   // lọc câu hỏi theo Sata x (khung chương trình)
+  courseId     String?   // lọc theo khóa
+  points       Float?    // điểm cho câu (null = dùng mặc định của đề/bài)
+  timeLimitSec Int?      // thời gian cho câu (giây)
+  lessonId     String?
+  assignmentId String?   // câu thuộc 1 Assignment cụ thể (sau khi clone)
+  templateLinks AssignmentTemplateQuestion[]  // gắn vào template (ngân hàng)
+}
+```
+
+### `AssignmentTemplate` + `AssignmentTemplateQuestion`
+
+```prisma
+model AssignmentTemplate {
+  id           String    @id @default(cuid())
+  title        String
+  description  String
+  kind         AssignmentKind @default(HOMEWORK)
+  lessonId     String?   // gắn buổi
+  curriculumId String?
+  totalPoints  Float     @default(10)
+  allowText    Boolean   @default(true)
+  allowFile    Boolean   @default(true)
+  createdById  String?   // dấu vết audit (flat — không relation Employee)
+  instances    Assignment[]                    // các bài giao sinh ra
+  templateQuestions AssignmentTemplateQuestion[]
+}
+
+model AssignmentTemplateQuestion {
+  templateId String
+  questionId String
+  order      Int    @default(0)
+  @@unique([templateId, questionId])
+}
+```
+
+- Template **không gắn lớp** — gán vào buổi (`lessonId`), rồi sinh `Assignment` cho từng lớp dùng buổi đó.
+- `Assignment` thêm `templateId` (nullable) + **`@@unique([classId, templateId])`** → mỗi template sinh **tối đa 1** `Assignment`/lớp. Bài tạo tay (`templateId = NULL`) **không** bị ràng buộc unique này.
+
+### `generateAssignmentsFromTemplates` — idempotent, best-effort
+
+```ts
+// lib/lms/assignment.ts
+export async function generateAssignmentsFromTemplates(opts: { classId: string }):
+  Promise<{ created: number; templateCount: number; skipped: number }>
+```
+
+Luồng:
+
+```
+1. Đọc ClassSessionPlan của lớp → tập lessonId đã pin.
+2. Tìm AssignmentTemplate có lessonId ∈ tập đó (kèm templateQuestions → question).
+3. Idempotent: bỏ template đã có Assignment cho lớp (theo templateId).
+4. Với mỗi template còn lại → tạo Assignment DRAFT:
+     - copy title/description/instructions/kind/totalPoints/allowText/allowFile
+     - CLONE mỗi Question (cloneQuestionForAssignment) → Question mới gắn Assignment đích
+     - status = DRAFT, createdById = null (hệ thống)
+5. Bắt lỗi P2002 (unique classId+templateId sinh song song) → coi như skip.
+```
+
+`cloneQuestionForAssignment` sao chép nguyên field câu hỏi (type/text/explanation/imageUrl/difficulty/tags/`curriculumId`/`courseId`/`points`/`timeLimitSec`/`lessonId`/correctAnswer/isPublic/notes) + `choices` (order/text/isCorrect/imageUrl). GV mở lớp sẽ thấy bài `DRAFT` sẵn để rà rồi `publish`.
 
 ---
 

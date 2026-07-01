@@ -21,16 +21,16 @@ sidebar:
 
 ### Feature flag `CONVERT_V2_ENABLED`
 
-Convert v2 được bảo vệ bởi flag môi trường. Mặc định **OFF** — hệ thống giữ flow convert v1:
+Convert v2 là **entry point DUY NHẤT** — mặc định **ON**. Không còn flow gộp lead cũ (v1) trên UI; đặt `CONVERT_V2_ENABLED=false` chỉ để **tắt khẩn cấp**:
 
 ```ts
 // lib/flags.ts
 export function isConvertV2Enabled(): boolean {
-  return process.env.CONVERT_V2_ENABLED === "true"; // mặc định OFF
+  return process.env.CONVERT_V2_ENABLED !== "false"; // mặc định ON
 }
 ```
 
-Flag được kiểm tra ở **cả server** trong `submitConvertV2` (chống bypass khi flag OFF):
+Flag vẫn được kiểm tra ở **server** trong `submitConvertV2` (chặn khi bị tắt khẩn cấp):
 
 ```ts
 if (!isConvertV2Enabled()) {
@@ -56,7 +56,7 @@ sequenceDiagram
     Sale->>UI: Điền thông tin PH + học viên
     UI->>SA: submitConvertV2(leadId, input)
     SA->>SA: auth() + flag gate + can() check
-    SA->>DB: scopedDb — tìm lead, đọc giá lớp/discount từ DB
+    SA->>DB: scopedDb — tìm lead, đọc giá lớp từ DB (bỏ ưu đãi — C6)
     SA->>SA: Tính idempotencyKey = SHA-256(payload)
     SA->>Svc: convertLeadV2(actor, { leadId, parent, students, idempotencyKey })
     Svc->>DB: IdempotencyKey.findUnique — trùng? trả kết quả cũ
@@ -121,11 +121,13 @@ export async function submitConvertV2(
     return { ok: false, error: 'Chỉ chuyển được lead của bạn' }
   }
 
-  // 5. Đọc giá thật từ DB — KHÔNG tin giá client gửi lên
-  const [classes, discounts] = await Promise.all([
-    sdb.class.findMany({ where: { id: { in: classIds }, deletedAt: null }, ... }),
-    sdb.courseDiscount.findMany({ where: { id: { in: discountIds }, active: true }, ... }),
-  ])
+  // 5. Đọc giá thật từ DB theo classId — KHÔNG tin giá client gửi lên.
+  //    C6 — BỎ ưu đãi: convert luôn discount = null (enrollment lưu finalPrice = listPrice,
+  //    discountAmount = 0). KHÔNG còn đọc CourseDiscount ở convert nữa.
+  const classes = await sdb.class.findMany({
+    where: { id: { in: classIds }, deletedAt: null },
+    select: { id: true, courseId: true, course: { select: { price: true } } },
+  })
 
   // 6. Tính idempotencyKey SHA-256
   const idempotencyKey = `convert:${leadId}:${createHash('sha256')
@@ -134,6 +136,11 @@ export async function submitConvertV2(
   return convertLeadV2(actor, { leadId, ..., idempotencyKey })
 }
 ```
+
+> **C5 — CCCD + địa chỉ phụ huynh:** form convert nhận thêm `parentCccd` (9/12 chữ số),
+> `parentAddress`, `parentWard` (phường/xã), `parentCity` (tỉnh/thành). Các field này ghi
+> lên **`User`** (hồ sơ phụ huynh), KHÔNG lưu trên `Student`; field rỗng bị bỏ qua (không
+> ghi đè bằng `null`). Xem [§9 — Kế hoạch 2 đợt & CCCD](#9-kế-hoạch-2-đợt--cccd-phụ-huynh).
 
 ---
 
@@ -171,13 +178,14 @@ if (!guard.ok) {
 }
 ```
 
-Ngoài ra, lead phải ở trạng thái `REGISTERED` (đã qua bước ghi nhận đăng ký ở R7-04) mới được convert:
-
-```ts
-if (lead.status !== "REGISTERED") {
-  return { ok: false, error: { code: "NOT_REGISTERED", message: "Lead phải ở trạng thái 'Đã đăng ký'" } };
-}
-```
+:::caution[C2 — BỎ chặn theo status]
+Convert v2 **KHÔNG còn** đòi `lead.status === "REGISTERED"` (mã lỗi `NOT_REGISTERED` đã gỡ).
+`REGISTERED` không phải cổng nghiệp vụ thật — **cổng tiền `PAYMENT_REQUIRED`** ở trên mới là
+điều kiện chốt. Cho convert từ **mọi status chưa kết thúc**; race double-submit vẫn được chặn
+bằng CLAIM atomic (`status NOT IN` các trạng thái terminal — xem [§4.3](#43-chống-race-condition-2-sale-song-song)).
+Guard `AWAITING_DECISION → REGISTERED` (đòi `hasRecordedPayment`) chỉ áp cho **chuyển trạng thái
+tay** trên kanban, không phải điều kiện convert.
+:::
 
 ---
 
@@ -251,13 +259,13 @@ Ngoài idempotency key, convert còn dùng **CLAIM atomic** với `updateMany` c
 ```ts
 // lib/crm/convert-lead-v2.ts — bên trong db.$transaction
 const claim = await tx.lead.updateMany({
-  where: { id: lead.id, status: "REGISTERED", deletedAt: null },
+  where: { id: lead.id, status: { notIn: ["ENROLLED", "LOST", "DUPLICATE"] }, deletedAt: null },
   data: { status: "ENROLLED", convertedById: actor.id, convertedAt: new Date() },
 });
 if (claim.count === 0) throw new Error("ALREADY_CONVERTED");
 ```
 
-Chỉ transaction nào update được (count = 1) mới tiếp tục tạo Student/Enrollment. Transaction thua (count = 0) throw và rollback toàn bộ.
+Điều kiện claim đổi từ `status = "REGISTERED"` sang `status NOT IN` các trạng thái terminal (`ENROLLED`/`LOST`/`DUPLICATE`) — chỉ transaction nào update được (count = 1) mới tiếp tục tạo Student/Enrollment. Lượt thua (đã có lượt khác chuyển sang `ENROLLED` ∈ terminal → count = 0) throw `ALREADY_CONVERTED` và rollback toàn bộ.
 
 ---
 
@@ -268,7 +276,7 @@ Bên trong `db.$transaction`, convert v2 tạo:
 | Bước \| Dữ liệu tạo \| Ghi chú |
 |---|---|---|
 | 1 \| `Lead.status = ENROLLED` \| Qua CLAIM atomic — chống race |
-| 2 \| `User` (Parent) \| `upsert` — reuse nếu đã có tài khoản, tạo mới với `PENDING_ACTIVATION` |
+| 2 \| `User` (Parent) \| `upsert` — reuse nếu đã có tài khoản, tạo mới với `PENDING_ACTIVATION`; ghi thêm `cccd`/`address`/`ward`/`city` (C5, bỏ qua field rỗng) |
 | 3 \| `Student` (mỗi học viên) \| Dedupe same-parent (tên+DOB): nếu tồn tại → chỉ tạo Enrollment |
 | 4 \| `Enrollment` (mỗi học viên) \| Ghi `listPrice`, `discountType`, `discountAmount`, `finalPrice`, `tuition` |
 | 5 \| `StudentConsent` \| `upsert` type `CLASS_MEDIA` nếu `consentMedia = true` |
@@ -424,15 +432,57 @@ Sau khi conflict `RESOLVED`, Sale có thể thử convert lại và hệ thống
 
 | Điểm khác biệt \| Convert v1 (`convert-lead.ts`) \| Convert v2 (`convert-lead-v2.ts`) |
 |---|---|---|
-| Flag kích hoạt \| Mặc định (không có flag) \| `CONVERT_V2_ENABLED=true` |
+| Flag kích hoạt \| Mặc định (không có flag) \| Mặc định **ON** (`CONVERT_V2_ENABLED=false` để tắt khẩn cấp) |
 | Guard thanh toán \| Không có \| `PAYMENT_REQUIRED` (có Payment RECORDED \| totalPrice=0) |
-| Guard trạng thái lead \| Bất kỳ (không phải ENROLLED) \| Phải là `REGISTERED` |
+| Guard trạng thái lead \| Bất kỳ (không phải ENROLLED) \| BỎ chặn status (C2) — chỉ CLAIM atomic `NOT IN` terminal |
+| Ưu đãi / discount \| Có `discountId` \| BỎ (C6) — luôn `discount: null`, `finalPrice = listPrice` |
+| CCCD + địa chỉ PH \| Không có \| `parentCccd`/địa chỉ ghi lên `User` (C5) |
+| Kế hoạch 2 đợt \| Không có \| `recordInstallmentPlan` + duyệt (`installments:approve`) |
 | Số học viên \| 1 học viên / lần convert \| Nhiều học viên trong 1 lần convert |
 | Idempotency \| Không có bảng \| SHA-256 → `IdempotencyKey` (cùng transaction) |
 | Dedupe phụ huynh \| Không có \| 3 nhánh (none/reuse/conflict) qua `findParentMatch` |
 | Dedupe học viên \| Không có \| Same-parent + tên+DOB qua `findExistingStudent` |
 | Consent học viên \| Không có \| `StudentConsent.upsert` per học viên |
 | Order/Invoice \| Tạo trong transaction \| Không tạo (Payment đã RECORDED ở R7-04) |
+
+---
+
+## 9. Kế hoạch 2 đợt & CCCD phụ huynh
+
+Sau khi convert commit thành công, `submitConvertV2` xử lý thêm **kế hoạch học phí 2 đợt** (nếu form chọn `plan: "TWO"`). Bước này **KHÔNG atomic với convert** — thất bại chỉ trả cảnh báo (`installmentWarning`), không đảo enrollment đã tạo.
+
+```ts
+// app/(admin)/admin/leads/[id]/convert/actions.ts — sau khi convertLeadV2 ok
+if (d.installment?.plan === 'TWO') {
+  const order = await sdb.order.findFirst({
+    where: { leadId, type: 'COURSE' },
+    orderBy: { createdAt: 'desc' },
+    select: { id: true, totalAmount: true },
+  })
+  // dot2 = total − dot1 (computeInstallmentSplit) → luôn khớp ràng buộc lib
+  const { dot1, dot2 } = computeInstallmentSplit(order.totalAmount, d.installment.dot1Amount ?? 0)
+  const plan = await recordInstallmentPlan({ orderId: order.id, dot1Amount: dot1, dot2Amount: dot2,
+    dot2DueDate: new Date(d.installment.dot2DueDate), actorId })
+  // Có đợt 2 thực sự → gửi quản lý cơ sở DUYỆT (PENDING_APPROVAL)
+  if (plan.ok && dot2 > 0) {
+    await requestInstallmentApproval({ orderId: order.id, actor: { id: actorId, name: actorName } })
+  }
+}
+```
+
+### Luồng duyệt kế hoạch 2 đợt
+
+Kế hoạch có đợt 2 phải được **CENTER_MANAGER / SUPER_ADMIN** duyệt (`installments:approve`). Trước khi duyệt, đợt 2 dù đánh dấu `PAID` ở sổ đợt (Ledger-B) vẫn **chưa tính tiền** (chưa ghi `Payment`):
+
+| Hàm (`lib/orders/installments.ts`) | Quyền | Tác dụng |
+|---|---|---|
+| `requestInstallmentApproval` | — (Sale) | Đặt `Order.installmentApprovalStatus = PENDING_APPROVAL` + audit |
+| `approveInstallmentPlan` | `installments:approve` | `APPROVED` + ghi bù `Payment` đợt 2 nếu đã PAID; audit |
+| `rejectInstallmentPlan` | `installments:approve` | `REJECTED` (reason **bắt buộc**) + audit |
+
+Cột duyệt lưu trên `Order`: `installmentApprovalStatus` (enum `InstallmentApprovalStatus{ PENDING_APPROVAL, APPROVED, REJECTED }`), `installmentRequestedById`, `installmentApprovedById`, `installmentApprovedAt`, `installmentRejectReason`. `null` = đơn không có kế hoạch 2 đợt cần duyệt.
+
+> **Ghi tiền hợp nhất:** đợt 1 (đã thu) ghi `Payment(RECORDED)` ngay qua `ensureOrderPaymentRecorded` (idempotent). Đợt 2 chỉ ghi `Payment` khi `markInstallmentPaid` **và** kế hoạch đã `APPROVED` (hoặc `null` = không cần duyệt). Xem [Thanh toán & Biên lai](/sis-finance/thanh-toan-bien-lai/).
 
 ---
 

@@ -27,6 +27,7 @@ export default defineConfig({
           items: [
             { label: "Giới thiệu hệ thống", slug: "tong-quan/gioi-thieu" },
             { label: "Luồng tổng quát hệ thống", slug: "tong-quan/luong-tong-quat" },
+            { label: "Luồng chạy hệ thống (DB→BE→API→FE)", slug: "tong-quan/luong-chay-he-thong" },
             { label: "Bản đồ tính năng", slug: "tong-quan/ban-do-tinh-nang" },
             { label: "Bối cảnh hệ thống (C4 L1)", slug: "tong-quan/boi-canh" },
           ],

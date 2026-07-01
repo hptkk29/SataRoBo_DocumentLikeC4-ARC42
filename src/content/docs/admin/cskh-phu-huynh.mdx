@@ -5,12 +5,13 @@ sidebar:
   order: 6
 ---
 
-> Khu vực **CSKH & Phụ huynh** gồm 6 module: Yêu cầu phụ huynh · Đánh giá PH / Khảo sát NPS · Đánh giá & Khảo sát (form builder, flag `EVAL_V2_ENABLED`) · Thông báo phụ huynh · Cảnh báo rủi ro · Chăm sóc học viên. Phụ huynh tạo yêu cầu từ [Portal phụ huynh](/portal/tong-quan/).
+> Khu vực **CSKH & Phụ huynh** gồm 7 module: **Tin nhắn (PH↔GV)** · Yêu cầu phụ huynh · Đánh giá PH / Khảo sát NPS · Đánh giá & Khảo sát (form builder, flag `EVAL_V2_ENABLED`) · Thông báo phụ huynh · Cảnh báo rủi ro · Chăm sóc học viên. Phụ huynh tạo yêu cầu từ [Portal phụ huynh](/portal/tong-quan/).
 
 ## Vị trí code
 
 | Module | Route admin | Thư mục nguồn |
 |---|---|---|
+| Tin nhắn (PH↔GV) | `/admin/tin-nhan` | `app/(admin)/admin/tin-nhan/` |
 | Yêu cầu phụ huynh | `/admin/parent-requests` | `app/(admin)/admin/parent-requests/` |
 | Báo vắng (redirect) | `/admin/parent-requests/bao-vang` | `app/(admin)/admin/parent-requests/bao-vang/` |
 | Đánh giá PH | `/admin/parent-feedback` | `app/(admin)/admin/parent-feedback/` |
@@ -223,20 +224,27 @@ Toàn bộ module này bị kiểm soát bởi `isEvalV2Enabled()` (`lib/flags.t
 
 ### 3.1 Mô hình dữ liệu
 
-**Enum `EvalScope`**: `TEACHER_EVAL` (đánh giá giáo viên) · `CENTER_SURVEY` (khảo sát cơ sở)
+**Enum `EvalScope`** (3 giá trị): `TEACHER_EVAL` (đánh giá giáo viên) · `CENTER_SURVEY` (khảo sát cơ sở) · `SESSION_EVAL` (**phiếu đánh giá buổi** — GV đánh giá HS theo từng buổi, dùng chung cho cả **lớp trải nghiệm**; FixLMS FL4-01).
+
+:::note[SESSION_EVAL nộp theo buổi, không qua đợt]
+Phiếu `SESSION_EVAL` do GV điền per-học-viên sau mỗi buổi (`lib/eval/session-eval.ts` — idempotent theo round×buổi×HS), lưu `EvalResponse` gắn phẳng `studentId` + `classSessionId` (buổi lớp chính) hoặc `trialClassSessionId` (buổi lớp trải nghiệm). Phụ huynh xem lại tại `/portal/nhan-xet`. Đây là luồng riêng, không dùng `EvaluationRound` OPEN/CLOSE như `TEACHER_EVAL`/`CENTER_SURVEY`.
+:::
 
 **Enum `EvalFormStatus`**: `DRAFT` · `ACTIVE` · `ARCHIVED`
 
 **Enum `EvaluationRoundStatus`**: `DRAFT` · `OPEN` · `CLOSED`
 
-**Enum `EvalQuestionType`**:
+**Enum `EvalQuestionType`** (5 giá trị):
 
 ```
 STAR_RATING → Chấm sao (1–5)
 RADIO       → Một lựa chọn
 CHECKBOX    → Nhiều lựa chọn
 TEXTBOX     → Nhập văn bản
+PHOTO       → Ô tải ảnh (ảnh dự án/lớp trong phiếu buổi); urls lưu EvalAnswer.valueOptions
 ```
+
+`EvalQuestion` còn có `groupLabel` (nhóm câu hỏi: Kiến thức / Kỹ năng / Sản phẩm / Thái độ) và `allowCustomText` (cho nhập thêm văn bản tự do).
 
 Quan hệ: `EvalForm` → `EvalQuestion[]` → `EvaluationRound[]` → `EvalResponse[]` → `EvalAnswer[]`.
 
@@ -375,10 +383,47 @@ Action hoàn tất task: `completeCareTask(id)` — xem mục 5.2 (dùng chung `
 
 ---
 
-## 7. Tóm tắt quyền toàn khu vực
+## 7. Tin nhắn hai chiều PH↔GV (`tin-nhan`)
+
+Kênh nhắn tin trực tiếp giữa **phụ huynh và giáo viên/CSKH** theo từng **đăng ký học** (`Enrollment`) — không đi qua Messenger/Zalo. Phía phụ huynh dùng ở Portal; phía admin ở `/admin/tin-nhan`.
+
+### 7.1 Mô hình dữ liệu
+
+Model `ConversationMessage` (thread phẳng theo `enrollmentId`, không có bảng thread riêng):
+
+| Field | Kiểu | Ghi chú |
+|---|---|---|
+| `enrollmentId` | `String` | Thread = 1 đăng ký học |
+| `authorUserId` | `String` | Người gửi |
+| `authorSide` | `ConversationSide` | `PARENT` \| `STAFF` |
+| `body` | `Text` | Nội dung |
+| `readByParentAt` | `DateTime?` | Null = PH chưa đọc |
+| `readByStaffAt` | `DateTime?` | Null = staff chưa đọc |
+
+Service: `lib/conversation/service` — `getThread()`, `markThreadRead()`, `postMessage()`.
+
+### 7.2 Action surface
+
+| Action | File | Gate | Tác dụng |
+|---|---|---|---|
+| `sendStaffMessage(input)` | `tin-nhan/_actions.ts` | `classes:view-all` \| `classes:view-own` + `staffOwnsEnrollment` | Gửi tin phía staff (`authorSide=STAFF`); chống IDOR theo lớp phụ trách |
+| `staffOwnsEnrollment(actor, enrollmentId)` | `tin-nhan/_actions.ts` | — | Helper: staff có phụ trách lớp của đăng ký này không |
+
+### 7.3 Phân quyền & cách ly cơ sở
+
+Menu gate: `parent-requests:manage` **hoặc** `classes:view-own` (CSKH/quản lý + GV) — ẩn khỏi KT/MKT/HR/Training theo vệ sinh sidebar (FL W0-NAV-2). Trang re-check quyền:
+- **Manager/Super** (`classes:view-all`): danh sách lớp lấy qua `scopedDb(actor)` → **cách ly cơ sở** (CS1 không thấy hội thoại CS2).
+- **GV** (`classes:view-own`): chỉ lớp được phân công (`allowedClassIds`).
+
+**UI component:** `_components/reply-form.tsx`.
+
+---
+
+## 8. Tóm tắt quyền toàn khu vực
 
 | Module | Quyền yêu cầu | Vai trò |
 |---|---|---|
+| Tin nhắn PH↔GV | `parent-requests:manage` \| `classes:view-own` | SUPER_ADMIN, CENTER_MANAGER, SALES_CSM, TEACHER |
 | Yêu cầu PH | `parent-requests:manage` | SUPER_ADMIN, CENTER_MANAGER, SALES_CSM |
 | Đánh giá PH + Khảo sát NPS | `parent-feedback:view` | Tất cả admin |
 | Evaluations (form builder) | `evaluations:manage` / `evaluations:view-detail` / `evaluations:view-aggregate` | Theo cấu hình |
@@ -388,7 +433,7 @@ Action hoàn tất task: `completeCareTask(id)` — xem mục 5.2 (dùng chung `
 
 ---
 
-## 8. Liên kết liên module
+## 9. Liên kết liên module
 
 - **Portal phụ huynh** tạo yêu cầu tại `/portal/yeu-cau` → hiển thị trong `/admin/parent-requests`. Xem [Tổng quan Portal](/portal/tong-quan/).
 - Giải quyết báo vắng tự động cập nhật bảng `Attendance` và `MakeupNeed` → phản ánh tại `/admin/hoc-bu`.

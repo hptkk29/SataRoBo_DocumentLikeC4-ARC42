@@ -65,7 +65,9 @@ Route: `/admin/users/[id]/org-roles` — gọi `listRoles()` + `listUserOrgRoles
 
 ### 2.1 Matrix tĩnh v1 (đang chạy)
 
-File `lib/auth/permissions.ts`. 8 vai trò (enum `Role` Prisma): `SUPER_ADMIN`, `CENTER_MANAGER`, `HR`, `SALES_CSM`, `TEACHER`, `MARKETING`, `ACCOUNTANT`, `PARENT`.
+File `lib/auth/permissions.ts`. **9 vai trò** (enum `Role` Prisma): `SUPER_ADMIN`, `CENTER_MANAGER`, `HR`, `SALES_CSM`, `TEACHER`, `TRAINING`, `MARKETING`, `ACCOUNTANT`, `PARENT`.
+
+> **`TRAINING` (Đào tạo)** thêm ở FixLMS (QĐ-T1): quản lý **toàn bộ LMS** (giáo trình / SCORM / ngân hàng câu hỏi / bài tập) trên phạm vi toàn hệ thống — **khác `TEACHER`** (chỉ thao tác trên lớp được phân công). 8 vai trò nhân viên + `PARENT` (portal, không vào `/admin`).
 
 **Multi-role (Đợt 3B):**
 - `User.role` (primary — fallback) + `User.roles[]` (union quyền — ưu tiên nếu không rỗng).
@@ -352,7 +354,7 @@ Không có quyền gate riêng (mọi staff đăng nhập đều vào được).
 | `isRbacV2Enabled()` | `RBAC_V2_ENABLED` | **OFF** | RBAC động đọc quyền từ DB — hiện shadow mode |
 | `isCommonLoginEnabled()` | `COMMON_LOGIN_ENABLED` | **ON** | Login chung satarobo.vn/login + redirect theo role |
 | `isDispatcherEnabled()` | `DISPATCHER_ENABLED` | **ON** | Dispatcher DomainEvent (cron) |
-| `isConvertV2Enabled()` | `CONVERT_V2_ENABLED` | **OFF** | Convert v2 (guard payment + multi-student + dedupe) |
+| `isConvertV2Enabled()` | `CONVERT_V2_ENABLED` | **ON** | Convert v2 (per-child, guard payment CONFIRMED, multi-student, dedupe) — **entry point duy nhất**; đặt `=false` chỉ để tắt khẩn cấp |
 | `isSessionLifecycleV2Enabled()` | `SESSION_LIFECYCLE_V2` | **OFF** | Session state machine v2 |
 | `isMediaSignedUrlEnabled()` | `MEDIA_SIGNED_URL` | **OFF** | Signed URL R2 cho ảnh lớp |
 | `isEvalV2Enabled()` | `EVAL_V2_ENABLED` | **OFF** | Module đánh giá GV + khảo sát NPS v2 (gate menu sidebar) |

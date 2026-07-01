@@ -9,11 +9,10 @@ sidebar:
 
 ## Blocker phải xử lý NGAY
 
-:::danger[B0 · Fix tiền/ghi danh chưa commit]
-Các fix **PH-1** (split-brain Payment), **PH-2** (Lead→REGISTERED), **C4/C5** + migration `20260629142518_lead_payment_enroll_fields` đang nằm ở **working tree, CHƯA COMMIT** (nguồn: arc42 §11 cảnh báo "Chưa commit").
+:::tip[B0 · Fix tiền/ghi danh — ĐÃ GIẢI QUYẾT]
+Các fix **PH-1** (split-brain Payment), **PH-2** (Lead→REGISTERED), **C4/C5** + migration `20260629142518_lead_payment_enroll_fields` đã được **commit vào nhánh `fixlms`** (các commit `7af21d7` → `aed7624`: nền lead→payment→enroll + hợp nhất sổ Payment + CCCD/địa chỉ PH + 2 đợt duyệt). Working tree không còn thay đổi treo.
 
-**Rủi ro:** mất thay đổi nền nếu reset/clean nhầm; môi trường khác thiếu migration.
-**Giải pháp:** chạy test → commit + push → gắn `prisma migrate deploy` vào pipeline. **Ước lượng: 0.5–1 ngày-người.**
+**Còn lại:** đảm bảo `prisma migrate deploy` chạy trên **staging/prod** (mới có ở repo/local) — xác minh bằng `prisma migrate status` mỗi môi trường trước go-live.
 :::
 
 ## 10 tồn đọng nghiêm trọng (HIGH)
@@ -30,7 +29,7 @@ Các fix **PH-1** (split-brain Payment), **PH-2** (Lead→REGISTERED), **C4/C5**
 
 | Mã | Vấn đề | Bằng chứng | Giải pháp | PD |
 |---|---|---|---|:---:|
-| **H2** | **2 luồng convert; v1 `closeLeadAsEnrolled` bỏ qua guard thanh toán** → ghi danh + tạo Order khi chưa thu tiền | `lib/flags.ts CONVERT_V2_ENABLED` OFF; `closeLeadAsEnrolled` không qua `evaluatePaymentGuard` | Bật `CONVERT_V2` staging → đối chiếu → cắt v1 delegate sang `convertLeadV2` → gỡ flag; re-check sĩ số + tiên quyết | 5–7 |
+| **H2** | **Còn code convert v1 song song** (`closeLeadAsEnrolled`) — dù v2 đã là entry mặc định, v1 vẫn tồn tại như kill-switch và bỏ qua `evaluatePaymentGuard` | `lib/flags.ts` `isConvertV2Enabled()` mặc định **ON** (v2 entry duy nhất trên UI); v1 chỉ chạy khi `CONVERT_V2_ENABLED=false` | Cắt hẳn v1 delegate sang `convertLeadV2` (hoặc chèn guard) → **gỡ flag** + xóa code chết; re-check sĩ số + tiên quyết | 2–4 |
 | **H3** | **2 luồng hoàn tiền tách rời** — duyệt `RefundRequest` không tự sinh bút toán `refundPayment` → lệch sổ cái | `hoan-phi-cong-no.mdx §6`: hai cơ chế độc lập; `APPROVED→PAID` manual | Khi `APPROVED→PAID` gọi `refundPayment` (Payment âm) atomic; đồng bộ tiền thực nhận ở `debt.ts` | 3–5 |
 
 ### Nhóm ⚙️ Vận hành & Tính năng
@@ -39,7 +38,7 @@ Các fix **PH-1** (split-brain Payment), **PH-2** (Lead→REGISTERED), **C4/C5**
 |---|---|---|---|:---:|
 | **H5** | **Vai trò TRAINING thiếu quyền duyệt/phát hành ReportCard & CourseCompletion** → nghẽn học bạ | `phong-dao-tao.md`: `permissions.ts:382,390,391` | Thêm capability `review` cho TRAINING (hoặc xác nhận dồn lên CENTER_MANAGER) | 1–2 |
 | **H6** | **`importApprovedShifts` đè TOÀN BỘ lịch tháng** (`deleteMany→createMany` 5000 dòng, không rollback) | `nhan-su §6.3`: "ĐÈ HOÀN TOÀN lịch tháng" | Preview/diff trước commit; **upsert theo `[userId,date]`**; snapshot trước khi đè để rollback | 3–4 |
-| **H7** | **GA4 + Meta Pixel có thể không mount** trên public site → mất tracking ROAS | `seo-tracking.mdx §3.4` caution không mount trong layout; `fbq` còn placeholder | Verify + mount component; điền `fbq` snippet thật; kiểm GA4 realtime + Meta Events Manager; CI check tag | 2–3 |
+| **H7** | **GA4 + Meta Pixel phụ thuộc env prod** → nếu thiếu env, không track ROAS | Thực tế `<MetaPixel />` + `<GA4 />` **đã mount ở root `app/layout.tsx`** với snippet `fbq`/`gtag` thật, consent-gated; điều kiện chạy = `NEXT_PUBLIC_META_PIXEL_ID` / `NEXT_PUBLIC_GA4_ID` set + user cấp consent | Xác minh env production đã cấu hình; kiểm GA4 realtime + Meta Events Manager; CI check tag | 1–2 |
 | **H8** | **SCORM + Eval V2 build hoàn chỉnh nhưng flag OFF** → "đã làm" nhưng chưa chạy thật, rủi ro vỡ khi bật | `lib/flags.ts isScormEnabled/isEvalV2Enabled` OFF | Rollout có kiểm soát: bật staging → e2e → bật prod theo cơ sở; CI chạy với flag ON định kỳ | 5–8 |
 | **H10** | **Backup/DR mới ở mức MỤC TIÊU** (RPO 24h/RTO 4-8h), chưa drill → có thể mất tới 24h dữ liệu | `deployment.mdx`: mục tiêu; PITR runbook chưa drill | DR drill restore vào staging, đo RTO/RPO thật; PITR + backup tần suất cao cho bảng tiền | 3–5 |
 
@@ -66,7 +65,7 @@ Sổ rủi ro cũ §11 ghi *"consent ảnh không có UI cấp/thu hồi"* và *
 | Bật feature-flag lộ bug chưa test prod (5 flag OFF lâu) | Trung bình–Cao | Cao | CI/e2e với flag ON trên staging; bật theo cơ sở |
 | Mất dữ liệu vận hành (DR chưa drill, import ca đè tháng, hard-delete) | Cao | Thấp–Trung bình | DR drill; soft-delete; preview/rollback cho import |
 | Lộ PII trẻ em (ảnh URL thô, secret HMAC chỉ warn) | Cao (pháp lý/uy tín) | Trung bình | Signed-URL fail-closed; fail-fast secret; audit ảnh |
-| Mất tracking marketing (GA4/Pixel chưa mount, thiếu env Meta) | Trung bình | Trung bình | Mount + verify; health-check + alert khi sync 0 record |
+| Mất tracking marketing (thiếu env GA4/Meta ở prod; component đã mount) | Trung bình | Trung bình | Verify env prod; health-check + alert khi sync 0 record |
 | Phụ thuộc 1 vùng + chuỗi SaaS (Vercel/Supabase/Upstash/R2/Resend) | Cao nếu sự cố | Thấp | Monitor status; runbook DR; (tương lai) Dockerfile self-host |
 | Cutover RBAC v2 / migrate orgUnitId sai | Cao | Trung bình | Shadow diff = 0 trước flip; bật theo cohort; cờ rollback |
 | Nợ kỹ thuật tích tụ (split-brain, schema 170 model) | Trung bình | Cao | Đặt mốc sunset từng cặp 2-phase; `@deprecated` rõ |

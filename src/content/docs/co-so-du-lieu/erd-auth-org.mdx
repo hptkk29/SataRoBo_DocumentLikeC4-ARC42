@@ -432,11 +432,13 @@ erDiagram
 
 | Enum | Giá trị |
 |---|---|
-| `Role` | `SUPER_ADMIN` \| `CENTER_MANAGER` \| `HR` \| `SALES_CSM` \| `TEACHER` \| `MARKETING` \| `ACCOUNTANT` \| `PARENT` |
+| `Role` | `SUPER_ADMIN` \| `CENTER_MANAGER` \| `HR` \| `SALES_CSM` \| `TEACHER` \| `TRAINING` \| `MARKETING` \| `ACCOUNTANT` \| `PARENT` (9 role) |
 | `GrantType` | `ALLOW` \| `DENY` |
 | `AccountStatus` | `PENDING_ACTIVATION` \| `ACTIVE` \| `DISABLED` |
 | `OtpChannel` | `EMAIL` \| `SMS` |
 | `OtpPurpose` | `ACTIVATION` \| `RESET` \| `CHANGE_CONTACT` |
+
+> **`Role.TRAINING`** (FixLMS) — vai trò **Đào tạo**, quản lý TOÀN BỘ LMS (curriculum / SCORM / ngân hàng câu hỏi / bài tập / học liệu buổi). KHÁC `TEACHER` (chỉ thao tác trong lớp được giao). Staff role = 8 (mọi role trừ `PARENT`).
 
 ### Tổ chức & RBAC
 

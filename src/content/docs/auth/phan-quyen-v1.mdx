@@ -18,9 +18,9 @@ sidebar:
 
 ---
 
-## 1. 8 vai trò (`enum Role`)
+## 1. 9 vai trò (`enum Role`)
 
-Enum `Role` trong `prisma/schema.prisma` — 8 giá trị (Phase T0.1, đã đổi tên `MANAGER→CENTER_MANAGER`, `SALES→SALES_CSM`, thêm `PARENT`):
+Enum `Role` trong `prisma/schema.prisma` — 9 giá trị (Phase T0.1 đổi tên `MANAGER→CENTER_MANAGER`, `SALES→SALES_CSM`, thêm `PARENT`; FixLMS W0 (QĐ-T1) thêm `TRAINING`):
 
 | Enum value | Mô tả ngắn |
 |---|---|
@@ -28,7 +28,8 @@ Enum `Role` trong `prisma/schema.prisma` — 8 giá trị (Phase T0.1, đã đ�
 | `CENTER_MANAGER` | Quản lý cơ sở (CS1 hoặc CS2) — quyền rộng trong cơ sở mình phụ trách |
 | `HR` | Nhân sự — quản lý hồ sơ nhân viên, hợp đồng, bảng lương |
 | `SALES_CSM` | Tư vấn & chăm sóc học viên — tiếp cận lead, đăng ký, theo dõi thanh toán |
-| `TEACHER` | Giáo viên — lớp mình dạy, bài tập, điểm danh, chấm bài |
+| `TEACHER` | Giáo viên — **lớp mình được giao**, bài tập, điểm danh, chấm bài |
+| `TRAINING` | Đào tạo — biên soạn & quản lý **toàn bộ LMS** (chương trình/SCORM/câu hỏi/bài tập). **Khác `TEACHER`**: TRAINING soạn nội dung toàn hệ thống, TEACHER chỉ dạy lớp được giao |
 | `MARKETING` | Marketing — nội dung, blog, tin tức, lead toàn hệ thống (xem), voucher |
 | `ACCOUNTANT` | Kế toán — xác nhận thanh toán, xem lương, kiểm kho, xuất báo cáo |
 | `PARENT` | Phụ huynh (portal `hocvien.satarobo.vn`) — **không có action admin nào**, không xuất hiện trong `PERMISSIONS` |
@@ -41,7 +42,7 @@ Enum `Role` trong `prisma/schema.prisma` — 8 giá trị (Phase T0.1, đã đ�
 
 ### Định nghĩa
 
-Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"<resource>:<verb>"`. Tổng cộng **143 action** (tính đến Phase 5.13).
+Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"<resource>:<verb>"`. Tổng cộng **147 action** (Phase 5.13 + FixLMS: thêm `training:manage`, `trials:config`, `lesson-change:approve`, `teaching-materials:view-own-class`, `installments:approve`).
 
 `lib/auth/action-registry.ts` export `ACTION_REGISTRY = ALL_ACTIONS` (object keys của `PERMISSIONS`) làm single source of truth cho validator và UI dropdown gán quyền.
 
@@ -53,15 +54,15 @@ Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"
 | `honors` | 5 | `honors:create`, `honors:settings` |
 | `jobs` | 4 | `jobs:create`, `jobs:delete` |
 | `leads` | 7 | `leads:view-all`, `leads:view-own`, `leads:assign`, `leads:export` |
-| `trials` / `training` | 6 | `trials:manage`, `trials:assign-teacher`, `trials:override-capacity`, `training:manage` |
-| `students` | 6 | `students:view-all`, `students:view-own-class`, `students:import` |
-| `classes` / `class_group` | 8 | `classes:view-all`, `classes:view-own`, `class_group:create` |
+| `trials` / `training` / `lesson-change` | 8 | `trials:manage`, `trials:assign-teacher`, `trials:override-capacity`, `trials:config`, `training:manage`, `lesson-change:approve` |
+| `students` | 7 | `students:view-all`, `students:view-own-class`, `students:change-code`, `students:import` |
+| `classes` / `class_group` | 9 | `classes:view-all`, `classes:view-own`, `class_group:create` |
 | `enrollments` / `completions` | 8 | `enrollments:transfer`, `enrollments:cancel`, `completions:manage` |
 | `sessions` / `attendance` | 6 | `sessions:create`, `attendance:mark`, `attendance:edit` |
-| `curriculum` / `courses` / `course-packages` | 8 | `curriculum:delete`, `courses:edit`, `course-packages:edit` |
-| `questions` / `exams` / `assignments` | 12 | `questions:author`, `exams:grade`, `assignments:grade` |
+| `curriculum` / `courses` / `course-packages` | 10 | `curriculum:delete`, `courses:edit`, `course-packages:edit` |
+| `questions` / `exams` / `assignments` | 14 | `questions:author`, `exams:grade`, `assignments:grade` |
 | `evaluations` / `report-cards` / `satacoin` | 6 | `evaluations:view-aggregate`, `report-cards:review`, `satacoin:manage` |
-| `media` / `documents` | 6 | `media:approve`, `documents:upload` |
+| `media` / `documents` / `teaching-materials` | 7 | `media:approve`, `documents:upload`, `teaching-materials:view-own-class` |
 | `hr_attendance` | 3 | `hr_attendance:checkin`, `hr_attendance:view`, `hr_attendance:adjust` |
 | `blog` / `news` | 9 | `blog:create`, `news:publish` |
 | `payroll` | 2 | `payroll:view`, `payroll:edit` |
@@ -69,14 +70,14 @@ Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"
 | `inventory` / `kits` | 6 | `inventory:movement`, `inventory:audit`, `kits:edit` |
 | `site-content` | 2 | `site-content:view`, `site-content:edit` |
 | `audit-logs` / `settings` / `users` / `roles` | 6 | `settings:edit`, `users:manage`, `roles:manage` |
-| `payments` / `orders` | 5 | `payments:record`, `payments:confirm`, `orders:manage` |
+| `payments` / `orders` / `installments` | 6 | `payments:record`, `payments:confirm`, `installments:approve`, `orders:manage` |
 | `vouchers` / `products` | 4 | `vouchers:manage`, `products:manage` |
 | `notifications` / `parent-requests` / `parent-feedback` | 3 | `notifications:manage`, `parent-feedback:view` |
 | `emails` | 2 | `emails:view`, `emails:manage` |
 
 ### Verbs chuẩn
 
-`view-all` · `view-own` · `view-public` · `view-own-class` · `view-salary` · `view-personal` · `create` · `edit` · `delete` · `manage` · `settings` · `import` · `export` · `assign` · `transfer` · `cancel` · `upload` · `approve` · `publish` · `movement` · `audit` · `mark` · `author` · `grade`
+`view-all` · `view-own` · `view-public` · `view-own-class` · `view-salary` · `view-personal` · `create` · `edit` · `delete` · `manage` · `settings` · `config` · `import` · `export` · `assign` · `transfer` · `cancel` · `upload` · `approve` · `publish` · `movement` · `audit` · `mark` · `author` · `grade`
 
 ---
 
@@ -289,7 +290,7 @@ enum GrantType {
 | `canViewParentContact(user)` | Được xem SĐT/email phụ huynh (PII) — chỉ `SUPER_ADMIN`, `CENTER_MANAGER`, `ACCOUNTANT`, `SALES_CSM` |
 | `isSuperAdmin(role)` | Shortcut kiểm tra SUPER_ADMIN |
 | `isRole(role, ...allowed)` | Kiểm tra role đơn thuần (không xét roles[]) |
-| `ALL_ACTIONS` | `Object.keys(PERMISSIONS)` — danh sách 143 action, single source of truth |
+| `ALL_ACTIONS` | `Object.keys(PERMISSIONS)` — danh sách 147 action, single source of truth |
 
 ---
 

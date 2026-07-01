@@ -123,13 +123,33 @@ Mỗi `Order` chứa `OrderItem[]` — polymorphic liên kết `enrollmentId` / 
 | Action | Quyền | Tác dụng |
 |---|---|---|
 | `createOrderManualAction` | `orders:manage` | Tạo đơn + item + giảm tồn kho + voucher redemption — 1 `$transaction` |
+| `previewVoucherAction` | `orders:manage` | Tính thử giảm giá voucher (read-only) trước khi tạo đơn |
 | `changeOrderStatusAction` | `orders:manage` | Chuyển trạng thái (validate `canTransition`) + ghi `OrderStatusHistory` — optimistic lock FIX-H9 |
 | `updateOrderNoteAction` | `orders:manage` | Cập nhật `customerNote` / `internalNote` |
-| `sendOrderEmailAction` | `orders:manage` | Gửi email đơn hàng qua `lib/email/trigger` |
-| `recordInstallmentPlanAction` | `orders:manage` | Lưu kế hoạch 2 đợt (`OrderInstallment`) — xoá cũ, tạo mới trong tx |
-| `markInstallmentPaidAction` | `orders:manage` | Đánh dấu đợt thanh toán đã thu — tính lại `paidAt`/`status` đơn |
+| `sendManualOrderEmailAction` | `orders:manage` | Gửi email đơn hàng qua `lib/email/trigger` |
+| `recordOrderInstallmentsAction` | `orders:manage` | Lưu kế hoạch 2 đợt (`OrderInstallment`) — xoá cũ, tạo mới trong tx |
+| `markOrderInstallmentPaidAction` | `orders:manage` | Đánh dấu đợt thanh toán đã thu — tính lại `paidAt`/`status` đơn |
 | `loadCreateOrderFormData` | `orders:view` | Lấy danh sách học viên/sản phẩm/phương thức để điền form (read-only) |
-| `getOrderQrCode` | `orders:view` | Lấy QR code theo `paymentMethodId` từ `gatewayConfig` |
+
+Đơn còn snapshot thông tin người mua khi tạo/chốt: `customerEmail` (**bắt buộc**), `customerCccd` (9/12 số), `customerWard` / `customerCity` / `customerAddress` (combobox tỉnh/phường từ `vietnam-address-data`).
+
+### 2a-bis. Duyệt kế hoạch trả góp 2 đợt (`orders/_components/_installment-approval-actions.ts`)
+
+Khi đơn dùng **kế hoạch 2 đợt** (`OrderInstallment`), Sale ghi kế hoạch nhưng **QLCS/Super phải duyệt** trước khi hiệu lực. Trạng thái duyệt lưu ở `Order.installmentApprovalStatus`:
+
+**Enum `InstallmentApprovalStatus`**: `PENDING_APPROVAL` · `APPROVED` · `REJECTED`.
+
+| Action | Quyền | Tác dụng |
+|---|---|---|
+| `requestInstallmentApprovalAction(orderId)` | `orders:manage` (Sale) | Yêu cầu duyệt kế hoạch 2 đợt → `PENDING_APPROVAL` |
+| `approveInstallmentPlanAction(orderId, reason?)` | `installments:approve` | Duyệt kế hoạch → `APPROVED` |
+| `rejectInstallmentPlanAction(orderId, reason)` | `installments:approve` | Từ chối kế hoạch → `REJECTED` (`reason` bắt buộc) |
+
+Cả ba đều đi qua `loadScopedOrder` (cách ly cơ sở) rồi delegate lib `requestInstallmentApproval` / `approveInstallmentPlan` / `rejectInstallmentPlan` (`assertCan` bên trong lib).
+
+:::note[Quyền `installments:approve` tách khỏi `orders:manage`]
+Sale ghi/ sửa đơn (`orders:manage`) **không** tự duyệt được kế hoạch 2 đợt của mình. Quyền `installments:approve` chỉ thuộc `SUPER_ADMIN` và `CENTER_MANAGER` (`lib/auth/permissions.ts`) — phân tách người làm và người duyệt.
+:::
 
 ### 2b. Thanh toán (`payments/_actions.ts` + `lib/finance/payment.ts`) — 6 Server Action
 

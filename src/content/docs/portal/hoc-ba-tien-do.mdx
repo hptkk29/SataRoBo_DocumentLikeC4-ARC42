@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-> Trang này đào sâu ba khu vực học thuật của Portal phụ huynh: **Học bạ** (`/portal/hoc-ba`), **Nhận xét giáo viên** (`/portal/nhan-xet`) và **Dashboard tổng** (`/portal/`). Mọi mô tả lấy trực tiếp từ code (`app/(portal)/portal/`, `lib/portal/dashboard.ts`, `lib/lms/report-card.ts`, `lib/lms/report-card-core.ts`, `lib/satacoin/service.ts`).
+> Trang này đào sâu ba khu vực học thuật của Portal phụ huynh: **Học bạ** (`/portal/hoc-ba`), **Nhận xét giáo viên** (`/portal/nhan-xet`) và **Dashboard tổng** (`/portal/`). Mọi mô tả lấy trực tiếp từ code (`app/(portal)/portal/`, `lib/portal/dashboard.ts`, `lib/lms/report-card.ts`, `lib/lms/report-card-core.ts`, `lib/eval/session-eval-portal.ts`, `lib/satacoin/service.ts`).
 
 ## Vị trí code
 
@@ -181,38 +181,60 @@ stateDiagram-v2
 
 ---
 
-## 3. Nhận xét giáo viên — `StudentSessionFeedback`
+## 3. Nhận xét giáo viên — hai nguồn song song
 
-### 3.1 Query
+Trang `/portal/nhan-xet` (FL4-02) đọc **hai nguồn cùng lúc** và render thành hai khối:
+
+1. **Phiếu đánh giá buổi học** (`SESSION_EVAL`) — nguồn mới: GV/Đào tạo dựng form (form builder `Eval*`), đánh giá **theo buổi × từng học sinh**, có cả câu sao / trắc nghiệm / tự luận / **ảnh dự án**.
+2. **Nhận xét theo buổi** (`StudentSessionFeedback`) — nguồn cũ (comment + rating), giữ song song để không mất dữ liệu lịch sử.
 
 ```ts
 // app/(portal)/portal/nhan-xet/page.tsx
 const { studentId } = await requireActiveStudent();
 
-const feedbacks = await db.studentSessionFeedback.findMany({
-  where: { studentId },           // scope chính xác theo con đang chọn
-  orderBy: { createdAt: "desc" },
-  take: 100,                       // giới hạn 100 bản gần nhất
-  select: {
-    id: true,
-    comment: true,
-    rating: true,
-    createdAt: true,
-    classSession: {
-      select: {
-        date: true,
-        class: {
-          select: { name: true, classCode: true, teacher: { select: { name: true } } },
-        },
-      },
-    },
-  },
+const [feedbacks, evals] = await Promise.all([
+  db.studentSessionFeedback.findMany({
+    where: { studentId },          // scope chính xác theo con đang chọn
+    orderBy: { createdAt: "desc" },
+    take: 100,                     // 100 bản gần nhất
+    select: { id: true, comment: true, rating: true, createdAt: true, classSession: { /* ... */ } },
+  }),
+  getStudentSessionEvals(studentId), // lib/eval/session-eval-portal.ts (SESSION_EVAL)
+]);
+
+// Ảnh buổi gắn các buổi có phiếu — gate theo StudentConsent CLASS_MEDIA.
+const mediaBySession = await getSessionMediaForStudent(studentId, evals.map((e) => e.classSessionId));
+```
+
+### 3.1 Phiếu đánh giá buổi học — `getStudentSessionEvals`
+
+`lib/eval/session-eval-portal.ts` đọc `EvalResponse` của con, lọc `round.scope === "SESSION_EVAL"` và `classSessionId != null`, mỗi response là **1 phiếu = (đợt × buổi × HS)**:
+
+```ts
+// lib/eval/session-eval-portal.ts
+const responses = await db.evalResponse.findMany({
+  where: { studentId, round: { scope: "SESSION_EVAL" }, classSessionId: { not: null } },
+  orderBy: { submittedAt: "desc" },
+  take: 200,
+  select: { id: true, submittedAt: true, classSessionId: true, round: { select: { name: true } },
+    answers: { select: { questionId: true, valueNumber: true, valueOptions: true, valueText: true } } },
 });
 ```
 
-### 3.2 Hiển thị mỗi nhận xét
+Sau đó join `EvalQuestion` (lấy `label / type / order`) + `ClassSession` (ngày / chủ đề / lớp / GV), rồi map từng đáp án sang khối hiển thị qua hàm thuần `renderAnswers`. Mỗi loại câu hỏi (`EvalQuestionType`) render khác nhau:
 
-Mỗi bản ghi `StudentSessionFeedback` hiển thị:
+| Loại (`type`) | Cách hiển thị |
+|---|---|
+| `STAR_RATING` | Số sao (`valueNumber`, 1–5) → `★` × n + `☆` × (5-n) |
+| `RADIO` / `CHECKBOX` | (Các) đáp án đã chọn (`valueOptions`), nối bằng dấu phẩy |
+| `TEXTBOX` | Nhận xét tự luận (`valueText`, `whitespace-pre-wrap`) |
+| `PHOTO` | Lưới ảnh dự án — URL lấy từ `valueOptions`, **chỉ hiện khi consent** |
+
+`renderAnswers` bỏ câu chưa trả lời, sắp theo `order` câu hỏi, và ghép **ghi chú tự do** (`allowCustomText`) đi kèm câu STAR/RADIO/CHECKBOX. Câu `PHOTO` bị **ẩn hoàn toàn** nếu con chưa `GRANTED` consent `CLASS_MEDIA` (`hasMediaConsent`); có consent thì URL được ký qua `resolveMediaUrl` (presigned GET nếu bật flag `MEDIA_SIGNED_URL`).
+
+### 3.2 Nhận xét cũ — `StudentSessionFeedback`
+
+Khối thứ hai giữ nguyên bản ghi cũ, mỗi bản hiển thị:
 
 - **Tên lớp + mã lớp** (`classSession.class.classCode · class.name`)
 - **Ngày buổi học** (`classSession.date`, định dạng vi-VN: thứ DD/MM/YYYY)
@@ -220,7 +242,15 @@ Mỗi bản ghi `StudentSessionFeedback` hiển thị:
 - **Đánh giá sao** (`rating` — thang 1–5, render `★` × rating + `☆` × (5-rating); chỉ hiển thị khi `rating != null`)
 - **Nội dung nhận xét** (`comment`, `whitespace-pre-wrap`)
 
-Nhận xét được scope theo `studentId` của con đang chọn — chuyển sang con khác (đổi cookie `portal_active_site`) sẽ load lại page với `studentId` mới và chỉ thấy nhận xét của con đó.
+### 3.3 Ảnh buổi học — `getSessionMediaForStudent`
+
+Ngoài ảnh `PHOTO` nhúng trong phiếu, page còn nạp ảnh `ClassSessionMedia` (`status = "APPROVED"`) gắn các buổi **có phiếu đánh giá**. Privacy: chỉ trả khi con đã `GRANTED` consent `CLASS_MEDIA`; chỉ hiện ảnh **tag đúng con** hoặc ảnh **chung cả lớp** (`isClassWide`); thu hồi consent → ẩn ngay (map rỗng).
+
+Cả hai nguồn đều scope theo `studentId` của con đang chọn — chuyển sang con khác (đổi cookie `portal_active_site`) sẽ load lại page với `studentId` mới và chỉ thấy dữ liệu của con đó.
+
+:::note[SESSION_EVAL vs học bạ]
+Phiếu `SESSION_EVAL` là nhận xét **theo buổi** (đọc trực tiếp `EvalResponse`), khác với **học bạ** (`ReportCard` `publishedSnapshot`, số liệu đóng băng khi phát hành ở §2). Hai luồng độc lập.
+:::
 
 ---
 
@@ -415,7 +445,8 @@ flowchart TD
 | Ownership check `parentUserId` | `getPortalContext()` — đối chiếu children trong DB |
 | IDOR check `enrollment.studentId` | `getPublishedReportCardForStudent()` — cho PDF endpoint |
 | `studentId` không lộ trên URL | Tất cả route portal — chỉ đến từ cookie |
-| Scope nhận xét theo `studentId` | `StudentSessionFeedback.findMany({ where: { studentId } })` |
+| Scope nhận xét theo `studentId` | `StudentSessionFeedback.findMany({ where: { studentId } })` + `getStudentSessionEvals(studentId)` (`EvalResponse` SESSION_EVAL) |
+| Ảnh trong phiếu/buổi gate consent | `hasMediaConsent(studentId)` — chưa GRANTED `CLASS_MEDIA` → ẩn ảnh `PHOTO` + `ClassSessionMedia` |
 | Scope điểm danh theo enrollment | `getStudentAttendanceSummaries` → `attendanceSummary(enrollmentId)` |
 
 ---

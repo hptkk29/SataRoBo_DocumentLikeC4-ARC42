@@ -66,8 +66,8 @@ stateDiagram-v2
 
 Mỗi chuyển trạng thái đều chạy qua `canTransitionLeadStatus` (từ `lib/leads/status`) trước khi ghi DB — hàm này trả về `{ ok, reason }` và chặn nếu vi phạm luật pipeline.
 
-:::caution[Chặn AWAITING\_DECISION → REGISTERED]
-`AWAITING_DECISION → REGISTERED` yêu cầu `hasRecordedPayment = true`. Hiện tại (trước R7-04) cờ này tạm `false` → chuyển về `REGISTERED` bị chặn. Sau R7-04, hàm đọc thật từ bảng khoản ghi nhận.
+:::note[AWAITING\_DECISION → REGISTERED — đọc khoản THỰC]
+Chuyển **tay** `AWAITING_DECISION → REGISTERED` yêu cầu `hasRecordedPayment = true`. Cờ này nay **đọc thật** qua `getLeadPaymentSummary(scopedDb, leadId)` (`summary.recordedCount > 0`) — cùng reader với card học phí. Ngoài ra, khi Sale/Kế toán ghi tiền qua `ensureOrderPaymentRecorded()`, lead **tự động nhảy `REGISTERED`** (không cần bấm tay). Việc **convert** (chốt deal) **không** bị chặn theo status này — xem §4.
 :::
 
 ## 2. Action surface
@@ -77,7 +77,8 @@ Mỗi chuyển trạng thái đều chạy qua `canTransitionLeadStatus` (từ `
 | Action | Quyền | Tác dụng |
 |---|---|---|
 | `updateLeadStatus(leadId, status)` | `leads:edit` | Đổi trạng thái — validate pipeline + audit + activity timeline; vào `TRIAL_SCHEDULED` tự tạo `TrialClass` placeholder |
-| `addLeadActivity(input)` | `leads:edit` | Ghi hoạt động (CALL \| MESSAGE \| NOTE \| EMAIL) + reset `lastActivityAt` SLA |
+| `updateLeadOrderKind(leadId, kind)` | `leads:edit` | Đặt **loại đơn** lead (`OrderKind`: `COURSE` \| `PRODUCT`) — quyết định nhóm "ghi nhanh" + luồng chốt; `passesScope('Lead')` |
+| `addLeadActivity(input)` | `leads:edit` | Ghi hoạt động (CALL \| MESSAGE \| NOTE \| EMAIL) + `LeadActivity.metadata` (ghi nhanh theo loại đơn) + reset `lastActivityAt` SLA |
 | `addLeadTask(input)` | `leads:edit` | Tạo việc cần làm; gán cho sale phụ trách + reset SLA |
 | `completeLeadTask(taskId)` | `leads:edit` | Đánh dấu DONE/OPEN + reset SLA |
 | `updateLeadNote(leadId, note)` | `leads:edit` | Sửa ghi chú + audit |
@@ -100,7 +101,7 @@ Mỗi chuyển trạng thái đều chạy qua `canTransitionLeadStatus` (từ `
 
 | Action | Quyền | Tác dụng |
 |---|---|---|
-| `submitConvertV2(leadId, input)` | `students:create` + `enrollments:create` | Convert v2 flag-gated (`CONVERT_V2_ENABLED`); giá đọc từ DB (không tin client); idempotency key SHA-256; delegate `convertLeadV2` service |
+| `submitConvertV2(leadId, input)` | `students:create` + `enrollments:create` | Convert v2 flag-gated (`CONVERT_V2_ENABLED`, mặc định **ON** — entry point duy nhất); giá đọc từ DB (không tin client); **bỏ ưu đãi** (`discount: null`, `discountAmount = 0`); ghi **CCCD + địa chỉ PH** (`parentCccd/parentAddress/parentWard/parentCity`) lên `User`; kế hoạch **2 đợt** có thể chờ duyệt (`installmentPendingApproval`); idempotency theo payload; delegate `convertLeadV2` |
 
 ### 2c. Bàn giao lead (`ban-giao-lead/_actions.ts`)
 

@@ -124,7 +124,7 @@ sequenceDiagram
 
 ## 3. Chốt deal — CloseDealDialog (v1)
 
-Mở từ: nút "Chuyển Đã đăng ký" trên row table, card kanban, hoặc `CloseDealButton` trên trang chi tiết (khi flag `CONVERT_V2_ENABLED` = OFF).
+Mở từ: nút "Chuyển Đã đăng ký" trên row table, card kanban, hoặc `CloseDealButton` trên trang chi tiết. Đây là **đường cũ, chỉ hoạt động khi tắt khẩn cấp `CONVERT_V2_ENABLED=false`** — mặc định flag **ON** nên luồng chuẩn là ConvertForm v2 (§6.2).
 
 **Modal** (`fixed inset-0`, backdrop đen): fetch options ngay khi mở (`getLeadCloseDealOptions`).
 
@@ -167,12 +167,15 @@ Info grid (2×4):
   Tên con | Tuổi | Khoá quan tâm | Cơ sở
   Nguồn   | Sale | Ngày tạo      | Ghi chú
 
+[OrderKindSelect]     — chọn loại đơn dự kiến: Khoá học / Sản phẩm (LD1)
 [LeadChildrenManager] — quản lý danh sách con (R7-01)
 [TrialEnrollWidget]   — xếp con vào lớp trải nghiệm (R7-02)
 [CloseDealButton hoặc Link "Chuyển đổi → Ghi danh (v2)"]
 [Danh sách buổi học thử]
-[LeadActivityPanel]   — timeline + task (2/3 + 1/3 layout)
+[LeadActivityPanel]   — ghi nhanh theo loại + lịch sử tương tác (1 cột)
 ```
+
+> **Loại đơn dự kiến (`OrderKindSelect`, LD1):** dropdown 2 lựa chọn **Khoá học** (`COURSE`) / **Sản phẩm** (`PRODUCT`) — lưu `Lead.orderKind` qua `updateLeadOrderKind`, toast `"Đã lưu loại đơn"`. Dùng để gợi ý nguồn item khi tạo đơn.
 
 ### 4.2 Gán sale (AssignSelect)
 
@@ -214,13 +217,13 @@ Khi vượt sĩ số và user có `trials:override-capacity` → `window.confirm
 
 ---
 
-## 5. Panel hoạt động & task (LeadActivityPanel)
+## 5. Panel hoạt động (LeadActivityPanel)
 
-Layout: 2/3 bên trái (timeline) — 1/3 bên phải (task).
+Layout **1 cột** (LD6 — đã bỏ cột "Việc cần làm" ở bên phải; model `LeadTask` giữ nguyên trong DB, chỉ ẩn UI ở panel này). Gồm 2 khối: **Ghi nhanh hoạt động** (LD4) và **Lịch sử tương tác** (LD5, mặc định đóng).
 
-### 5.1 Ghi nhanh hoạt động
+### 5.1 Ghi nhanh hoạt động (theo loại)
 
-Chọn loại hoạt động (toggle button row):
+Chọn 1 trong 4 loại (toggle button row) — nút đang chọn: viền cam + nền `orange-50`:
 
 | Nút | Icon | Label |
 |---|---|---|
@@ -229,51 +232,54 @@ Chọn loại hoạt động (toggle button row):
 | NOTE | StickyNote | Ghi chú |
 | EMAIL | Mail | Email |
 
-Nút đang chọn: viền cam + nền `orange-50`.
+> Chỉ 4 loại này ghi tay. `STATUS_CHANGE` (icon RefreshCw) và `HANDOVER` (icon ArrowLeftRight) là **auto-gen** (đổi trạng thái / bàn giao) — không tạo tay ở form, vẫn hiển thị trong lịch sử.
 
-Nhập nội dung vào textarea (placeholder: "Nội dung cuộc gọi / tin nhắn / ghi chú...") → click **"Ghi hoạt động"** → `useTransition` → `addLeadActivity` → toast:
-- `"Đã ghi hoạt động"` (success)
-- `"Nhập nội dung hoạt động"` (validation)
+**Trường nhập thay đổi theo loại** (mỗi loại lưu `LeadActivity.metadata` JSON structured song song với `content` chuỗi để đọc timeline):
+
+| Loại | Trường nhập |
+|---|---|
+| **CALL** | Người gọi + Thời lượng (phút, number) + textarea "Nội dung trao đổi..." (bắt buộc) |
+| **MESSAGE** | Select nền tảng (`Zalo` mặc định / `SMS` / `Messenger`) + textarea "Nội dung tin nhắn..." (bắt buộc) |
+| **EMAIL** | Người nhận (email) + Tiêu đề + textarea "Nội dung email..." (bắt buộc) |
+| **NOTE** | textarea "Ghi chú..." (bắt buộc) |
+
+Click **"Ghi hoạt động"** → `useTransition` → `addLeadActivity({ leadId, type, content, metadata })` → toast:
+- `"Đã ghi hoạt động"` (success) + reset form
+- `"Nhập nội dung hoạt động"` (thiếu nội dung bắt buộc)
 - `res.error ?? "Lỗi"` (server error)
 
-### 5.2 Timeline hoạt động
+### 5.2 Lịch sử tương tác (nút mở/đóng)
 
-Danh sách hoạt động (mới nhất trên đầu, tối đa 100 mục). Mỗi mục:
-- Icon tròn theo loại (CALL/MESSAGE/NOTE/EMAIL/STATUS_CHANGE)
-- Tiêu đề: tên loại + tên người ghi + thời gian `dd/mm hh:mm`
-- Nội dung: `whitespace-pre-line`
+Khối **"Lịch sử tương tác của Lead (\{N\})"** là **nút bấm mở/đóng** (LD5, mặc định **đóng** — chỉ render danh sách khi mở, chevron phải→xuống). Khi mở: danh sách hoạt động (mới nhất trên đầu). Mỗi mục:
+- Icon tròn theo loại (CALL/MESSAGE/NOTE/EMAIL/STATUS_CHANGE/HANDOVER)
+- Tiêu đề: tên loại + tên người ghi + thời gian `dd/mm hh:mm` (TZ `Asia/Ho_Chi_Minh` cố định, tránh lệch hydrate)
+- Nội dung: render theo `metadata` structured nếu có (VD CALL hiện "Người gọi · Thời lượng"), fallback `content` cho hoạt động cũ / auto-gen
 
-Loại `STATUS_CHANGE` (icon RefreshCw) tự động sinh khi đổi trạng thái.
-
-### 5.3 Việc cần làm (Task)
-
-Thêm task: nhập tiêu đề (placeholder: "VD: Gọi lại tư vấn") + chọn `datetime-local` → click **"Thêm việc"** → toast `"Đã thêm việc"`.
-
-Mỗi task hiện:
-- Checkbox đánh dấu hoàn thành (toggle `completeLeadTask`)
-- Tiêu đề (gạch ngang khi DONE)
-- "Hạn: dd/mm hh:mm" + badge đỏ **"Quá hạn"** nếu `dueAt < now && status === OPEN`
-- Task quá hạn: nền đỏ nhạt + viền đỏ
+Empty state (khi mở mà rỗng): "Chưa có hoạt động nào."
 
 ---
 
 ## 6. Convert lead → học viên
 
-### 6.1 Đường v1 — CloseDealButton (flag OFF)
+### 6.1 Đường v1 — CloseDealButton (chỉ khi tắt flag khẩn cấp)
 
-Xem §3. Form mở inline trên trang chi tiết, không navigate.
+Xem §3. Form mở inline trên trang chi tiết, không navigate. Chỉ hiển thị khi `CONVERT_V2_ENABLED=false` (không còn dùng ở vận hành thường).
 
-### 6.2 Đường v2 — ConvertForm (`/leads/[id]/convert`, flag ON)
+### 6.2 Đường v2 — ConvertForm (`/leads/[id]/convert`, mặc định)
 
-Trang hiện khi `isConvertV2Enabled()` = true. Trên trang chi tiết thay CloseDealButton bằng link **"Chuyển đổi → Ghi danh (v2)"** (màu xanh lá).
+`isConvertV2Enabled()` mặc định **true** → đây là **entry point duy nhất** cho convert. Trên trang chi tiết thay CloseDealButton bằng link **"Chuyển đổi → Ghi danh (v2)"** (màu xanh lá). Tiêu đề luồng đọc là **"Chuyển đổi"**.
 
-**Phần Phụ huynh** (prefill từ lead):
+**Phần Phụ huynh** (prefill từ lead) — bổ sung CCCD + địa chỉ, lưu trên **tài khoản phụ huynh** (`User`), KHÔNG lưu trên hồ sơ học viên:
 
-| Field | Bắt buộc |
-|---|---|
-| Họ tên | Bắt buộc |
-| Email | Bắt buộc |
-| SĐT | Bắt buộc |
+| Field | Bắt buộc | Ghi chú |
+|---|---|---|
+| Họ tên | Bắt buộc | |
+| Email | Bắt buộc | |
+| SĐT | Bắt buộc | |
+| CCCD / CMND | Không | placeholder "9 hoặc 12 chữ số" |
+| Địa chỉ | Không | Số nhà, đường… |
+| Tỉnh / Thành | Không | |
+| Phường / Xã | Không | |
 
 **Phần Học viên** (mỗi con trong `lead.children` sinh 1 block; có thể thêm/xóa):
 
@@ -282,10 +288,17 @@ Trang hiện khi `isConvertV2Enabled()` = true. Trên trang chi tiết thay Clos
 | Tên học viên | Bắt buộc | Prefill từ `LeadChild.fullName` |
 | Ngày sinh | Không | date picker |
 | Lớp đăng ký | Bắt buộc | Select; hiện `{tên lớp} · {tên khóa} ({giá}đ)` |
-| Ưu đãi | Không | Chọn `CourseDiscount` theo khóa của lớp (disable khi không có ưu đãi) |
 | Đồng ý hình ảnh/video (NĐ 13/2023) | Không | Checkbox; ai tick + thời điểm ghi audit |
 
+> **Đã bỏ hẳn field "Ưu đãi"/`discountId`** khỏi luồng convert — convert luôn ghi danh với `discount: null`. Ưu đãi/`CourseDiscount` chỉ còn áp ở đơn hàng thủ công (không qua convert). Server đọc giá từ DB, không tin client.
+
 Nút **"+ Thêm học viên"**: thêm block mới (dạng đường viền nét đứt).
+
+**Phần Học phí — kế hoạch 2 đợt** (FL2-01, chỉ hiện khi có `Order` gắn lead với tổng > 0):
+- Radio **"Đóng đủ 1 đợt"** (`FULL`) / **"Chia 2 đợt"** (`TWO`).
+- Chọn `TWO` → nhập **Đợt 1 — đã thu (VNĐ)** (number, kẹp trong `[0, tổng]`); **Đợt 2 — còn lại** tự tính (readonly); **Đợt 2 — ngày hẹn đóng** (date, bắt buộc).
+- Kế hoạch 2 đợt hiện badge amber **"Chờ quản lý cơ sở duyệt"** (C4) — đợt 2 chỉ tính tiền sau khi quản lý cơ sở duyệt (`installments:approve`).
+- Guard client: chọn `TWO` mà thiếu ngày hẹn đợt 2 → `toast.error("Chọn 2 đợt thì cần ngày hẹn đóng đợt 2")`.
 
 **Guard validation client**:
 - Thiếu tên/email/SĐT PH → `toast.error("Nhập đủ tên / email / SĐT phụ huynh")`
@@ -294,7 +307,7 @@ Nút **"+ Thêm học viên"**: thêm block mới (dạng đường viền nét 
 
 **Nút "Xác nhận chuyển đổi"** → `useTransition` → `submitConvertV2` (idempotency key = sha256 của email+phone+students; server đọc giá từ DB, không tin client):
 
-**Toast success**: `"Đã chuyển đổi: {N} học viên · {M} đăng ký"` (kèm `" (đã xử lý trùng / idempotent)"` nếu trùng).
+**Toast success**: `"Đã chuyển đổi: {N} học viên · {M} đăng ký"` (kèm `" (đã xử lý trùng / idempotent)"` nếu trùng). Nếu có kế hoạch 2 đợt: thêm toast phụ `"Kế hoạch 2 đợt đã gửi — chờ quản lý cơ sở duyệt"` (info) hoặc `"Đã ghi kế hoạch học phí 2 đợt"` (khi được áp ngay).
 
 **Lỗi nghiệp vụ**:
 - `PARENT_CONFLICT` → hiện banner đỏ "Xung đột hồ sơ phụ huynh" + link `/convert-conflicts` + `toast.error("Xung đột hồ sơ phụ huynh — chuyển Admin xử lý")`
@@ -421,8 +434,8 @@ Nút "Gửi" disabled khi text trống hoặc đang pending.
 | Gán sale | `toast.success("Đã gán lead")` |
 | Chuyển lead | `toast.success("Đã chuyển lead")` |
 | Ghi hoạt động | `toast.success("Đã ghi hoạt động")` |
-| Thêm task | `toast.success("Đã thêm việc")` |
-| Chốt deal (v1) | `toast.success("Đã chuyển sang Đã đăng ký — tạo học viên…")` |
+| Lưu loại đơn (OrderKindSelect) | `toast.success("Đã lưu loại đơn")` |
+| Chốt deal (v1 — chỉ khi `CONVERT_V2_ENABLED=false`) | `toast.success("Đã chuyển sang Đã đăng ký — tạo học viên…")` |
 | Convert v2 | `toast.success("Đã chuyển đổi: N học viên · M đăng ký")` |
 | PARENT_CONFLICT | `toast.error("Xung đột hồ sơ phụ huynh — chuyển Admin xử lý")` |
 | PAYMENT_REQUIRED | `toast.error("Chưa đủ điều kiện: cần ghi nhận thanh toán trước khi chốt (PAYMENT_REQUIRED)")` |

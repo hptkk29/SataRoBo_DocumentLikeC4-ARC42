@@ -35,7 +35,7 @@ flowchart LR
     Assign --> Funnel[Phễu L1 → L2 → L3 + SLA]
     Funnel --> Trial[Học thử trải nghiệm]
     Trial --> Funnel
-    Funnel -->|REGISTERED + đã thanh toán| Convert[Convert v2 — idempotent]
+    Funnel -->|đủ điều kiện thanh toán| Convert[Convert v2 — idempotent]
     Convert --> SIS[(Student + Enrollment + Order)]
     Convert --> Comm[Commission 4 tầng]
     Convert -.->|lead.converted| Events[[DomainEvent]]
@@ -43,11 +43,11 @@ flowchart LR
 
 ## Sự thật cốt lõi (từ code)
 
-- **15 `LeadStatus`** chia 3 cấp phễu SR.QD.217 (L1 NEW/ASSIGNED → L2 8 trạng thái → L3 REGISTERED/ENROLLED). Guard cứng: `AWAITING_DECISION → REGISTERED` đòi `hasRecordedPayment`.
+- **15 `LeadStatus`** chia 3 cấp phễu SR.QD.217 (L1 NEW/ASSIGNED → L2 8 trạng thái → L3 REGISTERED/ENROLLED). Guard cứng **chuyển trạng thái tay**: `AWAITING_DECISION → REGISTERED` đòi `hasRecordedPayment` (không phải điều kiện convert — xem gạch đầu dòng Convert v2).
 - **Chống trùng 2 tầng**: tầng lead (phone trong cửa sổ `crm.dedupWindowDays` = 90 ngày + idempotency `eventId`); tầng convert (parent email+phone, student tên+DOB).
 - **Webhook verify 2 lớp**: shared secret + HMAC-SHA256 (Facebook `X-Hub-Signature-256`); production fail-closed, trả 200 cho lỗi nghiệp vụ để tránh provider retry bão hoà.
 - **Chia lead có thuật toán**: ROUND_ROBIN (openCount nhỏ nhất), CLOSE_RATE (`score = openCount / (0.5 + closeRate)`), MANUAL.
-- **Convert v2 idempotent**: key `convert:<leadId>:<sha256>` lưu `IdempotencyKey` trong transaction; CLAIM atomic chống 2 sale race; **chặn `PAYMENT_REQUIRED`** nếu chưa có payment RECORDED (trừ học bổng 100%).
+- **Convert v2 idempotent** (entry point DUY NHẤT, flag mặc định **ON**): key `convert:<leadId>:<sha256>` lưu `IdempotencyKey` trong transaction; CLAIM atomic (`status NOT IN` terminal) chống 2 sale race; **BỎ chặn theo status** (C2), chỉ **chặn `PAYMENT_REQUIRED`** nếu chưa có payment RECORDED (trừ học bổng 100%); BỎ ưu đãi (C6, `discount: null`); ghi CCCD + địa chỉ PH lên `User` (C5); kế hoạch 2 đợt có duyệt (`installments:approve`).
 - **Commission 4 tầng** (QC 1% + Sale Admin 1% + Sale 4% + QL_TT 2% = 8% trần); **ROAS** = `revenue / spend` (L1 = MessengerConversation, L2 = qualifiedAt, L3 = convertedAt).
 - **Meta CAPI** server-side: hash SHA-256 phone/email, dedup với pixel qua `eventId`.
 

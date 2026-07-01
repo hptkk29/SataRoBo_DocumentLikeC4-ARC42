@@ -5,7 +5,7 @@ sidebar:
   order: 7
 ---
 
-> Đào sâu **Đánh giá năng lực & Học bạ** — 2 subsystem song song: (1) `Eval*` (đánh giá GV + khảo sát PH), (2) `ReportCard` (học bạ học viên). Mọi mô tả lấy từ code thật (`lib/eval/`, `lib/lms/report-card*.ts`, `lib/pdf/report-card.tsx`, `prisma/schema.prisma`).
+> Đào sâu **Đánh giá năng lực & Học bạ** — 2 subsystem song song: (1) `Eval*` (đánh giá GV + khảo sát PH + **phiếu đánh giá buổi học** SESSION_EVAL), (2) `ReportCard` (học bạ học viên). Mọi mô tả lấy từ code thật (`lib/eval/`, `lib/lms/report-card*.ts`, `lib/pdf/report-card.tsx`, `prisma/schema.prisma`).
 
 ## Vị trí code
 
@@ -25,6 +25,8 @@ sidebar:
 | Admin UI — học bạ + tiêu chí | `app/(admin)/admin/report-cards/` |
 | Portal — HV đánh giá GV | `app/(portal)/portal/danh-gia-gv/` |
 | Portal — PH khảo sát trung tâm | `app/(portal)/portal/khao-sat/` |
+| Phiếu đánh giá buổi (SESSION_EVAL) — logic | `lib/eval/session-eval.ts` · `session-eval-actions.ts` |
+| Phiếu đánh giá buổi — portal (PH đọc nhận xét) | `lib/eval/session-eval-portal.ts` |
 
 ## Feature flag `isEvalV2Enabled()`
 
@@ -45,10 +47,13 @@ Mặc định **OFF** — khi OFF, menu đánh giá trên portal và admin bị 
 
 | Enum | Giá trị |
 |---|---|
-| `EvalScope` | `TEACHER_EVAL` · `CENTER_SURVEY` |
+| `EvalScope` | `TEACHER_EVAL` · `CENTER_SURVEY` · `SESSION_EVAL` |
 | `EvalFormStatus` | `DRAFT` · `ACTIVE` · `ARCHIVED` |
-| `EvalQuestionType` | `STAR_RATING` · `RADIO` · `CHECKBOX` · `TEXTBOX` |
+| `EvalQuestionType` | `STAR_RATING` · `RADIO` · `CHECKBOX` · `TEXTBOX` · `PHOTO` |
 | `EvaluationRoundStatus` | `DRAFT` · `OPEN` · `CLOSED` |
+
+- **`SESSION_EVAL`** (FixLMS) — phiếu **GV đánh giá học sinh theo từng buổi** (per-student), dùng chung cho lớp chính (`ClassSession`) và **lớp trải nghiệm** (`TrialClassSession`). Khác `TEACHER_EVAL`/`CENTER_SURVEY` (do HV/PH nộp).
+- **`PHOTO`** (FixLMS) — ô tải ảnh (ảnh dự án/lớp trong phiếu đánh giá buổi); danh sách URL lưu ở `EvalAnswer.valueOptions`.
 
 ### Quan hệ tổng thể
 
@@ -71,6 +76,8 @@ erDiagram
         string label
         Json options
         int order
+        string groupLabel
+        boolean allowCustomText
     }
     EvaluationRound {
         EvalScope scope
@@ -86,6 +93,8 @@ erDiagram
         string teacherId
         string parentUserId
         string studentId
+        string classSessionId
+        string trialClassSessionId
     }
     EvalAnswer {
         Int valueNumber
@@ -118,16 +127,16 @@ flowchart TD
 
 ## 2. Loại câu hỏi & validate đáp án
 
-4 loại câu hỏi được định nghĩa tại `lib/eval/schema.ts` như một hằng số đóng:
+5 loại câu hỏi được định nghĩa tại `lib/eval/schema.ts` như một hằng số đóng:
 
 ```ts
 // lib/eval/schema.ts
-export const QUESTION_TYPES = ["STAR_RATING", "RADIO", "CHECKBOX", "TEXTBOX"] as const;
+export const QUESTION_TYPES = ["STAR_RATING", "RADIO", "CHECKBOX", "TEXTBOX", "PHOTO"] as const;
 export type QuestionType = (typeof QUESTION_TYPES)[number];
 export const TEXTBOX_MAX = 2000;
 ```
 
-Validation rule per type (`validateAnswers` — pure, dùng chung portal HV + PH):
+Validation rule per type (`validateAnswers` — pure, dùng chung portal HV + PH + phiếu SESSION_EVAL của GV):
 
 | Loại | Rule |
 |---|---|
@@ -135,8 +144,14 @@ Validation rule per type (`validateAnswers` — pure, dùng chung portal HV + PH
 | `RADIO` | `valueOptions` đúng 1 phần tử, phải nằm trong `options[]` |
 | `CHECKBOX` | `valueOptions` ≥1 (nếu required), dedupe, mỗi item phải trong `options[]` |
 | `TEXTBOX` | `valueText`.trim(), tối đa `TEXTBOX_MAX` (2000) ký tự |
+| `PHOTO` | `valueOptions` = mảng URL ảnh (string không rỗng); `required` → ≥1 ảnh |
 
-`RADIO` và `CHECKBOX` bắt buộc tối thiểu 2 lựa chọn khi **tạo** form (`evalFormInputSchema.superRefine`); `STAR_RATING`/`TEXTBOX` không cho phép `options`.
+`RADIO` và `CHECKBOX` bắt buộc tối thiểu 2 lựa chọn khi **tạo** form (`evalFormInputSchema.superRefine`); `STAR_RATING`/`TEXTBOX`/`PHOTO` không cho phép `options`.
+
+**Bổ sung FixLMS (phiếu đánh giá buổi):** `EvalQuestion` có thêm 2 field —
+
+- `groupLabel` (nullable): nhóm tiêu chí hiển thị dạng header (`"Kiến thức"` / `"Kỹ năng"` / `"Sản phẩm"` / `"Thái độ"`) để gom câu hỏi như phiếu mẫu.
+- `allowCustomText` (default `false`): cho phép GV nhập **ghi chú tự do kèm lựa chọn** (`STAR_RATING`/`RADIO`/`CHECKBOX`) → lưu song song vào `EvalAnswer.valueText` (tối đa `TEXTBOX_MAX`). Không áp cho `TEXTBOX`/`PHOTO`.
 
 ### Edit-lock (AC2)
 
@@ -327,6 +342,48 @@ export async function aggregateRound(
 `opts.teacherId` tùy chọn: TEACHER_EVAL lọc responses theo GV → GV chỉ thấy tổng hợp **về chính mình**. Không có `teacherId` → admin xem toàn đợt.
 
 `getRoundDetail` (cùng file) trả kèm danh tính người trả lời — chỉ được gọi sau `assertCan(..., 'evaluations:view-detail')`.
+
+---
+
+## 5B. Phiếu đánh giá buổi học (SESSION_EVAL) — FixLMS
+
+Khác 2 scope trên (HV/PH nộp), `SESSION_EVAL` là phiếu **GV điền cho từng học sinh trong 1 buổi**. Dùng chung cơ chế cho lớp chính (`ClassSession`) và **lớp trải nghiệm** (`TrialClassSession`). Logic ở `lib/eval/session-eval.ts` (PURE + DB-backed), server action ở `session-eval-actions.ts`.
+
+### Đợt nào áp cho buổi (`isSessionEvalRoundApplicable` — PURE)
+
+```ts
+// lib/eval/session-eval.ts
+export function isSessionEvalRoundApplicable(
+  round: SessionEvalRoundScope,
+  cls: SessionClassScope,
+  now: Date = new Date(),
+): boolean {
+  if (round.scope !== "SESSION_EVAL") return false;
+  if (!isRoundOpen(round, now)) return false;              // đang MỞ + trong cửa sổ
+  if (round.centerId && round.centerId !== cls.centerId) return false;
+  if (round.courseId && round.courseId !== cls.courseId) return false;
+  return true;
+}
+```
+
+- Đợt để trống `centerId`/`courseId` → áp **toàn hệ thống** (cả lớp chính lẫn lớp trải nghiệm).
+- Lớp trải nghiệm không gắn khóa (`courseId = null`) → chỉ khớp đợt **không** ràng buộc khóa.
+- Khi nhiều đợt cùng khớp, `pickApplicableRound` **ưu tiên đợt cụ thể hơn** (điểm = có `centerId` + có `courseId`) rồi mới nhất.
+
+### Lưu phiếu — idempotent theo (đợt × buổi × HS)
+
+`EvalResponse` **không có unique DB** cho bộ ba `(roundId, sessionRef, studentId)` — 3 cột unique cũ (`enrollmentId`/`teacherId`/`parentUserId`) đều `NULL` cho `SESSION_EVAL`. Vì vậy `saveSessionEvalResponses` chạy **find-or-replace trong `$transaction`**: đã có response cho HS → xoá `EvalAnswer` cũ + ghi mới; chưa có → tạo mới. Chống trùng ở tầng ứng dụng qua `dedupeKeyForResponse(roundId, sessionRefId, studentId)`.
+
+```ts
+// EvalResponse gắn buổi qua ĐÚNG 1 trong 2 cột (ref phẳng):
+//   classSessionId       → buổi lớp chính (ClassSession)
+//   trialClassSessionId  → buổi lớp trải nghiệm (TrialClassSession)
+const existing = await tx.evalResponse.findFirst({
+  where: { roundId, classSessionId, trialClassSessionId, studentId: sub.studentId },
+});
+```
+
+Đáp án đã lưu được đọc lại theo `answersByStudent` để GV mở phiếu sửa. **Portal** (`session-eval-portal.ts`) đọc các `SESSION_EVAL` response của con để hiển thị nhận xét theo buổi cho PH (xem [Portal — Học bạ & tiến độ](/portal/hoc-ba-tien-do/)).
 
 ---
 

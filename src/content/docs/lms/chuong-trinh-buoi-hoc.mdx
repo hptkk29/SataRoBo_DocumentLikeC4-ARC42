@@ -46,6 +46,10 @@ erDiagram
         datetime archivedAt
         int version
         string[] materials
+        string teacherGuide "FL — giáo án chi tiết"
+        string expectedOutput
+        string homeworkDefault
+        string assessmentCriteria
     }
     ClassSessionPlan {
         string id PK
@@ -91,6 +95,22 @@ erDiagram
 - `lessonId` (cũ, FK cứng) — pointer trực tiếp tới `Lesson`.
 - `planId` (R7-06, FK sang `ClassSessionPlan`) — kế hoạch buổi của lớp; `ClassSessionPlan.lessonId` là snapshot mềm (không FK constraint).
 - Cả hai nullable — backward compatible với buổi tạo trước R7-06.
+
+**Giáo án chi tiết theo buổi (FixLMS):** `Lesson` có thêm 4 cột text mô tả giáo án +2 quan hệ học liệu/bài tập:
+
+```prisma
+model Lesson {
+  // ...
+  teacherGuide       String? @db.Text  // hướng dẫn giảng dạy
+  expectedOutput     String? @db.Text  // kết quả mong đợi
+  homeworkDefault    String? @db.Text  // bài tập mặc định
+  assessmentCriteria String? @db.Text  // tiêu chí đánh giá
+  scormPackages       ScormPackage[]        // giáo án/học liệu buổi (SCORM | PDF slide)
+  assignmentTemplates AssignmentTemplate[]  // template bài tập theo buổi
+}
+```
+
+`scormPackages` là học liệu trình chiếu của buổi (xem [SCORM Runtime & Ingest](/lms/scorm/)); `assignmentTemplates` là nguồn tự sinh bài tập khi tạo lớp (xem [Bài tập, Kỹ năng & Rubric](/lms/bai-tap-ky-nang/)).
 
 ---
 

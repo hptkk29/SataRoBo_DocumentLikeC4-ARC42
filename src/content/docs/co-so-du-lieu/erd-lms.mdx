@@ -16,7 +16,7 @@ sidebar:
 | **LessonChangeRequest** | Đề xuất chỉnh sửa lesson của giáo viên — Đào tạo duyệt/từ chối. |
 | **Course** | Khóa học (metadata, giá, loại). Nguồn gốc của Class và Curriculum. |
 | **CourseCategoryDef** | Danh mục khóa học dạng model (thay enum cứng). |
-| **CoursePackage** | Gói khóa học marketing (Sata1–Sata8, Combo); liên kết OrderItem. |
+| **CoursePackage** | Gói khóa học marketing (Sata1–Sata8, Combo); gắn khoá dạy qua `courseId` (FL1-05); liên kết OrderItem. |
 | **CoursePrerequisite** | Quan hệ nhiều–nhiều tự tham chiếu: khóa A yêu cầu hoàn thành khóa B trước. |
 | **Class** | Lớp học cụ thể: gắn khóa, giáo viên, phòng, lịch, pin curriculum version. |
 | **ClassGroup** | Nhóm lớp cố định (cohort): học sinh đi cùng nhau qua nhiều khóa/năm. |
@@ -37,12 +37,12 @@ sidebar:
 | **ExamQuestion** | Câu hỏi trong đề thi (join Exam × Question, có điểm riêng). |
 | **ExamAnswer** | Câu trả lời của một lần thi theo từng câu hỏi. |
 | **ExamAttempt** | Một lần làm bài thi của học sinh; nhiều attempt/student/exam. |
-| **Question** | Ngân hàng câu hỏi (5 loại); thuộc lesson hoặc bài tập. |
+| **Question** | Ngân hàng câu hỏi (5 loại); gắn khung chương trình (`curriculumId`/`courseId`) + `points`/`timeLimitSec`; thuộc lesson hoặc bài tập. |
 | **Choice** | Đáp án lựa chọn của câu hỏi MULTIPLE_CHOICE/TRUE_FALSE. |
 | **AssignmentTemplate** | Bài tập MẪU tái dùng; gắn Lesson hoặc Curriculum; khi generate lớp CLONE thành Assignment. |
 | **AssignmentTemplateQuestion** | Nối template ↔ Question (ngân hàng): mỗi link được clone sang Question đích khi sinh bài. |
-| **ScormPackage** | Gói SCORM upload lên R2; giải nén qua job outbox; gắn lesson. |
-| **ScormAttempt** | Kết quả học SCORM (điểm, trạng thái hoàn thành) per (package, user). |
+| **ScormPackage** | Học liệu buổi 2 loại (`kind` = SCORM hoặc PDF slide); gắn `lessonId`, có `version` + `isActiveForLesson`. SCORM giải nén qua job outbox; PDF publish tức thì (pdf.js). |
+| **ScormAttempt** | Theo dõi **GV/staff GIẢNG** tài liệu SCORM (delivery tracking) per (package, user, buổi). KHÔNG ghi điểm/tiến độ HV, KHÔNG nối học bạ. |
 | **ScormAccessLog** | Log mỗi lần mở SCORM player (ai mở, buổi nào). |
 | **EvalForm** | Form đánh giá GV hoặc khảo sát trung tâm (4 loại câu hỏi). |
 | **EvalQuestion** | Câu hỏi trong EvalForm. |
@@ -135,9 +135,13 @@ erDiagram
         String classId FK
         String lessonId FK
         String planId FK
+        String roomId FK
         DateTime date
         SessionStatus status
         String actualTeacherId
+        String actualRoomId
+        String substituteTeacherId
+        String substituteRoomId
     }
 
     CourseCategoryDef ||--o{ Course : "phân loại"
@@ -284,6 +288,10 @@ erDiagram
         QuestionType type
         String text
         QuestionDifficulty difficulty
+        String curriculumId FK
+        String courseId FK
+        Float points
+        Int timeLimitSec
         String lessonId FK
         String assignmentId FK
     }
@@ -387,7 +395,8 @@ erDiagram
         String id PK
         String lessonId FK
         String name
-        ScormVersion scormVersion
+        LessonMaterialKind kind "SCORM / PDF"
+        ScormVersion scormVersion "chỉ SCORM"
         ScormPackageStatus status
         String storagePrefix
         String launchUrl
@@ -398,13 +407,15 @@ erDiagram
     ScormAttempt {
         String id PK
         String packageId FK
-        String userId
+        String userId "GV/staff — KHÔNG phải HV"
         String classSessionId
-        Int scoreRaw
-        Int scoreMax
-        String lessonStatus
-        String completion
-        Json rawCmi
+        ScormCompletion completion "map cmi.core.lesson_status"
+        Float scoreRaw "self-check GV"
+        String lessonLocation "bookmark"
+        String suspendData "resume"
+        Int totalTimeSec
+        Int sessionCount
+        DateTime lastAccessedAt
     }
     ScormAccessLog {
         String id PK
@@ -421,8 +432,8 @@ erDiagram
         SessionStatus status
     }
 
-    Lesson ||--o{ ScormPackage : "gói SCORM"
-    ScormPackage ||--o{ ScormAttempt : "kết quả học"
+    Lesson ||--o{ ScormPackage : "học liệu buổi (SCORM/PDF)"
+    ScormPackage ||--o{ ScormAttempt : "GV giảng (delivery)"
     ScormPackage ||--o{ ScormAccessLog : "log mở player"
     ClassSession }o--o{ ScormAttempt : "buổi dạy SCORM"
     ClassSession }o--o{ ScormAccessLog : "mở trong buổi"
@@ -446,6 +457,8 @@ erDiagram
         EvalQuestionType type
         String label
         Json options
+        String groupLabel "nhóm tiêu chí (Kiến thức/Kỹ năng...)"
+        Boolean allowCustomText
         Int order
     }
     EvaluationRound {
@@ -465,6 +478,9 @@ erDiagram
         String enrollmentId
         String teacherId
         String parentUserId
+        String studentId
+        String classSessionId "SESSION_EVAL — buổi lớp chính"
+        String trialClassSessionId "SESSION_EVAL — buổi lớp trải nghiệm"
         DateTime submittedAt
     }
     EvalAnswer {
@@ -673,6 +689,7 @@ erDiagram
 | `RADIO` | Chọn một đáp án |
 | `CHECKBOX` | Chọn nhiều đáp án |
 | `TEXTBOX` | Nhập văn bản tự do |
+| `PHOTO` | Ô tải ảnh (ảnh dự án/lớp trong phiếu đánh giá buổi); URLs lưu `EvalAnswer.valueOptions` |
 
 ### EvalScope — Phạm vi đánh giá
 
@@ -680,6 +697,7 @@ erDiagram
 |---|---|
 | `TEACHER_EVAL` | Đánh giá giáo viên (phụ huynh điền) |
 | `CENTER_SURVEY` | Khảo sát trung tâm (phụ huynh điền) |
+| `SESSION_EVAL` | Phiếu đánh giá buổi (GV đánh giá HS theo buổi, per-student); dùng cả lớp chính và lớp trải nghiệm |
 
 ### ReportCardStatus — Trạng thái học bạ
 
@@ -703,6 +721,15 @@ erDiagram
 | `FAILED` | Hoàn thành nhưng không đạt điểm |
 | `BROWSED` | Đã xem nhanh (SCORM 1.2 legacy) |
 
+### LessonMaterialKind — Loại học liệu buổi (FixLMS)
+
+> `ScormPackage.kind` — mỗi buổi có thể gắn gói SCORM (.zip giải nén) hoặc 1 file PDF (slide). Cả 2 render chung khung trình chiếu (`SlideStage`) ở "Tài liệu lớp tôi".
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `SCORM` | Gói SCORM — giải nén + đọc manifest qua job outbox |
+| `PDF` | File PDF slide — publish tức thì, render bằng pdf.js |
+
 ---
 
 ## Quy ước quan trọng
@@ -713,6 +740,8 @@ erDiagram
 | **Unique điểm danh** | `Attendance` có `@@unique([sessionId, studentId])` — 1 bản ghi duy nhất/học sinh/buổi. |
 | **Published snapshot học bạ** | `ReportCard.publishedSnapshot` đóng băng số liệu lúc phát hành; mọi thay đổi sau không ảnh hưởng bản đã phát. |
 | **SCORM active per lesson** | Chỉ 1 `ScormPackage` có `isActiveForLesson = true` mỗi lesson; partial unique index trong migration (Prisma không khai báo được). |
+| **SCORM = delivery tracking GV** | `ScormAttempt` theo dõi **GV/staff giảng** (learner = GV, KHÔNG phải HV). KHÔNG ghi điểm/tiến độ HV, KHÔNG nối học bạ. Upsert theo `(packageId, userId, classSessionId)` — không `@@unique` (NULL-distinct, chống trùng ở app-level). |
+| **Học liệu buổi 2 loại** | `ScormPackage.kind` = SCORM hoặc PDF; PDF publish tức thì (không job giải nén), render pdf.js, dùng chung khung `SlideStage`. |
 | **HomeworkAssignment idempotent** | `@@unique([classSessionId, examId, studentId])` — replay DomainEvent session.taught không sinh bài trùng. |
 | **StudentSessionFeedback unique** | `@@unique([classSessionId, studentId])` — 1 nhận xét/GV/học sinh/buổi. |
 | **ReportCard 1-1 Enrollment** | `ReportCard.enrollmentId @unique` — 1 học bạ per enrollment. |

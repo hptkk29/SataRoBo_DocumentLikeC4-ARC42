@@ -104,12 +104,14 @@ export function getEmployeeFieldVisibility(
 
 ### Ma trận quyền xem field
 
-| Nhóm field | Fields | SUPER_ADMIN | CENTER_MANAGER | HR | ACCOUNTANT | TEACHER / MARKETING / SALES_CSM |
+| Nhóm field | Fields | SUPER_ADMIN | CENTER_MANAGER | HR | ACCOUNTANT | TEACHER / TRAINING / MARKETING / SALES_CSM |
 |---|---|---|---|---|---|---|
 | **basic** | tên, chức danh, phòng ban, avatar, bio, ngày vào | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **contact** | điện thoại, email NV | ✅ | ✅ | ✅ | ❌ | ❌ |
 | **salary** | bậc lương, hệ số, BHXH base | ✅ | ❌ | ✅ | ✅ | ❌ |
 | **personal** | ngày sinh, giới tính, loại hợp đồng, mã NV, CCCD | ✅ | ❌ | ✅ | ❌ | ❌ |
+
+> **`TRAINING` (Đào tạo)** — vai trò thứ 9 (thêm ở FixLMS) — **không** nằm trong danh sách được phép của `contact`/`salary`/`personal`, nên chỉ thấy nhóm `basic` (giống `TEACHER`/`MARKETING`/`SALES_CSM`). Nó vẫn có thể được gán qua `changeEmployeeRoleAction` (`ASSIGNABLE_ROLES` chỉ loại `PARENT`).
 
 > CENTER_MANAGER không xem lương/personal; khi `updateEmployeeAction` nhận CENTER_MANAGER (không kèm SUPER_ADMIN) → `salaryRank` và `salaryLevel` bị strip khỏi data trước khi ghi DB.
 

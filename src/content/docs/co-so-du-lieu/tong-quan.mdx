@@ -5,10 +5,14 @@ sidebar:
   order: 1
 ---
 
-> ERD sinh từ `prisma/schema.prisma` THẬT (PostgreSQL/Supabase, Prisma 5) — đồng bộ main `bfd2ca3`. Toàn DB hiện có **170 model · 120 enum**, chia theo **5 bounded context**. Mỗi context có trang ERD riêng (Mermaid `erDiagram`).
+> ERD sinh từ `prisma/schema.prisma` THẬT (PostgreSQL/Supabase, Prisma 5) — đồng bộ nhánh `fixlms`. Toàn DB hiện có **170 model · 123 enum**, chia theo **5 bounded context**. Mỗi context có trang ERD riêng (Mermaid `erDiagram`).
 
 :::note[Cập nhật theo main mới nhất]
 So với bản tài liệu trước, main thêm 5 model — `AssignmentTemplate`(+`AssignmentTemplateQuestion`), `ConversationMessage`, `LeadTrialHistory`, `RefundRequest` — và 4 enum: `ConversationSide`, `RefundStatus`, `RefundTrigger`, `ScormCompletion`. Đã bổ sung vào các trang ERD tương ứng.
+:::
+
+:::note[Cập nhật theo nhánh FixLMS]
+Nhánh `fixlms` thêm **3 enum** (đưa tổng lên 123): `OrderKind` (COURSE/PRODUCT — loại đơn dự kiến của lead), `LessonMaterialKind` (SCORM/PDF — 2 loại học liệu buổi) và `InstallmentApprovalStatus` (duyệt kế hoạch thanh toán 2 đợt). Ngoài ra bổ sung giá trị enum mới: `Role.TRAINING` (Đào tạo — quản lý toàn bộ LMS, khác `TEACHER`), `EvalScope.SESSION_EVAL` (phiếu đánh giá buổi) và `EvalQuestionType.PHOTO`. Số model giữ nguyên 170 (các model messaging `MessageThread`/`Message` của FixLMS đã gỡ khi reconcile, dùng `ConversationMessage`).
 :::
 
 ## 5 bounded context

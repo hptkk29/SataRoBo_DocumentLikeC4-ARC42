@@ -23,7 +23,7 @@ Xem tổng quan luồng nghiệp vụ tại [SIS & Finance — Tổng quan](/sis
 | **StudentTransferRequest** | Yêu cầu chuyển lớp / chuyển cơ sở (có workflow duyệt) |
 | **Enrollment** | Ghi danh học viên vào lớp — snapshot giá 4 thành phần, soft-delete |
 | **EnrollmentAuditLog** | Audit trail chuyển trạng thái Enrollment |
-| **Order** | Đơn hàng tổng hợp (COURSE / PACKAGE / EXAM / PRODUCT), soft-delete |
+| **Order** | Đơn hàng tổng hợp (COURSE / PACKAGE / EXAM / PRODUCT), soft-delete; snapshot người mua (email/CCCD/tỉnh/phường) + duyệt kế hoạch 2 đợt |
 | **OrderItem** | Dòng đơn hàng — polymorphic (Enrollment / CoursePackage / ExamAttempt / Product) |
 | **OrderInstallment** | Lịch thanh toán tối đa 2 đợt cho 1 Order |
 | **OrderStatusHistory** | Audit trail chuyển trạng thái Order |
@@ -173,6 +173,11 @@ erDiagram
         OrderStatus status "DRAFT/PENDING_PAYMENT/CONFIRMED/COMPLETED/CANCELLED/REFUNDED"
         String customerName "snapshot"
         String customerPhone "snapshot"
+        String customerEmail "bắt buộc ở UI (M0)"
+        String customerCccd "CCCD 9/12 số người mua"
+        String customerAddress "snapshot"
+        String customerWard "phường/xã"
+        String customerCity "tỉnh/thành"
         String studentId FK
         String leadId FK
         String centerId FK
@@ -181,6 +186,7 @@ erDiagram
         Int discountAmount
         Int totalAmount
         String voucherCode
+        InstallmentApprovalStatus installmentApprovalStatus "null = không có KH 2 đợt"
         DateTime paidAt
         DateTime deletedAt "soft-delete"
     }
@@ -446,6 +452,16 @@ erDiagram
 | `COURSE_PACKAGE` | Link tới CoursePackage |
 | `EXAM_REGISTRATION` | Link tới ExamAttempt |
 | `PRODUCT` | Link tới Product |
+
+### InstallmentApprovalStatus — Duyệt kế hoạch thanh toán 2 đợt (FixLMS)
+
+`Order.installmentApprovalStatus` (nullable) — chỉ set khi đơn dùng kế hoạch 2 đợt cần duyệt (`requestInstallmentApproval` → `approveInstallmentPlan`, quyền `installments:approve`). `null` = không có kế hoạch 2 đợt cần duyệt.
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| `PENDING_APPROVAL` | Sale gửi kế hoạch 2 đợt, chờ duyệt |
+| `APPROVED` | Đã duyệt kế hoạch 2 đợt |
+| `REJECTED` | Từ chối (kèm `installmentRejectReason`) |
 
 ### PaymentSaleStatus
 

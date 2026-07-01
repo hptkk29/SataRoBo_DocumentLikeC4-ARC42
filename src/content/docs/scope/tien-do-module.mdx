@@ -7,6 +7,10 @@ sidebar:
 
 > Mỗi module chấm theo taxonomy của chính dự án: ✅ **wired** (UI↔action↔DB chạy) · 🟡 **partial** (sau feature-flag / thiếu phần / 2 luồng) · 🧩 **schema-only** · 🔴 **broken**. Quy ước thanh: `█` = ~10%.
 
+:::note[Baseline sau R5 — đã có thêm 3 đợt code]
+Bảng % dưới đây là baseline chấm ~2026-06-30. Sau R5 (2026-06-10) code đã chạy thêm **R6 (hardening)**, **R7 (LMS v3.1)** và **FixLMS** trên nhánh `fixlms`: thêm vai trò `TRAINING`, phiếu đánh giá buổi `SESSION_EVAL`, ngân hàng câu hỏi + `AssignmentTemplate`, giáo án theo buổi, slide PDF/SCORM chung khung, và đợt Lead→Payment→Enroll (hợp nhất sổ Payment, CCCD/địa chỉ PH, 2 đợt duyệt). Một số điểm "flag OFF / chưa commit" ở baseline đã đổi (xem chú thích trong từng module).
+:::
+
 | # | Module | Tiến độ | % | Còn lại | Trọng số |
 |---|---|---|:---:|:---:|:---:|
 | 1 | Auth & Phân quyền (RBAC) | `████████░░` | 80 | 20% | 8 |
@@ -26,14 +30,14 @@ sidebar:
 ---
 
 ## M1 · Auth & Phân quyền (RBAC) — 80%
-- **✅ Đã xong:** Đăng nhập Credentials+JWT (95%), OTP phụ huynh email (90%), real-time session invalidation theo `tokenVersion` (95%), định tuyến host×role + chống open-redirect (95–100%), **RBAC v1 ma trận tĩnh 143 quyền / 8 vai trò đang chạy production** (92%), per-user grant `ALLOW/DENY` (85%), field-level visibility lương/PII (90%), `scopedDb` đọc (80%).
+- **✅ Đã xong:** Đăng nhập Credentials+JWT (95%), OTP phụ huynh email (90%), real-time session invalidation theo `tokenVersion` (95%), định tuyến host×role + chống open-redirect (95–100%), **RBAC v1 ma trận tĩnh 147 quyền / 9 vai trò (gồm PARENT, thêm `TRAINING`) đang chạy production** (92%), per-user grant `ALLOW/DENY` (85%), field-level visibility lương/PII (90%), `scopedDb` đọc (80%).
 - **🟡 Đang dở:** RBAC v2 động (OrgUnit + scope) build xong nhưng **shadow, flag OFF** (60%); cây OrgUnit dual-write (65%); `EmployeeOrgAssignment` (60%).
 - **🔴 Còn lại:** **`scopedDb` chưa auto-scope GHI** (15% — xem H1); migrate ~219 file còn `import @/lib/db` trần; đưa ReportCard/Attendance/EvaluationRound ra khỏi `SCOPE_EXEMPT`; đạt 7 ngày `RbacShadowDiff = 0` rồi bật v2; build SMS OTP; refresh grant không cần re-login; gỡ legacy role shim.
 
 ## M2 · CRM & Tuyển sinh — 81%
 - **✅ Đã xong:** Phễu 15 trạng thái + guard chuyển (85%), webhook đa kênh + verify 2 lớp + idempotent (90%), chống trùng 2 tầng (90%), Messenger 2 chiều (85%), chia lead 3 chế độ (80%), bàn giao/transfer/bulk (85%), SLA engine + cron (85%), học thử V2 (85%), commission 4 tầng + bảng kê (85%), ROAS/CPL/CPA + Meta CAPI (75–85%).
-- **🟡 Đang dở:** **Convert V2 đầy đủ guard nhưng flag OFF** (60%); webhook replay chỉ Messenger (65%); học thử legacy song song (55%).
-- **🔴 Còn lại:** Hợp nhất 2 luồng convert (H2); replay cho Lead Ads/Zalo; xác minh `hasRecordedPayment` (caution "tạm false"); hợp nhất 2 generator auto-assign; verify env Meta production.
+- **🟡 Đang dở:** **Convert V2 đầy đủ guard đã ON mặc định (entry point duy nhất trên UI)** — còn dọn code v1 + gỡ flag (85%); webhook replay chỉ Messenger (65%); học thử legacy song song (55%).
+- **🔴 Còn lại:** Cắt hẳn code convert v1 + gỡ flag (H2); replay cho Lead Ads/Zalo; hợp nhất 2 generator auto-assign; verify env Meta production. (`hasRecordedPayment` nay đọc thật qua `getLeadPaymentSummary()`, lead auto nhảy REGISTERED khi `ensureOrderPaymentRecorded` — không còn "tạm false".)
 
 ## M3 · LMS & Đào tạo — 84%
 - **✅ Đã xong:** Giáo trình/lesson versioning + optimistic lock (88–90%), khóa học/gói/tiên quyết DAG (86%), bài tập + rubric robotics + auto-giao qua event (90%), buổi học lifecycle + checklist (86%), vòng đời lớp + duyệt (90%), sinh buổi né holiday (90%), **điểm danh idempotent + auto học bù** (88%), học bù liên cơ sở (90%), học bạ state machine + PDF (85–86%).
@@ -57,8 +61,8 @@ sidebar:
 
 ## M7 · Public / Brand & Marketing — 84%
 - **✅ Đã xong:** Engine RSC+ISR (95%), trang chủ/tin tức/tuyển dụng/học cụ/liên hệ/legal (85–95%), layout + CookieConsent NĐ13 (90–93%), SEO metadata + 11 JSON-LD (92%), Meta CAPI server-side (80%), CMS tin tức + nội dung website (85–90%), marketing dashboard + funnel (85–88%).
-- **🟡 Đang dở:** Khóa học — 2 nguồn DB+hardcode (78%); vinh danh — tạm ẩn nav (72%); **GA4 + Meta Pixel có thể chưa mount** (50%).
-- **🔴 Còn lại:** **Verify & mount GA4/Pixel** (H7); điền `fbq` snippet thật; chốt DB là single-source cho course; sửa quyền `site-content` (đang mượn `honors:settings`); soft-delete cho News.
+- **🟡 Đang dở:** Khóa học — 2 nguồn DB+hardcode (78%); vinh danh — tạm ẩn nav (72%); **GA4 + Meta Pixel đã mount ở root layout** (snippet thật, consent-gated) — chờ verify env prod (75%); 2 landing khóa học đã ẩn học phí → "Liên hệ" / combo "Giá ưu đãi".
+- **🔴 Còn lại:** **Verify env GA4/Pixel production** (H7 — `NEXT_PUBLIC_GA4_ID`/`NEXT_PUBLIC_META_PIXEL_ID`); chốt DB là single-source cho course; sửa quyền `site-content` (đang mượn `honors:settings`); soft-delete cho News.
 
 ## M8 · Nhân sự (HR) & Chấm công — 88%
 - **✅ Đã xong:** Hồ sơ NV CRUD (90%), **đổi vai trò + audit + bump `tokenVersion`** (95%), field-level visibility (95%), hồ sơ GV + gán lớp + đánh giá (90%), **checkin QR + geofence** (88%), đăng ký ca cá nhân (86%), duyệt ca Excel (85%), **chỉnh công + audit trail** (90%), checklist cơ sở (90%), tuyển dụng + vinh danh (85–88%).

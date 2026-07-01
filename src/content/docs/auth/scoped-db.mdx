@@ -6,7 +6,7 @@ sidebar:
 ---
 
 > Tầng **cách ly dữ liệu** (data isolation) của Sata Robo. Mọi mô tả lấy thẳng từ
-> `lib/db-scope.ts` (287 dòng) + `lib/auth/lms-scope.ts` + test `lib/db-scope.test.ts`.
+> `lib/db-scope.ts` (309 dòng) + `lib/auth/lms-scope.ts` + test `lib/db-scope.test.ts`.
 
 ## Vị trí code
 
@@ -96,12 +96,15 @@ export const SCOPED_MODELS = new Set<string>([
   "SataCoinTransaction", "StudentCareTask", "StudentCenterHistory", "StudentRiskAlert",
   "Survey", "SurveyResponse", "TimesheetAdjustmentRequest",
   "MessengerConversation", // R1-01 — hội thoại CRM theo cơ sở
-  "Payment",              // R7-04 — khoản thanh toán theo cơ sở
-  "TrialClassV2",         // R7-02 — lớp trải nghiệm theo cơ sở
+  "Payment",               // R7-04 — khoản thanh toán theo cơ sở
+  "TrialClassV2",          // R7-02 — lớp trải nghiệm theo cơ sở
+  "LeadTrialHistory",      // FL-R2 — lịch sử học thử theo cơ sở
+  "Enrollment",            // FL3-02 — đăng ký học theo cơ sở (centerId denormalized từ class)
+  "ClassSession",          // FL3-02 — buổi học theo cơ sở; vẫn ∈ MAKEUP_EXCEPTION_MODELS
 ]);
 ```
 
-Model có `centerId` nhưng **không** bị auto-scope gồm `SCOPE_EXEMPT`: `OrgUnit` (hạ tầng tổ chức), `User` (identity toàn cục), `LeadAssignmentConfig`, `SataCoinRule`, `FacebookPageMapping`, `WorkShiftConfig`, `RevenueTarget`, `ReportCard`, `EvaluationRound` (hai cái cuối là tech-debt — xem chú thích trong code).
+Model có `centerId` nhưng **không** bị auto-scope gồm `SCOPE_EXEMPT`: `OrgUnit` (hạ tầng tổ chức), `User` (identity toàn cục), `LeadAssignmentConfig`, `SataCoinRule`, `FacebookPageMapping`, `WorkShiftConfig`, `RevenueTarget`, `ReportCard`, `EvaluationRound`, `RefundRequest`, `Attendance` (mấy cái cuối là tech-debt / scope thủ công — xem chú thích trong code).
 
 Test CI (`[A0-04-T12-01]`) **bắt buộc mọi model có `centerId` phải xuất hiện trong đúng 1 trong 2 set** — thêm model mới có `centerId` mà không khai báo sẽ làm CI đỏ.
 
@@ -220,8 +223,8 @@ flowchart LR
 ```ts
 // lib/db-scope.ts
 export const MAKEUP_EXCEPTION_MODELS = new Set<string>([
-  "Class",        // lớp đích ở cơ sở khác
-  "ClassSession", // buổi ứng viên (vốn không scoped)
+  "Class",        // lớp đích ở cơ sở khác (scoped → cần nới để xếp bù chéo)
+  "ClassSession", // buổi ứng viên — FL3-02 đã scoped, nới để xếp bù chéo cơ sở
   "Lesson",       // bài giảng (không scoped)
   "MakeupNeed",   // nhu cầu bù: GV cơ sở đích đọc HS bù
 ]);
@@ -307,8 +310,12 @@ Hai lớp bảo vệ **độc lập và bổ sung cho nhau**:
 **Còn import `@/lib/db` trần (di sản trước A0-04):**
 File `lib/eslint/db-import-allowlist.mjs` liệt kê ~219 file được phép tạm thời. Mỗi file migrate sang `scopedDb(actor)` xong thì **xóa khỏi allowlist**. ESLint sẽ chặn mọi file mới cố import `@/lib/db` trực tiếp từ `app/(admin)` hoặc `app/(portal)` (mục tiêu → 0 entry trong allowlist).
 
+**Đã flip sang `SCOPED_MODELS` (FL3-02, phase B sau khi backfill `centerId` 100%):** `Enrollment`, `ClassSession` — trước đây scope tay qua `class.centerId`, nay auto-scope. `Attendance` **chưa** flip (ngoài scope FL3-02): vẫn cách ly thủ công qua `sessionId`/`classId IN scopedClassIds` ở trang điểm danh.
+
 **Tech-debt ghi chú rõ trong code (`SCOPE_EXEMPT`):**
 - `ReportCard`, `EvaluationRound` — `centerId` nullable và có round `TEACHER_EVAL` toàn hệ thống (centerId = null); nếu auto-scope sẽ ẩn nhầm. Hiện dùng scope-check thủ công trong `lib/lms/*` + `lib/eval/*`. TODO: chuyển sang `SCOPED_MODELS` khi 2 model này center-scope hẳn.
+- `RefundRequest` — scope qua quan hệ `enrollment→class` (Class là `SCOPED_MODEL`); `centerId` chỉ là snapshot nullable (HO có centerId = null) nên auto-scope sẽ ẩn nhầm.
+- `Attendance` — `centerId` đã thêm + backfill (LMS-18) nhưng chưa auto-scope; cách ly qua `sessionId`/`classId` scoped. Flip ở ticket riêng sau khi verify.
 
 ---
 

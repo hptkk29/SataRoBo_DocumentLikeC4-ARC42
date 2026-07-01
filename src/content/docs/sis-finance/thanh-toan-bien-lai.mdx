@@ -87,6 +87,57 @@ export async function confirmPaymentAction(paymentId: string, idempotencyKey?: s
 
 Sale (`SALES_CSM`) chỉ có quyền `payments:record`. Kế toán (`ACCOUNTANT`/`SUPER_ADMIN`) mới có `payments:confirm` — hai role không giao nhau cho thao tác này.
 
+### 1.4 Hợp nhất sổ thanh toán — `ensureOrderPaymentRecorded` (FixLMS S1)
+
+Trước FixLMS, tiền được ghi rải rác ở 2 sổ: **Ledger-A** = `Payment` (trang `/admin/payments`) và **Ledger-B** = `OrderInstallment` / xác nhận đơn offline — dẫn tới lệch số. FixLMS gom lại: **mọi hành động ghi tiền đều đi qua một cửa duy nhất** `ensureOrderPaymentRecorded()` để bảo đảm luôn tồn tại 1 `Payment(saleStatus=RECORDED)` cho phần tiền tương ứng.
+
+Các call-site đều gọi hàm này **trong cùng `$transaction`** (money-sensitive):
+
+- Đợt 1 khi `recordInstallmentPlan` (đã thu ngay).
+- Đợt 2 khi `markInstallmentPaid` (chỉ khi kế hoạch đã `APPROVED` / không cần duyệt).
+- Ghi bù đợt 2 khi `approveInstallmentPlan` (nếu đợt 2 đã PAID trước lúc duyệt).
+- Xác nhận đơn offline (`changeOrderStatusAction → CONFIRMED`).
+
+```ts
+// lib/finance/payment.ts
+export async function ensureOrderPaymentRecorded(tx: Tx, params: {
+  orderId: string; soDot?: number | null; amount: number;
+  leadId?: string | null; centerId?: string | null; actor: EnsurePaymentActor;
+}) {
+  const marker = autoPaymentMarker(soDot); // "[auto:order-installment:dot1]" | "[auto:order-confirm]"
+  // IDEMPOTENT theo (orderId, soDot): khoá lưu trong Payment.note (Payment KHÔNG có cột soDot).
+  const existing = await tx.payment.findFirst({
+    where: { orderId, deletedAt: null, note: { contains: marker } }, select: { id: true },
+  });
+  if (existing) return { ok: true, created: false, paymentId: existing.id };
+  if (!Number.isFinite(amount) || amount <= 0) return { ok: true, created: false, paymentId: null };
+
+  // centerId LUÔN suy ra: order.centerId → lead.centerId → actor.centerId (không để null nếu còn nguồn).
+  let centerId = params.centerId ?? null;
+  if (!centerId && leadId) centerId = (await tx.lead.findUnique({ where: { id: leadId }, select: { centerId: true } }))?.centerId ?? null;
+  if (!centerId) centerId = params.actor.centerId ?? null;
+
+  const payment = await tx.payment.create({ data: {
+    orderId, amount: Math.round(amount), method: "auto", paidDate: new Date(),
+    note: `... ${marker}`, saleStatus: "RECORDED", accountantStatus: "PENDING",
+    recordedById: params.actor.id, centerId,
+  }, select: { id: true } });
+  await writeAudit({ /* module finance, entityType Payment, action CREATE, source: "order-ledger" */ });
+
+  // S3 / PH-2 — ghi nhận tiền → lead tự lên 'Đã đăng ký' (mở khoá convert).
+  if (leadId) await maybeAdvanceLeadToRegistered(tx, { leadId, actor: params.actor });
+  return { ok: true, created: true, paymentId: payment.id };
+}
+```
+
+**Ba đặc tính quan trọng:**
+
+1. **Idempotent** theo `(orderId, soDot)` — khoá là `marker` nhúng trong `Payment.note` (`[auto:order-installment:dot1]` / `[auto:order-confirm]`); gọi lại KHÔNG tạo `Payment` trùng.
+2. **Tự suy `centerId`** — order → lead → actor, không để `null` nếu còn nguồn (giữ khoản trong scope cơ sở đúng).
+3. **Tự đẩy lead sang REGISTERED** — gọi `maybeAdvanceLeadToRegistered` (guard `status = AWAITING_DECISION`, idempotent) + ghi `LeadActivity(STATUS_CHANGE)`. Đây là mấu chốt mở khoá convert (PH-2/S3) mà Sale không phải bấm tay.
+
+> Khoản `auto` này ở `accountantStatus = PENDING` như mọi khoản khác — kế toán vẫn phải xác nhận để sinh `Receipt`. Sổ hợp nhất chỉ giải quyết **tính đủ tiền đã thu** (Ledger-A khớp Ledger-B), không thay bước xác nhận.
+
 ---
 
 ## 2. Idempotency — FIX-H8
@@ -410,6 +461,7 @@ Mỗi bước đều ghi `writeAudit` với `module: "finance"`, `entityType: "P
 | Thao tác \| `action` \| Ghi thêm |
 |---|---|---|
 | Ghi nhận (`recordPayment`) \| `CREATE` \| `amount`, `method`, `saleStatus`, `accountantStatus` |
+| Ghi nhận tự động (`ensureOrderPaymentRecorded`) \| `CREATE` \| `amount`, `saleStatus`, `source: "order-ledger"`, `soDot` |
 | Xác nhận (`confirmPayment`) \| `STATUS_CHANGE` \| `oldValues`, `newValues.receiptCode` |
 | Từ chối (`rejectPayment`) \| `STATUS_CHANGE` \| `voidedReceipts`, `reason` |
 | Điều chỉnh (`adjustPayment`) \| `CREATE` \| `adjustmentOfId`, `amount`, `reason` |

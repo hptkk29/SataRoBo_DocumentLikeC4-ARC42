@@ -21,6 +21,7 @@ sidebar:
 | Cơ sở | `/admin/centers` | `app/(admin)/admin/centers/` |
 | Phòng học | `/admin/rooms` | `app/(admin)/admin/rooms/` |
 | Lịch nghỉ | `/admin/holidays` | `app/(admin)/admin/holidays/` |
+| Lịch dạy (tháng) | `/admin/lich` | `app/(admin)/admin/lich/` |
 
 Mỗi thư mục theo pattern chuẩn: `page.tsx` (RSC fetch) + `_actions.ts` (`"use server"`) + `_components/` (Client table + modal) + `[id]/edit/` + `new/`.
 
@@ -385,6 +386,14 @@ flowchart LR
     D -->|ngày hợp lệ| F[tạo ClassSession\nstatus=SCHEDULED]
     F --> G[revalidatePath /sessions]
 ```
+
+## 9.1 Lịch dạy tháng (`/admin/lich`)
+
+Trang **lịch dạy theo tháng** — route standalone (**không** nằm trong `NAV_GROUPS` của sidebar, truy cập qua liên kết), hiển thị buổi học của phạm vi actor trên lưới tháng.
+
+- **Dữ liệu:** `getAdminCalendarEvents(actor, from, to)` (`lib/lms/calendar-data`) — trả sự kiện buổi học trong khoảng, **scope theo `actor`** (GV chỉ lớp mình, quản lý theo cơ sở).
+- **Khoảng lưới:** `monthGridRange(year, month0)` + điều hướng `shiftMonth(...)` (`lib/lms/calendar`); tháng chọn qua query `?y=&m=`.
+- **UI:** `MonthCalendar` (`components/lms/month-calendar`) — Server Component `page.tsx` fetch trực tiếp, `dynamic = "force-dynamic"`.
 
 ## 10. UI Components
 

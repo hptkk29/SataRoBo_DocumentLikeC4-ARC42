@@ -7,7 +7,7 @@ sidebar:
 
 import { Card, CardGrid } from "@astrojs/starlight/components";
 
-> **Bản đồ kiểm soát một-trang** cho chủ dự án & khách hàng. Số liệu chấm ngày **2026-06-30**, đối chiếu code `main` commit `bfd2ca3`, từ audit có cấu trúc ~200 tính năng con.
+> **Bản đồ kiểm soát một-trang** cho chủ dự án & khách hàng. Baseline audit chấm ngày **2026-06-30** (~200 tính năng con). Từ đó code đã tiến thêm trên nhánh `fixlms` (đợt Lead→Payment→Enroll + FixLMS): **blocker B0 đã được giải quyết** (migration `20260629142518_lead_payment_enroll_fields` + fix PH-1/PH-2/C4/C5 đã commit vào repo), và `CONVERT_V2` chạy **mặc định ON** (convert v2 là entry point duy nhất). Các % dưới đây giữ theo baseline, cần chấm lại sau khi soi trực tiếp `fixlms`.
 
 <CardGrid>
   <Card title="🎯 Hoàn thành tính năng" icon="approve-check">
@@ -55,11 +55,11 @@ pie showData
 | Nhân sự & Chấm công | `█████████░` | 88 | ⚠️ import ca đè cả tháng |
 | LMS & Đào tạo | `████████░░` | 84 | ⚠️ SCORM/Eval V2 flag OFF |
 | Portal phụ huynh | `████████░░` | 84 | ⚠️ ảnh lộ URL thô |
-| Public / Marketing | `████████░░` | 84 | 🔴 GA4/Pixel có thể chưa mount |
+| Public / Marketing | `████████░░` | 84 | 🟡 GA4/Pixel đã mount (root layout) — cần env prod |
 | SIS — Học viên | `████████░░` | 83 | 2 hệ ghi danh song song |
 | Tài chính | `████████░░` | 83 | 🔴 2 luồng hoàn tiền tách rời |
 | Hệ thống / Báo cáo | `████████░░` | 82 | 🔴 dashboard rò liên cơ sở |
-| CRM & Tuyển sinh | `████████░░` | 81 | 🔴 convert v1 bỏ guard tiền |
+| CRM & Tuyển sinh | `████████░░` | 81 | 🟡 convert v2 ON — còn dọn code v1 |
 | Auth & RBAC | `████████░░` | 80 | 🔴 write-scope chưa chặn |
 | Tầng dữ liệu (ERD) | `████████░░` | 78 | Nhiều 2-phase chưa đóng |
 | Hạ tầng & Triển khai | `███████░░░` | 72 | DR chưa drill |
@@ -73,8 +73,13 @@ pie showData
 
 :::danger[Cần xử lý ngay]
 1. **Cách ly dữ liệu đa cơ sở mới chặn chiều ĐỌC, chưa chặn chiều GHI** (`scopedDb`) → CS1 có thể ghi/sửa dữ liệu CS2. Vi phạm mục tiêu cốt lõi #1. **Ưu tiên số 1.**
-2. **Fix tiền/ghi danh đang ở "working tree, CHƯA COMMIT"** (PH-1/PH-2/C4/C5 + migration `20260629142518`). Phải **commit + chạy migration** ngay.
-3. **2 luồng convert** (v1 bỏ guard thanh toán) và **2 luồng hoàn tiền** tách rời → rủi ro toàn vẹn tiền.
+2. **Toàn vẹn tiền — hoàn tiền:** vẫn còn **2 luồng hoàn tiền** tách rời (duyệt `RefundRequest` chưa tự sinh bút toán `refundPayment`) → rủi ro lệch sổ cái. Cần hợp nhất (H3).
+3. **`RBAC v2` chưa flip** — runtime vẫn matrix v1; cần 7 ngày shadow-diff = 0 trước khi bật.
+:::
+
+:::tip[Đã giải quyết so với baseline]
+- **B0 (fix tiền/ghi danh chưa commit) — RESOLVED:** migration `20260629142518_lead_payment_enroll_fields` + fix PH-1/PH-2/C4/C5 đã commit vào `fixlms` (working tree không còn treo).
+- **H2 (2 luồng convert) — phần lớn xử lý:** `CONVERT_V2_ENABLED` mặc định **ON**, convert v2 (guard payment + multi-student + dedupe) là **entry point duy nhất** trên UI; đường v1 chỉ còn là kill-switch khẩn cấp (`=false`). Việc còn lại: cắt hẳn code v1 + gỡ flag.
 :::
 
 ## Phân loại 10 tồn đọng nghiêm trọng (HIGH)
@@ -87,13 +92,13 @@ flowchart LR
     H9["H9 · ảnh lộ URL thô (PII)"]
   end
   subgraph MONEY["💵 Toàn vẹn tiền"]
-    H2["H2 · convert bỏ guard"]
+    H2["H2 · dọn code convert v1 (v2 đã ON)"]
     H3["H3 · hoàn tiền tách rời"]
   end
   subgraph OPS["⚙️ Vận hành & tính năng"]
     H5["H5 · TRAINING thiếu quyền học bạ"]
     H6["H6 · import ca đè cả tháng"]
-    H7["H7 · GA4/Pixel chưa mount"]
+    H7["H7 · GA4/Pixel: verify env prod"]
     H8["H8 · SCORM/Eval V2 flag OFF"]
     H10["H10 · DR chưa drill"]
   end

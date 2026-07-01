@@ -1,0 +1,203 @@
+---
+title: "Luồng chạy hệ thống (DB → Backend → API → Frontend)"
+description: Người mới đọc là hiểu ngay 1 request đi qua 4 tầng thế nào trong kiến trúc Sata Robo.
+sidebar:
+  order: 3
+---
+
+Trang này dành cho **người mới**: đọc xong là hình dung được **một request đi qua các tầng nào**,
+code nghiệp vụ đặt ở đâu, khi nào dùng **Server Action** và khi nào dùng **API route**.
+
+Sata Robo là **modular monolith** — 3 site (public / admin / portal) chạy chung **1 app Next.js 16**,
+chia theo route group. Không microservice, không message broker; side-effect ngoài đi qua
+**DomainEvent outbox + Vercel Cron**.
+
+## 1. Bốn tầng & trách nhiệm
+
+### (a) Tầng DB — nguồn sự thật
+
+- **Schema:** `prisma/schema.prisma` (Prisma 5) trên **PostgreSQL (Supabase)**. Đổi schema → tạo
+  migration mới trong `prisma/migrations/` (không sửa migration đã apply).
+- **Cách ly cơ sở (`scopedDb`):** `lib/db-scope.ts` bọc Prisma Client, tự chèn
+  `centerId IN (visibleCenterIds)` cho các model trong `SCOPED_MODELS` (`Lead`, `Order`, `Student`,
+  `Class`, `Payment`, `Enrollment`, `ClassSession`...). CS1 không đọc được dữ liệu CS2; `findUnique`
+  lọc hậu kỳ chống IDOR (record ngoài scope → trả `null`). SUPER_ADMIN / HO-level bypass.
+- **Soft-delete:** filter `deletedAt IS NULL` được ép ngay ở tầng base `db` (`lib/soft-delete.ts` +
+  `lib/db.ts`) cho mọi model trong `SOFT_DELETE_MODELS` — kể cả `db` trần.
+
+### (b) Tầng Backend — nghiệp vụ
+
+- **Validator (Zod):** `lib/validators/<resource>.ts` là **source of truth** cho input; type suy ra qua
+  `z.infer`. Mọi mutation `safeParse` trước khi ghi DB.
+- **Server Actions (`'use server'`):** đường ghi dữ liệu mặc định từ UI. Đầu mỗi action **bắt buộc**
+  `auth()` rồi `assertCan(...)` (layout gate là chưa đủ). File `'use server'` chỉ export **async function**.
+- **Lib service theo domain:** `lib/crm`, `lib/lms`, `lib/finance`, `lib/orders`, `lib/eval`,
+  `lib/scorm`, `lib/portal`, `lib/lead`... — nơi đặt logic nghiệp vụ tái dùng.
+- **Guard quyền:** `can(actor, action)` / `assertCan(...)` (`lib/auth/permissions.ts`); actor phân giải
+  qua `resolveActor(userId)` (`lib/auth/actor.ts`).
+- **DomainEvent outbox:** side-effect **không-atomic** (thông báo, đồng bộ, thống kê) KHÔNG chạy inline;
+  gọi `publishEvent(type, payload)` (`lib/events/publish.ts`) ghi 1 dòng outbox **sau khi commit** giao dịch.
+- **Ranh giới tích hợp:** mọi call ra ngoài (Resend / Zalo / Meta CAPI / MISA / GA4) đi qua
+  **`modules/integration`** — không rải rác trong code nghiệp vụ.
+
+:::tip[Atomic vs Event]
+Tiền / hoá đơn / enrollment / kho → **trong transaction** (`db.$transaction`). Thông báo / thống kê /
+đồng bộ ngoài → **DomainEvent** (handler idempotent, cron xử lý sau).
+:::
+
+### (c) Tầng API — `app/api/*` route handler
+
+Dùng khi **không phải mutation từ form nội bộ**:
+
+- **Webhook (bên ngoài gọi vào):** `app/api/public/webhook/{facebook,zalo,google-form}/route.ts`
+  (Facebook Lead Ads / Zalo / Google Form), `app/api/webhooks/meta/messenger/route.ts` (Messenger).
+- **Cron (Vercel gọi theo lịch):** `app/api/cron/*` — 12 job khai báo ở `vercel.json`
+  (`dispatch-events` mỗi phút, `email-queue` 5 phút, `class-reminder`, `debt-reminder`,
+  `renewal-reminder`, `sla-check`, `marketing-alerts`, `zalo-token-refresh`, `order-debt-reminder`,
+  `assignment-due-soon`, `reserve-expiry`, `retention-scan`). Mọi cron verify qua `verifyCronAuth`.
+- **Upload R2:** `app/api/admin/upload-url/route.ts`, `app/api/portal/upload-url/route.ts` (presigned PUT).
+- **SCORM:** `app/api/scorm/runtime/route.ts` (ghi `ScormAttempt` — theo dõi GV giảng) và
+  `app/api/scorm/asset/[...path]/route.ts` (**proxy byte** từ R2 qua app, cookie ticket `scorm_at`).
+
+**Server Action vs API route:** form nội bộ (admin/portal) → **Server Action** (type-safe, không tự
+serialize URL). Bên thứ ba gọi vào, cron, tải file nhị phân, endpoint cần URL cố định → **API route**.
+
+### (d) Tầng Frontend — App Router
+
+- **Route group:** `app/(public)/`, `app/(legacy)/`, `app/(admin)/admin/`, `app/(portal)/portal/`,
+  `app/(auth)/login/`. Không tạo `/admin/*` ngoài route group.
+- **RSC-first:** mặc định Server Component `async` fetch dữ liệu trực tiếp (qua `scopedDb(actor)` cho
+  trang staff). `'use client'` chỉ khi cần state / effect / handler.
+- **Form → Server Action:** component client gọi Server Action trong `useTransition`.
+- **Định tuyến theo host:** `proxy.ts` (middleware) đọc host + gọi `decideRoute()`
+  (`lib/auth/route-policy.ts` — hàm **thuần**, test bằng `route-policy.test.ts`). `satarobo.vn` = public,
+  `admin.satarobo.vn` = admin (chỉ staff), `hocvien.satarobo.vn` = portal (chỉ PARENT). Đổi rule
+  host×role **chỉ** ở `decideRoute()`, không sửa `proxy.ts`.
+
+## 2. Sơ đồ 4 tầng xếp chồng
+
+```mermaid
+flowchart TB
+    subgraph FE["(d) Frontend — App Router"]
+        RSC["RSC async page<br/>app (admin) / (portal) / (public)"]
+        CC["'use client' + useTransition"]
+    end
+    subgraph EDGE["Định tuyến host"]
+        MW[proxy.ts → decideRoute<br/>lib/auth/route-policy.ts]
+    end
+    subgraph BE["(b) Backend"]
+        SA["Server Action 'use server'<br/>auth() + assertCan()"]
+        SVC[lib service: crm / lms / finance / orders / eval]
+        ZOD[Zod validator<br/>lib/validators/*]
+    end
+    subgraph API["(c) API route — app/api/*"]
+        WH[Webhook Meta / Zalo]
+        CRON[Cron — vercel.json]
+    end
+    subgraph DB["(a) DB"]
+        SCOPE[scopedDb → injectScope centerId<br/>soft-delete deletedAt]
+        PG[(PostgreSQL / Supabase)]
+    end
+    subgraph SIDE["Side-effect tách rời"]
+        OUT[[DomainEvent outbox]]
+        INT[modules/integration<br/>Resend / Zalo / Meta / MISA]
+    end
+
+    MW --> RSC
+    CC -->|gọi| SA
+    RSC -->|đọc| SVC
+    SA -->|validate| ZOD
+    SA --> SVC
+    WH --> SVC
+    CRON --> OUT
+    SVC -->|can| SCOPE
+    SCOPE --> PG
+    SA -.publishEvent sau commit.-> OUT
+    OUT -->|cron dispatch-events| INT
+```
+
+## 3. Ba ví dụ end-to-end (file thật)
+
+### VD1 — Khách để lại lead qua Facebook
+
+1. Meta POST vào **`app/api/public/webhook/facebook/route.ts`** (`POST`) → gọi
+   `processLeadWebhook("facebook", req)` (`lib/lead/webhook.ts`).
+2. **Xác thực:** `verifyWebhookSecret` (shared secret) rồi `verifyMetaSignature` — so khớp
+   `X-Hub-Signature-256` = HMAC-SHA256(rawBody, `META_APP_SECRET`). Thiếu secret trên production →
+   **503 fail-closed**; chữ ký sai → **401**.
+3. **Trích field:** `extractLeadFields(payload)` (hỗ trợ `field_data` + alias VI/EN) → ghi
+   `logWebhookDelivery` (audit mọi lần nhận).
+4. **Ingest + dedupe:** `ingestLead({... eventId: "facebook:<id>" })` — trùng `eventId` → đánh dấu
+   `DUPLICATE`, không tạo bản ghi thừa → tạo **`Lead`** (kèm `centerId`).
+5. `markWebhookDelivery(PROCESSED)`. Luôn trả **200** cho payload hợp lệ (tránh Meta retry bão).
+6. Sale mở **`/admin/leads`** (RSC, đọc qua `scopedDb`) → thấy lead trong đúng cơ sở.
+
+:::note[Messenger đi lối riêng]
+Tin nhắn Messenger (phễu SR.QD.217) vào **`app/api/webhooks/meta/messenger/route.ts`** →
+`handleMessengerWebhook` (`lib/crm/meta-webhook.ts`), idempotent theo `mid`.
+:::
+
+### VD2 — Sale chuyển đổi lead thành học viên (Convert v2)
+
+1. Trang RSC admin render **`ConvertForm`** (`'use client'`) — biểu mẫu nhập học viên, lớp, CCCD + địa
+   chỉ phụ huynh (ward/city). **Đã bỏ field "Ưu đãi"** — convert luôn `discount: null` (ưu đãi chỉ ở
+   đơn thủ công).
+2. Submit trong `useTransition` gọi Server Action (`auth()` + `assertCan(...)`) → gọi
+   **`convertLeadV2(actor, input)`** (`lib/crm/convert-lead-v2.ts`).
+3. **Idempotency:** tra `idempotencyKey` — đã xử lý → trả kết quả cũ (chống double-submit / 2 Sale song song).
+4. **Cổng tiền (không chặn theo status):** bỏ điều kiện `status === REGISTERED`; chỉ chặn
+   `PAYMENT_REQUIRED` — `evaluatePaymentGuard` pass khi có ≥1 `Payment` `saleStatus = RECORDED` trên
+   order của lead, HOẶC tổng phải-thu = 0 (học bổng toàn phần, ghi audit lý do). Khoản thu ghi trước
+   qua **`ensureOrderPaymentRecorded`** (`lib/finance/payment.ts`) — idempotent, tự suy `centerId`, tự
+   đẩy lead sang REGISTERED.
+5. **Transaction (atomic):** claim lead (`updateMany` status không-terminal → chỉ 1 lượt thắng) →
+   dedupe/ tạo `User` phụ huynh (`PENDING_ACTIVATION`, ghi CCCD/địa chỉ) → tạo `Student`
+   (`genStudentCodeV2`) → tạo `Enrollment` (gắn `centerId` cho `scopedDb`) → `StudentConsent` +
+   `writeAudit` + ghi `idempotencyKey`.
+6. **Sau commit:** `publishEvent("lead.converted", ...)` + `publishEvent("consent.granted", ...)` (outbox).
+7. `revalidatePath('/admin/leads')`; phụ huynh sau khi kích hoạt sẽ thấy con ở **Portal**.
+
+### VD3 — Phụ huynh xem tiến độ (Portal)
+
+1. Phụ huynh đăng nhập bằng **OTP** (role `PARENT`) trên `hocvien.satarobo.vn`. `proxy.ts` →
+   `decideRoute()` chỉ cho PARENT vào portal host.
+2. Trang portal gọi **`requireActiveStudent()`** (`lib/portal/session.ts`) →
+   `getPortalContext()` lấy danh sách con của đúng phụ huynh; con đang chọn lưu ở cookie
+   `portal_active_site` **ký HMAC** và chỉ chấp nhận nếu `studentId` thuộc danh sách con (chống tamper).
+   Thao tác đổi con verify qua **`assertOwnsStudent(studentId)`** (ownership).
+3. RSC fetch tiến độ qua `lib/portal/learning.ts` (`getStudentProgressSummaries`,
+   `getStudentAttendanceSummaries`...) — mọi query lọc theo `studentId` **đã xác minh sở hữu**. Portal v2
+   (flag `PORTAL_V2`) dùng `getParentChildrenOverview` (`lib/portal/dashboard.ts`).
+4. **Không lộ `studentId` trên URL** — con đang xem lấy từ cookie đã ký, không nhét vào path.
+
+:::caution[Cách ly cơ sở vs cách ly sở hữu]
+`scopedDb(actor)` cách ly theo **cơ sở** (dành cho staff — CS1 ≠ CS2). Portal cách ly theo **sở hữu**
+(phụ huynh chỉ thấy con mình) qua `assertOwnsStudent` + query lọc `studentId`. Hai cơ chế khác nhau,
+đừng lẫn.
+:::
+
+## 4. Đặt code mới ở đâu
+
+| Loại | Vị trí |
+|---|---|
+| Trang public / landing | `app/(public)/*` · `app/(legacy)/*` |
+| Trang admin | `app/(admin)/admin/*` (thêm segment vào `ADMIN_ROUTE_SEGMENTS`) |
+| Trang portal phụ huynh | `app/(portal)/portal/*` |
+| Trang đăng nhập / kích hoạt | `app/(auth)/login`, `/kich-hoat` |
+| Server Action | file `'use server'` cạnh route hoặc trong `lib/<domain>` |
+| Logic nghiệp vụ tái dùng | `lib/crm`, `lib/lms`, `lib/finance`, `lib/orders`, `lib/eval`, `lib/scorm`, `lib/portal`... |
+| Zod validator | `lib/validators/<resource>.ts` |
+| API route (webhook / tải file / bên thứ ba) | `app/api/<...>/route.ts` |
+| Webhook nguồn ngoài | `app/api/public/webhook/*` · `app/api/webhooks/meta/*` |
+| Cron | `app/api/cron/*` + khai báo lịch ở `vercel.json` |
+| DomainEvent handler | `lib/events/*` (đăng ký ở `lib/events/register.ts`) |
+| Cách ly cơ sở / soft-delete | `lib/db-scope.ts` · `lib/soft-delete.ts` |
+
+## 5. Đọc tiếp theo tầng
+
+- **Xác thực & phân quyền:** [/auth/tong-quan](/auth/tong-quan/)
+- **CRM tuyển sinh (lead → convert):** [/crm/tong-quan](/crm/tong-quan/)
+- **LMS (lớp / buổi học / đánh giá):** [/lms/tong-quan](/lms/tong-quan/)
+- **Cổng phụ huynh:** [/portal/tong-quan](/portal/tong-quan/)
+- **Cơ sở dữ liệu / ERD:** [/co-so-du-lieu/tong-quan](/co-so-du-lieu/tong-quan/)
+- **Kiến trúc C4 (interactive):** [/kien-truc/c4](/kien-truc/c4/)

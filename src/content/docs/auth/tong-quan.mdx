@@ -27,7 +27,7 @@ import C4View from "../../../components/C4View.astro";
 
 - **1 provider duy nhất**: Credentials (email + bcrypt), JWT strategy. Phụ huynh kích hoạt/đăng nhập qua **OTP** (HMAC-SHA256, TTL 5 phút).
 - **Định tuyến tập trung**: 3 domain (public/admin/portal) + 2 domain legacy redirect; rule host×role **chỉ** ở `decideRoute()` — không sửa `proxy.ts`.
-- **RBAC đang chạy là v1**: 8 vai trò, **143 action** `resource:verb`, multi-role = **union**. Thứ tự: SUPER_ADMIN bypass → grant DENY → grant ALLOW → union matrix.
+- **RBAC đang chạy là v1**: 9 vai trò (thêm `TRAINING` — Đào tạo, quản lý toàn bộ LMS), **147 action** `resource:verb`, multi-role = **union**. Thứ tự: SUPER_ADMIN bypass → grant DENY → grant ALLOW → union matrix.
 - **RBAC v2 đã build nhưng `RBAC_V2_ENABLED` OFF** — chạy **shadow** (so v1 vs v2, ghi `RbacShadowDiff`); cổng bật yêu cầu 7 ngày 0 lệch (`isSafeToEnableRbacV2`).
 - **Cách ly cơ sở bằng Prisma Extension**: `scopedDb(actor)` tự chèn `centerId IN [...]`; CS1 không thấy CS2 (test CI bắt buộc). Ngoại lệ hẹp: học bù cross-center (`withMakeupException`, 4 model).
 - **Vô hiệu phiên tức thì**: `tokenVersion` + `isActive` + `deletedAt` kiểm mỗi request `/admin/*`.

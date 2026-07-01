@@ -80,9 +80,9 @@ if (kind === "public" || kind === "admin" || kind === "portal") {
 
 ### Định nghĩa role
 
-8 role (enum Prisma): `SUPER_ADMIN`, `CENTER_MANAGER`, `HR`, `SALES_CSM`, `TEACHER`, `MARKETING`, `ACCOUNTANT`, `PARENT`.
+9 role (enum Prisma): `SUPER_ADMIN`, `CENTER_MANAGER`, `HR`, `SALES_CSM`, `TEACHER`, `TRAINING`, `MARKETING`, `ACCOUNTANT`, `PARENT`.
 
-- **Staff** = mọi role trừ `PARENT` (7 role). Phép union — user có ≥ 1 role staff → coi là staff.
+- **Staff** = mọi role trừ `PARENT` (8 role). Phép union — user có ≥ 1 role staff → coi là staff.
 - **PARENT** = chỉ gồm `PARENT`, không kiêm nhân viên. Nếu lỡ trộn `[CENTER_MANAGER, PARENT]` → coi là STAFF (phòng vệ).
 - **`authed`** = `hasAnyRole && sessionValid`. Token hết hạn / bị deactivate → `!authed`.
 
@@ -210,7 +210,7 @@ if (hostKind === "admin") {
 | public | Bất kỳ | `/khoa-hoc` | next (pass-through) |
 | public | Bất kỳ | `/admin/leads` | redirectHost admin `/leads` (308) |
 | public | Bất kỳ | `/portal/lich-hoc` | redirectHost portal `/` (308) |
-| admin | Staff (7 role) | `/leads` | rewrite `/admin/leads` |
+| admin | Staff (8 role) | `/leads` | rewrite `/admin/leads` |
 | admin | PARENT | `/dashboard` | redirectHost portal `/` (307) |
 | admin | Chưa login | `/leads` | redirectPath `/login?callbackUrl=/leads` |
 | admin | Staff | `/login` | redirectPath `/dashboard` |
@@ -219,7 +219,7 @@ if (hostKind === "admin") {
 | portal | PARENT | `/lich-hoc` | rewrite `/portal/lich-hoc` |
 | portal | PARENT | `/` | rewrite `/portal` |
 | portal | PARENT | `/dashboard` | redirectPath `/` (portal home) |
-| portal | Staff (7 role) | `/lich-hoc` | redirectHost admin `/dashboard` (307) |
+| portal | Staff (8 role) | `/lich-hoc` | redirectHost admin `/dashboard` (307) |
 | portal | Chưa login | `/lich-hoc` | redirectPath `/login?callbackUrl=/lich-hoc` |
 | portal | PARENT (đã login) | `/login` | redirectPath `/` |
 | portal | Staff | `/login` | redirectHost admin `/dashboard` (307) |

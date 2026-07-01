@@ -99,6 +99,10 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
 
 **Đặc biệt `/khoa-hoc/[slug]`**: ưu tiên DB content (`getCoursePackageFromDb`) cho giá và nội dung; fallback sang hardcode `courses-details.ts` nếu DB không có. Slug `laptrinhrobot` và `luyenthirobosim` là reserved — route này redirect `notFound()` cho 2 slug đó (chúng có route riêng ở `(legacy)/`).
 
+:::note[2 landing khóa học đã ẩn học phí]
+2 trang đích khóa học ở route group `(legacy)/` (`/khoa-hoc/laptrinhrobot`, `/khoa-hoc/luyenthirobosim`) nay **không hiển thị con số học phí** — thay bằng CTA **"Liên hệ"**; riêng gói combo luyện thi đổi mốc thành **"Giá ưu đãi"** + nhấn **"Tiết kiệm vượt trội"** thay vì số tiền cụ thể. Mục tiêu: đẩy hội thoại tư vấn thay vì để khách so giá trên trang.
+:::
+
 ## 4. Animation budget — Magic UI + Motion (CLIENT only)
 
 Theo `.claude/rules/client-site.md` và `.claude/rules/ui-libraries.md`:
@@ -165,6 +169,23 @@ Theo `.claude/rules/client-site.md` và `.claude/rules/ui-libraries.md`:
 - Workaround cho bug Next.js 16 App Router + Chrome bfcache: khi user bấm "Back" từ `(legacy)/` sang `(public)/`, CSS link tags có thể biến mất.
 - Lắng nghe `pageshow` event — nếu `event.persisted = true` → `window.location.reload()`.
 - Component không render UI, chỉ attach event listener.
+
+### 5.6 GA4 & Meta Pixel — mount ở root layout
+
+Khác với các component ở trên (mount trong `app/(public)/layout.tsx`), **GA4** (`components/public/ga4.tsx`) và **MetaPixel** (`components/public/meta-pixel.tsx`) được mount ở **root layout** `app/layout.tsx` (áp cho cả public + legacy):
+
+```tsx
+// app/layout.tsx (rút gọn)
+<body>
+  {children}
+  <MetaPixel />   {/* fbq init + track PageView — snippet thật, không placeholder */}
+  <GA4 />         {/* gtag config — send_page_view + anonymize_ip */}
+  <Toaster />
+  <BfcacheReloadFix />
+</body>
+```
+
+Cả hai đều **consent-gated** (chỉ nạp sau khi phụ huynh đồng ý nhóm `analytics`/`marketing`, lắng nghe event `consent-change`) và **phụ thuộc env**: `NEXT_PUBLIC_GA4_ID` / `NEXT_PUBLIC_META_PIXEL_ID`. Nếu thiếu env → component trả `null` (không nạp script). Do đó điều kiện để tracking chạy thật là **env production đã cấu hình đúng** + user cấp consent — không phải "chưa mount component". Chi tiết cơ chế: [SEO & Tracking](/public/seo-tracking/).
 
 ## 6. Legacy domain redirect (`proxy.ts`)
 

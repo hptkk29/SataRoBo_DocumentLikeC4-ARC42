@@ -13,7 +13,7 @@ Một app **Next.js 16** phục vụ **3 site / 3 tên miền**:
 | Site | Tên miền | Đối tượng |
 |---|---|---|
 | Public | `satarobo.vn` | Khách, phụ huynh tìm hiểu khóa học |
-| Admin | `admin.satarobo.vn` | Nhân viên vận hành (7 role) |
+| Admin | `admin.satarobo.vn` | Nhân viên vận hành (8 vai trò) |
 | Portal | `hocvien.satarobo.vn` | Phụ huynh đã đăng ký |
 
 ## Các phân hệ chính

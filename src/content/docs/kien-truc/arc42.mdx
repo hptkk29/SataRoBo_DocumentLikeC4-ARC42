@@ -22,7 +22,7 @@ Sata Robo VN = brand hub + Admin CMS + Portal phụ huynh cho trung tâm giáo d
 | 3 | **Hiệu năng client** | Lighthouse ≥85 mobile, LCP `< 2.5s` — [Public/SEO](/public/seo-tracking/) |
 | 4 | **Mở rộng không sửa code** | OrgUnit tree, RBAC động — [RBAC v2](/auth/rbac-v2/) |
 
-**Stakeholder:** phụ huynh, 7 vai trò nhân viên (SUPER_ADMIN, CENTER_MANAGER, HR, SALES_CSM, TEACHER, MARKETING, ACCOUNTANT), ban điều hành.
+**Stakeholder:** phụ huynh, 8 vai trò nhân viên (SUPER_ADMIN, CENTER_MANAGER, HR, SALES_CSM, TEACHER, TRAINING, MARKETING, ACCOUNTANT), ban điều hành.
 
 ## 2. Ràng buộc
 
@@ -103,7 +103,7 @@ Xem [danh mục ADR](/kien-truc/adr/) — 12 quyết định (modular monolith, 
 | **219 file dùng `@/lib/db` trần** | chưa qua scopedDb (allowlist) — mục tiêu → 0, ESLint sẽ chặn |
 | **`ReportCard`/`EvaluationRound` SCOPE_EXEMPT** | scope thủ công — nợ kỹ thuật có ghi chú |
 | **Audit kép** | AuditLog hợp nhất + nhiều bảng audit riêng song song |
-| **2 flag OFF** | `SCORM_ENABLED`, `EVAL_V2_ENABLED` (+ `CONVERT_V2`, `MEDIA_SIGNED_URL`) |
+| **Feature-flag còn OFF** | `SCORM_ENABLED`, `EVAL_V2_ENABLED`, `SESSION_LIFECYCLE_V2`, `MEDIA_SIGNED_URL`, `PORTAL_V2_ENABLED`, `RBAC_V2_ENABLED` — build xong, bật dần bằng env. `CONVERT_V2`/`COMMON_LOGIN`/`DISPATCHER` **mặc định ON** |
 | **Bảng 2-phase** | `TrialClass` v1 đọc-only cạnh `TrialClassV2` |
 
 ## 12. Thuật ngữ (Glossary)
