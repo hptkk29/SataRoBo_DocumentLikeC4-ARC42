@@ -3,11 +3,11 @@ import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 import mermaid from "astro-mermaid";
 
-// NOTE: nếu deploy lên GitHub Pages dạng project page (user.github.io/<repo>),
-// đặt site + base tương ứng. Tạm để placeholder, chỉnh ở phase deploy (D4).
+// Deploy GitHub Pages dạng project page: https://hptkk29.github.io/SataRoBo_DocumentLikeC4-ARC42/
+// → PHẢI đặt site + base khớp đúng tên repo (phân biệt hoa/thường) để CSS/JS load đúng đường dẫn.
 export default defineConfig({
-  // site: "https://<org>.github.io",
-  // base: "/satarobo-document",
+  site: "https://hptkk29.github.io",
+  base: "/SataRoBo_DocumentLikeC4-ARC42",
   integrations: [
     // astro-mermaid PHẢI đứng trước starlight
     mermaid({ theme: "default", autoTheme: true }),
