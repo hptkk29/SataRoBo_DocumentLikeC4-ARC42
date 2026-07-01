@@ -2,12 +2,20 @@
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 import mermaid from "astro-mermaid";
+import rehypeBaseLinks from "./scripts/rehype-base-links.mjs";
 
 // Deploy GitHub Pages dạng project page: https://hptkk29.github.io/SataRoBo_DocumentLikeC4-ARC42/
 // → PHẢI đặt site + base khớp đúng tên repo (phân biệt hoa/thường) để CSS/JS load đúng đường dẫn.
+const BASE = "/SataRoBo_DocumentLikeC4-ARC42";
+
 export default defineConfig({
   site: "https://hptkk29.github.io",
-  base: "/SataRoBo_DocumentLikeC4-ARC42",
+  base: BASE,
+  // Link tuyệt đối viết tay trong Markdown ([x](/crm/...)) không được Astro tự thêm base
+  // → dùng rehype plugin thêm base cho chúng, tránh 404 khi deploy trong subpath.
+  markdown: {
+    rehypePlugins: [[rehypeBaseLinks, { base: BASE }]],
+  },
   integrations: [
     // astro-mermaid PHẢI đứng trước starlight
     mermaid({ theme: "default", autoTheme: true }),

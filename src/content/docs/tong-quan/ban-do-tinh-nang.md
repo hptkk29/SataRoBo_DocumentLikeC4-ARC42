@@ -11,8 +11,8 @@ Bảng điều hướng nhanh tới từng tính năng. Ô **🚧** = trang skel
 
 | Phân hệ | Tính năng | Trạng thái |
 |---|---|---|
-| **Auth** | Login chung + định tuyến host × role | [🚧 trang](/auth/login-routing/) |
-| **Auth** | 9 Roles & ma trận quyền (147 action) | [🚧 trang](/auth/roles/) |
+| **Auth** | Login chung + định tuyến host × role | [🚧 trang](/auth/dinh-tuyen-host/) |
+| **Auth** | 9 Roles & ma trận quyền (147 action) | [🚧 trang](/auth/phan-quyen-v1/) |
 | **Auth** | RBAC động (OrgUnit + scopedDb) | [🚧 trang](/auth/rbac-v2/) |
 | **Admin** | Dashboard, leads, honors, nhân sự… | [🚧 trang](/admin/tong-quan/) |
 | **CRM** | Phễu lead SR.QD.217 | [🚧 trang](/crm/phieu-lead/) |
