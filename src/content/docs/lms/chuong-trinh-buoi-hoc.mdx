@@ -16,6 +16,8 @@ sidebar:
 | `lib/lms/scheduling.ts` | Thuần — phát hiện overlap thời gian, chống trùng phòng/GV/lớp |
 | `lib/lms/schedule-conflict.ts` | Server-only — nối scheduling vào DB (query + rowsToSlots + detectBatchConflicts) |
 | `lib/lms/session-lifecycle.ts` | Server-only — hoàn tất buổi (completeSession), phát `session.taught` |
+| `lib/lms/session-ownership.ts` | Thuần — buổi có thuộc GV không (lớp mình / dạy thay / thực dạy) |
+| `app/(teacher)/teacher/lich/_actions.ts` | Site GV — nút "Hoàn tất buổi" (lifecycle v2) + "Đề xuất sửa giáo án" |
 | `lib/lms/calendar.ts` | Thuần — lưới tháng VN (T2 đầu tuần), dayKey, monthGridRange |
 | `lib/lms/calendar-data.ts` | Server-only — query buổi cho lịch tháng (admin scope \+ portal scope) |
 | `lib/lms/pre-session.ts` | Server-only — gom thông tin GV cần trước buổi (bài dạy, HV cần chú ý, bài chưa chấm) |
@@ -157,6 +159,30 @@ Enum thật: `INCOMPLETE` · `COMPLETE` · `IN_USE` · `NEEDS_UPDATE` · `LOCKED
 - `LOCKED` → hàm `isLessonLocked(status)` trả `true` → UI/action chặn mọi sửa nội dung.
 - Soft-archive (`archivedAt`) là **reversible**: `unarchiveLesson` đặt `archivedAt: null`.
 - Mọi đổi trạng thái qua `setLessonStatus` đều tăng `version` (optimistic lock).
+
+### 2.3 Đề xuất sửa giáo án — `LessonChangeRequest` (R7-10 + site GV)
+
+GV không sửa trực tiếp bài giảng — gửi **đề xuất chỉnh sửa** để người có thẩm quyền duyệt:
+
+```prisma
+model LessonChangeRequest {
+  lessonId      String              // buổi cần chỉnh
+  requestedById String              // GV đề xuất
+  content       String   @db.Text   // nội dung đề xuất
+  status        LessonChangeStatus @default(OPEN) // OPEN → ACCEPTED | REJECTED
+  response      String?  @db.Text   // phản hồi người duyệt
+  handledById   String?
+}
+```
+
+**2 đường GV gửi đề xuất:**
+
+| Đường | Action | Gate |
+|---|---|---|
+| **Site GV** — nút "Đề xuất sửa giáo án" trên buổi ở trang Lịch dạy (`/teacher/lich`) | `requestLessonChangeAction` (`app/(teacher)/teacher/lich/_actions.ts`) | verify buổi THUỘC GV (`scopedDb` + `isSessionOwnedByTeacher` — chống IDOR); buổi phải gắn `lessonId`; content 5–2000 ký tự; audit CREATE |
+| Admin — dialog trong trang Giáo trình | `submitLessonChangeRequest` (`curriculums/_actions.ts`) | `questions:author` |
+
+**Ai duyệt:** `handleLessonChangeRequest` (chấp nhận `ACCEPTED` / từ chối `REJECTED` + phản hồi) gate bằng **`lesson-change:approve`** = `SUPER_ADMIN` · `TRAINING` · `CENTER_MANAGER` (FL W0-NAV-2, QĐ-T3b — tách khỏi `training:manage` để **QL cơ sở duyệt được** đề xuất của GV; riêng **mở khoá buổi `LOCKED`** vẫn cần `training:manage`). UI duyệt: `curriculums/_components/lesson-change-requests.tsx`.
 
 ---
 
@@ -349,6 +375,14 @@ export async function completeSession(opts: {
 - `DEFER` — chưa giao, GV bấm "Giao bài" sau.
 - `CUSTOM_DUE` — giao với hạn `assignDueAt` do GV chọn.
 
+### 5.3 Nút "Hoàn tất buổi" trên site GV — lifecycle v2 (gate flag)
+
+GV chốt buổi mình dạy ngay trên **site giáo viên** (trang Lịch dạy `/teacher/lich` → `completeSessionAction` @ `app/(teacher)/teacher/lich/_actions.ts`):
+
+- **Gate flag** `isSessionLifecycleV2Enabled()` (`lib/flags.ts` — env `SESSION_LIFECYCLE_V2`, mặc định **OFF**): flag tắt → trả `"Tính năng chốt buổi chưa bật"`.
+- **Ownership chống IDOR** (`loadOwnedSession`): `scopedDb.classSession.findUnique` — buổi ngoài cơ sở GV trả `null` (không lộ khác biệt "không tồn tại" vs "ngoài phạm vi") → `isSessionOwnedByTeacher` (`lib/lms/session-ownership.ts`) loại buổi của lớp GV khác trong cùng cơ sở (chỉ nhận: lớp mình / dạy thay / thực dạy).
+- Uỷ quyền toàn bộ state-machine/transaction/event cho `completeSession` (mục 5.2) — giữ nguyên idempotency + luồng `needsConfirm` (chưa lưu điểm danh → client xác nhận rồi gọi lại `confirmNoAttendance: true`). `actualTeacherId` = GV đang đăng nhập (người thực dạy); `classComment` ≤ 2000 ký tự.
+
 ---
 
 ## 6. Checklist GV sau buổi (`checklist.ts`)
@@ -441,3 +475,4 @@ Cả hai hàm:
 
 - Giao diện quản trị lớp & lịch: [Lớp & Lịch học](/admin/lop-lich-hoc/)
 - Giao diện quản lý học liệu: [Học liệu LMS](/admin/lms-hoc-lieu/)
+- Lịch dạy / Hoàn tất buổi / Đề xuất sửa giáo án trên site GV: [Site Giáo viên — tổng quan](/teacher/tong-quan/)

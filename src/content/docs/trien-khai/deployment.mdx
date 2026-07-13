@@ -1,6 +1,6 @@
 ---
 title: Deployment (Vercel + Supabase)
-description: Hạ tầng prod serverless của Sata Robo — topology, env vars, 12 cron job, backup/DR, CI/CD.
+description: Hạ tầng prod serverless của Sata Robo — topology, env vars, 13 cron job, backup/DR, CI/CD.
 sidebar:
   order: 1
 ---
@@ -15,7 +15,7 @@ import C4View from "../../../components/C4View.astro";
 flowchart TB
     User([Người dùng]) --> Edge[Vercel Edge / CDN]
     Edge --> Fn[Next.js Serverless Functions<br/>region hnd1]
-    Cron[Vercel Cron — 12 job] --> Fn
+    Cron[Vercel Cron — 13 job] --> Fn
     Fn --> Pooler[(Supabase Pooler<br/>6543 txn / 5432 session)]
     Pooler --> PG[(PostgreSQL)]
     Fn --> Redis[(Upstash Redis)]
@@ -46,7 +46,7 @@ Username dạng `postgres.<project-ref>` (KHÔNG phải `postgres`).
 |---|---|
 | **Database** | `DATABASE_URL`, `DIRECT_URL` |
 | **Auth** | `NEXTAUTH_URL`, `NEXTAUTH_SECRET`, `AUTH_SECRET`, `AUTH_TRUST_HOST` |
-| **🚩 Feature flags** | `PORTAL_V2_ENABLED`, `SCORM_ENABLED`, `EVAL_V2_ENABLED`, `SESSION_LIFECYCLE_V2`, `MEDIA_SIGNED_URL`, `RBAC_V2_ENABLED`, `CONVERT_V2_ENABLED`, `COMMON_LOGIN_ENABLED`, `DISPATCHER_ENABLED` |
+| **🚩 Feature flags** | `PORTAL_V2_ENABLED`, `SCORM_ENABLED`, `EVAL_V2_ENABLED`, `SESSION_LIFECYCLE_V2`, `MEDIA_SIGNED_URL`, `RBAC_V2_ENABLED`, `CONVERT_V2_ENABLED`, `COMMON_LOGIN_ENABLED`, `DISPATCHER_ENABLED`, `TEACHER_SITE_ENABLED` |
 | **Cron** | `CRON_SECRET` (Bearer token bảo vệ `/api/cron/*`) |
 | **Meta** | `NEXT_PUBLIC_META_PIXEL_ID`, `META_CAPI_TOKEN`, `META_APP_ID`, `META_APP_SECRET`, `META_PAGE_ID`, `META_PAGE_ACCESS_TOKEN`, `META_AD_ACCOUNT_ID` |
 | **Email (Resend)** | `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `RESEND_REPLY_TO`, `EMAIL_FROM`, `CONSULT_NOTIFICATION_TO` |
@@ -82,6 +82,7 @@ Nguyên nhân phổ biến nhất khiến bản deploy **không giống localhos
 | `CONVERT_V2_ENABLED` | **ON** | (giữ ON — convert per-child là entry duy nhất) |
 | `COMMON_LOGIN_ENABLED` | **ON** | Login chung `satarobo.vn/login` |
 | `DISPATCHER_ENABLED` | **ON** | Cron dispatch DomainEvent outbox |
+| `TEACHER_SITE_ENABLED` | **ON** (flip 10/07/2026) | Nếu set `"false"`: site GV `giaovien.satarobo.vn` đóng, GV quay về làm việc trên admin. Rollback nhanh = đặt env `false` trên Vercel + redeploy, không cần revert code |
 
 :::tip[Để deploy khớp localhost hiện tại]
 Set trên Vercel (Production + Preview): **`PORTAL_V2_ENABLED=true`, `SCORM_ENABLED=true`** (đúng giá trị `.env.local` đang bật); các flag còn lại giữ mặc định. Ngoài ra phải set đủ **secret tích hợp** (R2, Zalo, Meta, Resend, MISA, Upstash, `CRON_SECRET`) — thiếu thì upload/email/thông báo fail lúc chạy dù build vẫn PASS.
@@ -89,7 +90,7 @@ Set trên Vercel (Production + Preview): **`PORTAL_V2_ENABLED=true`, `SCORM_ENAB
 
 Hai nguyên nhân "deploy ≠ local" còn lại: **(1) DB prod chưa `migrate deploy`** (code mới gọi field/table chưa có → Prisma lỗi) — deploy workflow chạy migrate trước; **(2) Linux (Vercel/CI) phân biệt hoa/thường** còn Windows local thì không → import sai hoa/thường build lỗi trên deploy.
 
-## Cron jobs (`vercel.json`, 12 job)
+## Cron jobs (`vercel.json`, 13 job)
 
 | Path | Lịch (cron) | Ý nghĩa |
 |---|---|---|
@@ -97,6 +98,7 @@ Hai nguyên nhân "deploy ≠ local" còn lại: **(1) DB prod chưa `migrate de
 | `/api/cron/email-queue` | `*/5 * * * *` | 5 phút — gửi EmailQueue |
 | `/api/cron/sla-check` | `*/15 * * * *` | 15 phút — kiểm SLA lead, tạo notification |
 | `/api/cron/zalo-token-refresh` | `0 */6 * * *` | mỗi 6h — refresh token Zalo OA |
+| `/api/cron/parent-request-reminder` | `0 * * * *` | mỗi giờ — quét `ParentRequest` PENDING quá 12h → notification nhắc Sale/QL cơ sở (dedupe theo request) |
 | `/api/cron/class-reminder` | `0 1 * * *` | 01:00 — nhắc buổi học |
 | `/api/cron/renewal-reminder` | `0 2 * * *` | 02:00 — nhắc gia hạn |
 | `/api/cron/marketing-alerts` | `0 2 * * *` | 02:00 — cảnh báo marketing (rule-based) |
@@ -108,11 +110,13 @@ Hai nguyên nhân "deploy ≠ local" còn lại: **(1) DB prod chưa `migrate de
 
 ## CI/CD
 
-Phân biệt rõ **CI** (kiểm thử, không deploy) và **Deploy** (đưa lên prod):
+:::note[Nguyên tắc — CI ≠ Deploy (chốt 03/07/2026)]
+**GitHub Actions chỉ lo CI (kiểm thử) + vận hành DB. Deploy code = Vercel Git auto-deploy** khi push `main` — là **nguồn deploy duy nhất**. Job `deploy` qua Actions (`vercel build/deploy --prebuilt`) đã **gỡ** ngày 03/07/2026 (commit `de3484d`) để tránh deploy trùng; feature flag set trực tiếp trong **Vercel Project → Settings → Environment Variables**, không còn inject từ Actions.
+:::
 
 ### CI — `.github/workflows/ci.yml`
 
-Chạy khi push/PR vào `main` hoặc `develop`. Postgres 16 service container, Node 22, pnpm 11. Ma trận job:
+Chạy khi push/PR vào `main` hoặc `develop`. Postgres 16 service container, Node 22, pnpm 11. Ma trận **7 job**:
 
 | Job | Nội dung | Điều kiện |
 |---|---|---|
@@ -122,34 +126,36 @@ Chạy khi push/PR vào `main` hoặc `develop`. Postgres 16 service container, 
 | `e2e-a0` | E2E Phase A0 (webServer cổng 3100) | sau `quality` |
 | `e2e-r7` | E2E Phase R7 (service-level, `R7_SKIP_WEBSERVER=1`) | sau `quality` |
 | `e2e-fl` | E2E Phase FL/FixLMS (service-level, `FL_SKIP_WEBSERVER=1`) | sau `quality` |
+| `e2e-teacher` | E2E **site giáo viên** #06 — browser thật + server prebuilt (`pnpm start -p 3131`), tự bơm `TEACHER_SITE_ENABLED=true` cho webServer (thêm 10/07/2026) | sau `quality` |
 
 :::note[CI chạy trên Linux — khác Windows local]
 DB CI là **Postgres local `ci_test`** (không phải Supabase); `migrate deploy` apply **from scratch** → bắt lỗi migration phân kỳ (đã từng dính `P3018`) mà local DB (đã drift/resolve) không thấy. Linux **phân biệt hoa/thường** → import sai case fail ở CI dù local Windows PASS.
 :::
 
-### Deploy — `.github/workflows/deploy.yml`
+### Migrate prod — `.github/workflows/deploy.yml`
 
-Chạy khi push `main` (hoặc `workflow_dispatch`). 2 job nối tiếp, thiết kế để **bản deploy chạy giống localhost**:
-
-1. **`migrate`** — `prisma migrate deploy` lên Supabase **prod** (qua `DIRECT_URL`) **trước** khi deploy code mới.
-2. **`deploy`** — `vercel pull` → `vercel build --prod` → `vercel deploy --prebuilt --prod`, **inject feature flag** qua `--build-env`/`--env` (từ GitHub Variables) để khớp local.
+Tên workflow: **"Migrate Production DB (Supabase)"**. Chạy khi push `main` (hoặc `workflow_dispatch`). Chỉ còn **1 job `migrate`**: guard **fail sớm** nếu thiếu secret `PROD_DATABASE_URL`/`PROD_DIRECT_URL` (thêm 02/07/2026) → `prisma migrate deploy` lên Supabase **prod**. Mục tiêu: schema prod luôn khớp code trên `main` **trước** khi bản Vercel build ra chạy — không gọi field/table chưa tồn tại.
 
 **Secrets cần khai** (GitHub → Settings → Secrets and variables → Actions › **Secrets**):
 
 | Secret | Nguồn |
 |---|---|
-| `PROD_DATABASE_URL` | Supabase transaction pooler `:6543` |
-| `PROD_DIRECT_URL` | Supabase session pooler `:5432` |
-| `VERCEL_TOKEN` | Vercel → Account Settings → Tokens |
-| `VERCEL_ORG_ID` / `VERCEL_PROJECT_ID` | `.vercel/project.json` (sau `vercel link`) |
+| `PROD_DATABASE_URL` | Supabase transaction pooler `:6543` (runtime) |
+| `PROD_DIRECT_URL` | Supabase session pooler `:5432` (migrate + client seed) |
 
-**Variables** (…› **Variables**) — feature flag khớp local: `PORTAL_V2_ENABLED=true`, `SCORM_ENABLED=true`, còn lại theo mặc định (xem bảng flag ở trên).
+Không còn cần `VERCEL_TOKEN`/`VERCEL_ORG_ID`/`VERCEL_PROJECT_ID` — deploy do Vercel Git-integration tự lo. **Build command** (Vercel): `prisma generate && next build` (xem `package.json`).
 
-:::caution[Tránh deploy trùng]
-Nếu đang bật **Vercel Git-integration** tự deploy khi push `main`, `deploy.yml` sẽ deploy **trùng**. Chọn 1: (a) tắt auto-deploy nhánh `main` ở Vercel (Settings → Git) và dùng `deploy.yml` làm nguồn deploy duy nhất; hoặc (b) bỏ job `deploy`, chỉ giữ job `migrate` (Vercel vẫn tự build+deploy, workflow chỉ lo migrate prod).
-:::
+### Workflow vận hành DB (chạy tay — `workflow_dispatch`)
 
-- **Build command** (Vercel, nếu dùng Git-integration): `prisma generate && next build` (xem `package.json`).
+Ngoài CI + migrate, repo có các workflow vận hành trên Supabase **prod** (dùng chung 2 secret trên, đều guard fail sớm khi thiếu secret):
+
+| Workflow | File | Tính chất | Mục đích |
+|---|---|---|---|
+| **Prod DB migrate status** | `prod-db-status.yml` | **read-only** | `prisma migrate status` — phát hiện migration chưa apply / drift **không apply gì**; kết quả trong log, chỉ đỏ khi thiếu secret/mất kết nối |
+| **Seed Production RolePermission** | `seed-prod-roles.yml` | ghi (idempotent) | Seed `RoleDef` + `RolePermission` **RBAC v2** lên prod (`prisma/seed-roles.ts`, kỳ vọng "14 RoleDef") — chuẩn bị flip `RBAC_V2_ENABLED` (#09); ⚠️ reset RolePermission theo định nghĩa trong code |
+| **Seed Production EmailTemplates** | `seed-prod-email-templates.yml` | ghi (idempotent) | Seed EmailTemplate (B1.5 — 9 email hệ thống CREATE-ONLY, giữ bản admin đã sửa) |
+| **Shadow-compare report** | `shadow-report.yml` | **read-only** | Báo cáo lệch RBAC v1↔v2 (`RbacShadowDiff`) — bước C1/C2 hằng ngày của cổng flip #09, kết quả ra Summary |
+| **Patch UserOrgRole cho nhân sự** | `patch-rbac-staff.yml` | ghi (mặc định **dry-run**) | Gán `UserOrgRole` cho tài khoản nhân viên thật; `mode=apply` bắt gõ đúng chuỗi xác nhận, sau apply phải TRUNCATE `RbacShadowDiff` + đếm lại ngày sạch |
 
 ## Backup & DR
 

@@ -15,6 +15,7 @@ sidebar:
 | Nội dung website | `/site-content` | `app/(admin)/admin/site-content/actions.ts` |
 | Marketing Dashboard | `/marketing` | (Server Component, không có action riêng) |
 | Marketing Funnel | `/marketing/funnel` | `lib/crm/funnel-query.ts` + `lib/crm/marketing-metrics.ts` |
+| Site nhập liệu Sale → MISA AMIS | `sale.satarobo.vn` (site tĩnh, không auth) | `public/sale/*.html` + host-routing `proxy.ts` / `lib/auth/route-policy.ts` |
 
 Nhóm **Website & Marketing** trong sidebar (`sidebar.tsx`):
 
@@ -298,3 +299,19 @@ Metrics hiển thị (tính bởi `computeFunnelMetrics`):
 | `/site-content` → `khoa-hoc/luyenthirobosim` | `satarobo.vn/khoa-hoc/luyenthirobosim` |
 
 Tất cả revalidate ISR ngay sau khi lưu — không cần deploy lại.
+
+---
+
+## 7. Site nhập liệu Sale — `sale.satarobo.vn` (→ MISA AMIS CRM)
+
+Site tĩnh cho Sale nhập nhanh khách hàng, đẩy **thẳng về MISA AMIS CRM** — nằm ngay trong repo, phục vụ qua host-routing (không phải app riêng):
+
+- **Host-routing**: `proxy.ts` detect `SALE_HOST = "sale.satarobo.vn"` → `HostKind "sale"`; `decideRoute` (`lib/auth/route-policy.ts`) phục vụ site **công khai, không auth** gồm đúng 2 trang HTML tự chứa: mọi path → rewrite `public/sale/nhap-lieu.html` (form), riêng `/thank-you` → `public/sale/thank-you.html`.
+- **Form** là mã nhúng MISA AMIS **"Form nhập liên hệ từ Sale V2"** (giữ nguyên logic nhúng): `<form action="https://amisapp.misa.vn/crm/gc/api/open/WebForm/savecollection" method="POST">` với hidden field `Companycode`, `FormKey`, **`AllowURL="*"`** và `RedirectURL=http://sale.satarobo.vn/thank-you` — MISA tự nhận POST và redirect về trang cảm ơn.
+- **Trường bắt buộc** (validate client trong mã nhúng): `CustomField26` — **Mã số NV nhập dữ liệu** (vd `CS1.TTS.001`, để MISA truy vết ai nhập) + `LastName` — tên học sinh. Các trường khác: tên PH (`CustomField25`), SĐT PH (`CustomField15`), cơ sở (`CustomField17` — select CS1/CS2), trường/lớp con đang học, email PH, Tỉnh/Thành phố (`ShippingProvinceID`), địa chỉ chi tiết (`ShippingAddress`). **Không có trường Phường/Xã** — đã bỏ khỏi form.
+
+:::note[Dữ liệu KHÔNG vào CRM nội bộ]
+Form POST thẳng sang MISA — repo không có route nào nhận dữ liệu này, tức khách nhập ở
+`sale.satarobo.vn` **không** xuất hiện trong pipeline lead nội bộ
+([Nguồn lead](/crm/nguon-lead/)). Đây là kênh song song do Sale vận hành trên MISA AMIS.
+:::

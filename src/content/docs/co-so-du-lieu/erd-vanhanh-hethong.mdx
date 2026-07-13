@@ -50,7 +50,7 @@ sidebar:
 |---|---|
 | **Notification** | Thông báo broadcast phụ huynh (ALL\_PARENTS / CENTER / CLASS / STUDENT) |
 | **StaffNotification** | Chuông thông báo per-user cho nhân viên (có readAt, dedupeKey) |
-| **ConversationMessage** | Tin nhắn 2 chiều PH ↔ nhân viên gắn theo enrollment (LMS-15); có đánh dấu đọc theo từng phía. Là kênh nhắn tin DUY NHẤT (model `MessageThread`/`Message` của FixLMS đã gỡ khi reconcile). |
+| **ConversationMessage** | Tin nhắn 2 chiều PH ↔ nhân viên gắn theo enrollment (LMS-15); có đánh dấu đọc theo từng phía. Là kênh nhắn tin DUY NHẤT (model `MessageThread`/`Message` của FixLMS đã gỡ khi reconcile). Từ #03: có `centerId` (denormalize từ Enrollment) và đã vào `SCOPED_MODELS` — [scopedDb](/auth/scoped-db/) cách ly theo cơ sở. |
 | **Note** | Ghi chú nội bộ trên Lead (theo author) |
 | **EmailTemplate** | Template email tái sử dụng (trigger + subject + bodyHtml) |
 | **EmailQueue** | Hàng đợi email async (worker/cron gửi + retry ≤ maxAttempts) |
@@ -61,7 +61,7 @@ sidebar:
 
 | Model | Vai trò |
 |---|---|
-| **AuditLog** | Audit log HỢP NHẤT toàn hệ thống (A0-06); immutable; scope theo orgUnitId |
+| **AuditLog** | Audit log HỢP NHẤT toàn hệ thống (A0-06); immutable; scope theo orgUnitId. Từ #05 (09/07/2026) là **nguồn ghi duy nhất** cho user/grant/lead/class/student — 5 bảng audit legacy đã freeze |
 | **SystemSetting** | Tham số vận hành GLOBAL (key = registry key); chỉ SUPER\_ADMIN sửa |
 | **IntegrationConfig** | Bật/tắt + settings tích hợp ngoài (MISA, Zalo…) per provider |
 | **IntegrationLog** | Log mỗi lần gọi API tích hợp (PUSH/PULL; status PENDING/SUCCESS/SKIPPED/FAILED) |
@@ -402,6 +402,7 @@ erDiagram
         datetime createdAt
         datetime readByParentAt "null = chưa đọc"
         datetime readByStaffAt "null = chưa đọc"
+        string centerId "denormalize từ Enrollment — scopedDb (#03)"
     }
 
     EmailTemplate ||--o{ EmailLog : "templateId"
@@ -622,9 +623,23 @@ Mỗi `InventoryItem` chỉ có **một bản ghi tồn kho** cho mỗi cơ sở
 
 `DomainEvent` được ghi **trong cùng transaction** nghiệp vụ (enrollment, payment…). Vercel Cron (`/api/cron/dispatch-events`) đọc hàng PENDING, gọi handler theo `type`, cập nhật `status` → `DONE`. Retry tự động đến `maxAttempts`. `dedupeKey` (unique) chặn producer ghi trùng cùng event.
 
-### AuditLog hợp nhất
+### AuditLog hợp nhất + freeze 5 bảng legacy (#05, 09/07/2026)
 
-`AuditLog` (A0-06) là **bảng duy nhất** cho mọi module (`module` field phân biệt). Immutable: không có Server Action update/delete. Ngoài ra còn các bảng audit module riêng tồn tại song song (`UserAuditLog`, `LeadAuditLog`, `ClassAuditLog`, `StudentAuditLog`, `EnrollmentAuditLog`, `ProductAuditLog`, `InventoryAuditItem`, `RoleAuditLog`, `RbacAuditLog`) — sẽ hợp nhất dần theo lộ trình.
+`AuditLog` (A0-06) là **bảng duy nhất** cho mọi module (`module` field phân biệt). Immutable: không có Server Action update/delete. Viewer hợp nhất `/admin/audit-log` chỉ đọc bảng này, lọc `orgUnitId IN visibleOrgUnitIds` để QL cơ sở chỉ thấy log cơ sở mình.
+
+**Freeze-legacy (#05):** trước 09/07/2026, 5 helper trong `lib/audit/log.ts` ghi vào 5 bảng audit riêng mà **không UI nào đọc** (chỉ cron prune) ⇒ mọi thao tác trên tài khoản / phân quyền / lead / lớp / học viên là **vô hình** với người xem log. Nay 5 helper gọi `writeAudit` (bảng hợp nhất) — chữ ký giữ nguyên nên 58 call-site không phải sửa; mỗi helper nạp `orgUnitId` của thực thể (`resolveOrgUnitId`) để QL cơ sở nhìn thấy log của cơ sở mình. 5 bảng **ngừng ghi vĩnh viễn**, giữ dữ liệu lịch sử:
+
+| Bảng legacy (freeze — đọc-only) | Nội dung cũ |
+|---|---|
+| `UserAuditLog` | Thay đổi tài khoản (create/update/disable/password-reset/role-change) |
+| `PermissionGrantAuditLog` | Cấp/thu hồi grant quyền per-user |
+| `LeadAuditLog` | Thay đổi lead |
+| `ClassAuditLog` | Thay đổi lớp |
+| `StudentAuditLog` | Thay đổi học viên |
+
+Dữ liệu cũ đọc qua tab **"Lịch sử cũ (đọc-only)"** — `/admin/audit-log/legacy` (`lib/audit/legacy-log.ts`): vì 5 bảng này **không có cột `orgUnitId`/`centerId`** nên không lọc theo cơ sở được → tab giới hạn **SUPER_ADMIN / HO-level** (thà không cho QL cơ sở xem còn hơn cho xem nhầm cơ sở khác); PII vẫn mask mặc định; đọc 5 nguồn riêng rồi trộn ở bộ nhớ, không merge trong 1 query.
+
+**Chưa freeze, có lý do:** `PaymentMethodAuditLog` / `VoucherAuditLog` / `ProductAuditLog` (cấu hình toàn hệ thống, không có `orgUnitId` để scope), `RbacAuditLog` (audit RBAC riêng theo Doc 15, có test a0 phụ thuộc), `RoleAuditLog` + `EnrollmentAuditLog` (có UI đọc riêng và ghi inline — ngoài phạm vi "5 bảng" của plan #05).
 
 ### EmailQueue — retry pattern
 

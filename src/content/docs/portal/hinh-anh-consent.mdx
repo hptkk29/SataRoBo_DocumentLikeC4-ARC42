@@ -15,10 +15,12 @@ sidebar:
 |---|---|
 | Trang Portal | `app/(portal)/portal/hinh-anh/page.tsx` |
 | Consent enforcement | `lib/lms/media-consent.ts` |
+| Toggle self-service (#08) | `components/portal/media-consent-toggle.tsx` |
+| Server Action consent (#08) | `app/(portal)/portal/ho-so-con/chi-tiet/actions.ts` → `setMediaConsentAction` |
 | Object key R2 | `lib/lms/media-key.ts` |
 | Signed URL (presigned GET) | `lib/storage/signed-url.ts` |
 | Feature flag | `lib/flags.ts` → `isMediaSignedUrlEnabled()` |
-| Ownership gate | `lib/portal/session.ts` → `requireActiveStudent()` |
+| Ownership gate | `lib/portal/session.ts` → `requireActiveStudent()` · `assertOwnsStudent()` |
 | Schema | `prisma/schema.prisma` — `StudentConsent`, `ClassSessionMedia`, `MediaStudentTag` |
 
 **Nguyên tắc CLAUDE.md (không được thay đổi):**
@@ -73,34 +75,65 @@ File này là **trung tâm kiểm soát quyền riêng tư ảnh**, hiện thự
 - **C6.3** — chỉ tag được học sinh đã `GRANTED` consent.
 - **C6.4** — thu hồi consent → ảnh có tag học sinh đó ẩn **ngay lập tức**.
 
-### 2.1 Cấp và thu hồi consent
+### 2.1 Cấp và thu hồi consent — kèm audit atomic (#08)
+
+Từ 07/07/2026, ba hàm cấp/thu hồi nhận thêm tham số `audit` tuỳ chọn (`ConsentAuditOpts`).
+Truyền `audit` → upsert `StudentConsent` **và** ghi `AuditLog` trong **cùng transaction**
+(thay đổi quyền riêng tư luôn đi kèm dấu vết — DoD #08). Không truyền (test/nội bộ) →
+chỉ upsert như cũ:
 
 ```ts
 // lib/lms/media-consent.ts
 
-/** Phụ huynh cấp đồng ý dùng hình ảnh cho 1 học viên. */
-export async function grantMediaConsent(studentId: string): Promise<void> {
-  await db.studentConsent.upsert({
-    where: { studentId_type: { studentId, type: "CLASS_MEDIA" } },
-    update: { status: "GRANTED", revokedAt: null },
-    create: { studentId, type: "CLASS_MEDIA", status: "GRANTED" },
-  });
-}
+export type ConsentAuditOpts = {
+  actor: AuditActor;
+  /** Nguồn thay đổi (mặc định PORTAL_SELF_SERVICE). */
+  source?: string;
+  /** orgUnitId để scope AuditLog; bỏ trống → tự suy từ Student.centerId. */
+  orgUnitId?: string | null;
+};
 
-/** Phụ huynh thu hồi đồng ý (C6.4). */
-export async function revokeMediaConsent(studentId: string): Promise<void> {
-  await db.studentConsent.upsert({
-    where: { studentId_type: { studentId, type: "CLASS_MEDIA" } },
-    update: { status: "REVOKED", revokedAt: new Date() },
-    create: { studentId, type: "CLASS_MEDIA", status: "REVOKED", revokedAt: new Date() },
-  });
-}
+/** PH cấp đồng ý dùng hình ảnh cho 1 học viên (audit tuỳ chọn). */
+export async function grantMediaConsent(studentId: string, audit?: ConsentAuditOpts): Promise<void>
+
+/** PH thu hồi đồng ý (C6.4) — audit tuỳ chọn. */
+export async function revokeMediaConsent(studentId: string, audit?: ConsentAuditOpts): Promise<void>
+
+/** Bật/tắt consent theo boolean (dùng cho toggle portal). */
+export async function setMediaConsent(studentId: string, grant: boolean, audit?: ConsentAuditOpts): Promise<void>
 ```
 
-`revokedAt` ghi timestamp thu hồi (audit). Sau `revokeMediaConsent`, `hasMediaConsent`
-trả `false` ngay — trang gallery trả danh sách rỗng mà không cần cron hay cache invalidation.
+Cả ba đi qua `applyConsent` nội bộ: upsert `StudentConsent` (`revokedAt` set khi `REVOKED`,
+xoá khi `GRANTED`) rồi `writeAudit` với `entityType: "StudentConsent"`, action
+`CONSENT_GRANTED` / `CONSENT_REVOKED`, `newValues` ghi `source`. Nhánh convert lead
+(`convert-lead-v2.ts`) tự ghi audit riêng nên **không** gọi các hàm này.
 
-### 2.2 Kiểm tra consent trước khi hiển thị
+Sau `revokeMediaConsent`, `hasMediaConsent` trả `false` ngay — trang gallery trả danh
+sách rỗng mà không cần cron hay cache invalidation.
+
+### 2.2 Self-service #08 — phụ huynh tự bật/thu hồi trên portal
+
+Trước 07/07, đổi consent phải qua admin. Nay PH tự quản **từng con** ngay trên trang
+**Hồ sơ con chi tiết** (`/portal/ho-so-con/chi-tiet`) qua component
+`components/portal/media-consent-toggle.tsx`:
+
+- **Bật = 1 chạm**; **thu hồi = 2 chạm xác nhận** (hành động phá huỷ — ảnh ẩn ngay).
+- `studentId` gửi qua **body Server Action**, không lộ trên URL (PHƯƠNG ÁN A).
+
+Server Action `setMediaConsentAction` (`app/(portal)/portal/ho-so-con/chi-tiet/actions.ts`) gác 3 lớp:
+
+1. `auth()` + `session.user.role === "PARENT"`.
+2. Validate Zod (`studentId`, `grant: boolean`).
+3. `assertOwnsStudent(studentId)` — chống IDOR, chỉ đổi được consent con **của mình**.
+
+Rồi gọi `setMediaConsent(studentId, grant, { actor, source: "PORTAL_SELF_SERVICE" })` và
+`revalidatePath` 3 trang (`/portal/ho-so-con/chi-tiet`, `/portal/ho-so-con`, `/portal/hinh-anh`).
+
+**Empty-state gallery dẫn tới cài đặt:** khi con chưa `GRANTED`, trang Hình ảnh (cả bản
+hiện tại lẫn bản V2) không còn chỉ báo "Chưa có hình ảnh" — hiển thị giải thích + nút
+"Bật đồng ý trong Hồ sơ con" link tới `/portal/ho-so-con/chi-tiet`.
+
+### 2.3 Kiểm tra consent trước khi hiển thị
 
 ```ts
 export async function hasMediaConsent(studentId: string): Promise<boolean> {
@@ -114,7 +147,7 @@ export async function hasMediaConsent(studentId: string): Promise<boolean> {
 
 Hàm trả `false` cả khi **không có bản ghi** lẫn khi status = `REVOKED` — default-deny.
 
-### 2.3 Chặn gắn thẻ học sinh chưa consent (C6.3)
+### 2.4 Chặn gắn thẻ học sinh chưa consent (C6.3)
 
 ```ts
 export async function tagStudentToMedia(mediaId: string, studentId: string): Promise<void> {
@@ -130,7 +163,7 @@ export async function tagStudentToMedia(mediaId: string, studentId: string): Pro
 
 `ConsentError` có `code: string` để caller phân biệt lỗi consent với lỗi DB.
 
-### 2.4 Liệt kê học sinh chưa consent trong lớp (cảnh báo GV — R7-09)
+### 2.5 Liệt kê học sinh chưa consent trong lớp (cảnh báo GV — R7-09)
 
 ```ts
 export async function getNonConsentStudents(
@@ -144,7 +177,7 @@ export async function getNonConsentStudents(
 Hàm trả danh sách học sinh **chưa consent** trong lớp (không trả `studentId` ra URL).
 Admin/GV dùng để quyết định che mặt trước khi upload.
 
-### 2.5 Kiểm tra media cụ thể có hiển thị cho học sinh không
+### 2.6 Kiểm tra media cụ thể có hiển thị cho học sinh không
 
 ```ts
 export async function isMediaVisibleForStudent(
@@ -174,10 +207,10 @@ flowchart TD
     B --> C{assertOwnsStudent\nownerId == parentUserId?}
     C -- Không --> D[redirect /login]
     C -- Có --> E[hasMediaConsent studentId]
-    E -- REVOKED\nhoặc không có bản ghi --> F[rawMedia = rỗng\nhiển thị 'Chưa có hình ảnh']
+    E -- REVOKED\nhoặc không có bản ghi --> F2[Empty-state giải thích\n+ nút 'Bật đồng ý trong Hồ sơ con'\n→ /portal/ho-so-con/chi-tiet]
     E -- GRANTED --> G[Lấy classIds\nqua Enrollment CONFIRMED/STUDYING/ACTIVE]
     G --> H{classIds rỗng?}
-    H -- Có --> F
+    H -- Có --> F[Hiển thị 'Chưa có hình ảnh']
     H -- Không --> I[db.classSessionMedia.findMany\nstatus = APPROVED\nOR tags.some studentId\nOR isClassWide = true\ntake 200, orderBy takenAt desc]
     I --> J[Sort: ảnh có tag con lên trước]
     J --> K[resolveMediaUrl mỗi fileUrl\nflag MEDIA_SIGNED_URL?]
@@ -348,7 +381,8 @@ export async function requireActiveStudent(): Promise<{ ctx: PortalContext; stud
 bằng cách thay `studentId` trên query string).
 
 Hàm `assertOwnsStudent(studentId)` kiểm tra `student.parentUserId == session.user.id` — được
-dùng trong các Server Action khi cần thao tác write (cập nhật consent).
+dùng trong các Server Action khi cần thao tác write, điển hình là `setMediaConsentAction`
+(mục 2.2): PH không thể bật/tắt consent cho con nhà khác dù gửi `studentId` tuỳ ý qua body.
 
 ---
 
@@ -359,6 +393,9 @@ sequenceDiagram
     actor GV as Giáo viên
     actor CM as Center Manager
     actor PH as Phụ huynh
+
+    PH->>Portal: Bật đồng ý (setMediaConsentAction — self-service #08)
+    Portal-->>DB: StudentConsent GRANTED + AuditLog (cùng tx)
 
     GV->>Admin: Upload ảnh buổi học
     Note over GV,Admin: buildMediaObjectKey → key không có tên HS
@@ -386,10 +423,11 @@ sequenceDiagram
 
 ## 9. Các trường hợp đặc biệt
 
-**Thu hồi consent giữa chừng (C6.4):** Phụ huynh gọi `revokeMediaConsent` → `status = REVOKED`
-+ `revokedAt` ghi timestamp. Lần sau mở gallery: `hasMediaConsent` trả `false` → `rawMedia = []`
-→ hiển thị "Chưa có hình ảnh". Không cần xóa `MediaStudentTag` — tag vẫn tồn tại trong DB
-nhưng filter ở tầng query.
+**Thu hồi consent giữa chừng (C6.4):** Phụ huynh bấm "Thu hồi đồng ý" (2 chạm xác nhận,
+mục 2.2) → `setMediaConsent(..., false, { actor, source: "PORTAL_SELF_SERVICE" })` →
+`status = REVOKED` + `revokedAt` + AuditLog `CONSENT_REVOKED` cùng transaction. Lần sau mở
+gallery: `hasMediaConsent` trả `false` → empty-state kèm nút bật lại. Không cần xóa
+`MediaStudentTag` — tag vẫn tồn tại trong DB nhưng filter ở tầng query.
 
 **Ảnh `isClassWide` vẫn cần consent của con:** Ngay cả ảnh "chung cả lớp", nếu phụ huynh chưa
 `GRANTED` consent (hoặc đã `REVOKED`), `consentGranted = false` → `rawMedia = []` — không hiện

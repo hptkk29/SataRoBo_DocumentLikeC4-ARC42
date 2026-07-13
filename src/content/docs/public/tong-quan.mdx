@@ -11,9 +11,9 @@ sidebar:
 
 | Route | File | Mô tả | Nguồn dữ liệu | `revalidate` |
 |---|---|---|---|---|
-| `/` | `app/(public)/page.tsx` | Trang chủ — Hero, 2 khóa học, testimonial | `db.course` + `getTestimonials("home")` | 60 s |
-| `/khoa-hoc` | `app/(public)/khoa-hoc/page.tsx` | Danh sách 2 khóa + bảng so sánh + cam kết | `db.course` | 60 s |
-| `/khoa-hoc/[slug]` | `app/(public)/khoa-hoc/[slug]/page.tsx` | Chi tiết khóa học (giá, lộ trình, CTA tư vấn) | `getCourseBundle(slug)` + `getCoursePackageFromDb(slug)` — ưu tiên DB, fallback hardcode | 60 s |
+| `/` | `app/(public)/page.tsx` | Trang chủ — Hero, USP **"5 Cam kết"**, 2 khóa học, testimonial | `db.course` + `getTestimonials("home")` | 60 s |
+| `/khoa-hoc` | `app/(public)/khoa-hoc/page.tsx` | Danh sách 2 khóa + bảng so sánh + cam kết — card giá render cố định **"Liên hệ"** | `db.course` | 60 s |
+| `/khoa-hoc/[slug]` | `app/(public)/khoa-hoc/[slug]/page.tsx` | Chi tiết khóa học (lộ trình, CTA tư vấn) — khối giá hiển thị **"Liên hệ"** | `getCourseBundle(slug)` + `getCoursePackageFromDb(slug)` — ưu tiên DB, fallback hardcode | 60 s |
 | `/vinh-danh` | `app/(public)/vinh-danh/page.tsx` | Trang vinh danh nhân sự (index) | `db.honor` | 300 s |
 | `/vinh-danh/tat-ca` | `app/(public)/vinh-danh/tat-ca/page.tsx` | Lưới toàn bộ honor records | `db.honor` | 300 s |
 | `/vinh-danh/[slug]` | `app/(public)/vinh-danh/[slug]/page.tsx` | Trang cá nhân **hoặc** category (dual-branch) | `db.honor.findUnique` + `CATEGORY_SLUG_MAP` | 300 s |
@@ -99,8 +99,19 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
 
 **Đặc biệt `/khoa-hoc/[slug]`**: ưu tiên DB content (`getCoursePackageFromDb`) cho giá và nội dung; fallback sang hardcode `courses-details.ts` nếu DB không có. Slug `laptrinhrobot` và `luyenthirobosim` là reserved — route này redirect `notFound()` cho 2 slug đó (chúng có route riêng ở `(legacy)/`).
 
-:::note[2 landing khóa học đã ẩn học phí]
-2 trang đích khóa học ở route group `(legacy)/` (`/khoa-hoc/laptrinhrobot`, `/khoa-hoc/luyenthirobosim`) nay **không hiển thị con số học phí** — thay bằng CTA **"Liên hệ"**; riêng gói combo luyện thi đổi mốc thành **"Giá ưu đãi"** + nhấn **"Tiết kiệm vượt trội"** thay vì số tiền cụ thể. Mục tiêu: đẩy hội thoại tư vấn thay vì để khách so giá trên trang.
+:::note[Toàn bộ public site đã ẩn học phí — hiển thị "Liên hệ"]
+Theo file rà soát `docs/ra-soat-gia-public-site.md` (đã duyệt, commit `5da5d5a`), **mọi con số học phí trên public site đều đã gỡ**:
+
+- Khối giá ở **9 trang chi tiết** `/khoa-hoc/[slug]` (sata1–8, combo) → **"Liên hệ"**; card danh sách `/khoa-hoc` render cố định "Liên hệ".
+- FAQ học phí trang chủ, meta description, highlights/sứ mệnh (`courses-details`), ưu điểm Combo (`exam-roadmap`), ưu đãi giới thiệu (`promotions`) → bỏ số tiền; ví dụ chính sách hoàn trả diễn đạt theo %.
+- 2 landing `(legacy)/` (`/khoa-hoc/laptrinhrobot`, `/khoa-hoc/luyenthirobosim`) cũng thay số bằng CTA **"Liên hệ"**; gói combo đổi mốc thành **"Giá ưu đãi"** + "Tiết kiệm vượt trội".
+- Field giá **giữ nguyên trong DB/logic đơn hàng** (chỉ ẩn hiển thị); cam kết hoàn 100% học phí Sata8 giữ, chỉ bỏ số tiền.
+
+Mục tiêu: đẩy hội thoại tư vấn thay vì để khách so giá trên trang.
+:::
+
+:::tip[USP trang chủ — "5 Cam kết của Sata Robo với Phụ huynh" (F-UI-2.5)]
+Section USP **"6 lý do"** cũ trên trang chủ đã thay bằng **"5 Cam kết của Sata Robo với Phụ huynh"** (`components/sections/usp-grid.tsx`, mount trong `components/home/home-page.tsx`): ① Hoàn tiền 100% nếu không đạt cam kết (buổi đầu 90 phút + vé vàng chung kết khu vực Miền Trung gói Sata8) · ② Lớp nhỏ ≤12 học viên · ③ Học đúng và thi đúng (Robosim) · ④ Thuyết trình cuối mỗi học phần · ⑤ Hỗ trợ lệ phí thi Quốc gia 3 triệu. Layout 3–2 căn giữa trên desktop (grid 6 cột), highlight cụm từ khoá bằng cam brand.
 :::
 
 ## 4. Animation budget — Magic UI + Motion (CLIENT only)
@@ -140,7 +151,7 @@ Theo `.claude/rules/client-site.md` và `.claude/rules/ui-libraries.md`:
 - Client Component (`'use client'`), sticky, scroll-aware (shadow khi `scrollY > 8`).
 - Nav links cứng: Trang chủ · Về chúng tôi · Khoá học · Học cụ · Tin tức · Tuyển dụng · Liên hệ (Vinh danh tạm ẩn).
 - Mobile: `<MobileNavDrawer />` (drawer F-UI-4 thay Sheet).
-- Desktop: hiển thị hotline cả 2 cơ sở từ `SATA_ROBO_CONTACT_CENTERS` + nút "Đăng ký tư vấn" → `/lien-he?free-trial=true`.
+- Desktop: hiển thị hotline cả 2 cơ sở từ `SATA_ROBO_CONTACT_CENTERS` + nút "Đăng ký tư vấn" → `/lien-he?free-trial=true` + nút **"Đăng nhập"** (tím violet-500, icon `LogIn`) → `/login` — thêm cùng đợt redesign login "Waves" 06/07/2026.
 - Hydration-safe: `isActive` trả `false` đến khi `mounted=true` để tránh mismatch SSR/client.
 
 ### 5.2 FloatingCta (`components/public/floating-cta.tsx`)

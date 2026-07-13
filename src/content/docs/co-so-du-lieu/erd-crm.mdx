@@ -23,7 +23,7 @@ Cross-link: [Tổng quan CRM](/crm/tong-quan/) · Tất cả tên field và quan
 | **LeadTransfer** | Log bàn giao lead giữa sale hoặc giữa cơ sở. |
 | **LeadAssignmentConfig** | Cấu hình chế độ phân công lead cho từng cơ sở (ROUND_ROBIN / CLOSE_RATE / MANUAL). |
 | **LeadAssignmentHistory** | Lịch sử thay đổi người phụ trách lead (bàn giao khi sale nghỉ). |
-| **LeadAuditLog** | Audit trail mọi thay đổi trên lead. |
+| **LeadAuditLog** | Audit trail lead (legacy). **Freeze #05 (09/07/2026)**: ngừng ghi — log mới vào `AuditLog` hợp nhất; bảng cũ đọc-only qua tab "Lịch sử cũ". |
 | **MessengerConversation** | Hội thoại Facebook Messenger từ Page HO/CS, gắn lead khi qualified. |
 | **MessengerMessage** | Từng tin nhắn trong hội thoại (IN/OUT), có externalEventId chống trùng. |
 | **FacebookPageMapping** | Ánh xạ Page HO/CS → cơ sở để scopedDb cách ly. |
@@ -37,6 +37,7 @@ Cross-link: [Tổng quan CRM](/crm/tong-quan/) · Tất cả tên field và quan
 | **TrialClassSession** | Từng buổi của lớp trải nghiệm (sinh tự động khi tạo lớp). |
 | **TrialEnrollment** | Ghi danh 1 LeadChild vào 1 TrialClassV2. |
 | **TrialAttendance** | Điểm danh + nhận xét per buổi per LeadChild. |
+| **TrialRubricEval** | Phiếu đánh giá buổi trải nghiệm theo **rubric thang 8.0** — 1 phiếu/TrialEnrollment (`@unique`); GV site chấm, xuất PDF. |
 | **CommissionStatement** | Kỳ hoa hồng (DRAFT → APPROVED → REOPENED), tổng hợp CommissionLine. |
 | **CommissionLine** | Dòng hoa hồng cụ thể: tier, amount, clawback, leadId. |
 | **CommissionRateConfig** | Tỉ lệ hoa hồng theo tier × kỳ thời gian (thay hằng số, Σ ≤ 8%). |
@@ -274,6 +275,20 @@ erDiagram
         String note
     }
 
+    TrialRubricEval {
+        String id PK
+        String trialEnrollmentId UK "ref phẳng, 1 phiếu/ghi danh"
+        String trialClassSessionId "buổi được đánh giá (ref phẳng)"
+        Json scores "criterionId → points (thang 8.0)"
+        Float totalScore
+        String rank "Tốt/Khá/Trung bình/Cần cố gắng"
+        String generalComment "nhận xét chung"
+        String orientation "định hướng của SataRobo"
+        String evaluatedById "GV (User.id)"
+        String evaluatedByName "snapshot"
+        DateTime createdAt
+    }
+
     LeadChild {
         String id PK
         String leadId FK
@@ -298,6 +313,8 @@ erDiagram
     TrialClassV2 ||--o{ TrialEnrollment : "có N ghi danh"
     TrialClassSession ||--o{ TrialAttendance : "điểm danh"
     TrialEnrollment ||--o{ TrialAttendance : "điểm danh theo ghi danh"
+    TrialEnrollment ||--o| TrialRubricEval : "1 phiếu rubric 8.0 (ref phẳng)"
+    TrialClassSession ||--o{ TrialRubricEval : "buổi được đánh giá (ref phẳng)"
     LeadChild ||--o{ TrialEnrollment : "ghi danh học thử"
     LeadChild ||--o{ LeadTrialHistory : "lịch sử học thử"
     TrialClassV2 ||--o{ LeadTrialHistory : "lịch sử lớp"
@@ -584,6 +601,7 @@ Lead (1) ──→ LeadChild (N)
 - **Lead.childName / childAge** (field cũ) giữ đọc-only 2-phase — code mới đọc qua `LeadChild`.
 - 1 LeadChild có thể ghi danh nhiều TrialClassV2, nhưng chỉ 1 enrollment ACTIVE tại 1 thời điểm (partial-unique trong migration).
 - **TrialClass** (v1) gắn trực tiếp vào Lead, giữ đọc-only; **TrialClassV2** gắn qua LeadChild.
+- **TrialRubricEval** (site GV): 1 phiếu/`TrialEnrollment` (`trialEnrollmentId @unique`), ref **phẳng** tới TrialEnrollment + buổi (không FK — blast radius nhỏ). `scores` là JSON `criterionId → points` theo 6 tiêu chí (focus/interact/keyboard/experience/absorb/logic); cấu trúc rubric **cố định trong `lib/trial/rubric.ts`**, không drive bằng DB. GV lưu xong xuất PDF ngay.
 
 ### Commission flow
 

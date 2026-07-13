@@ -21,6 +21,7 @@ sidebar:
 | Bắt đầu / lưu / nộp bài thi | `app/(portal)/portal/bai-thi/actions.ts` | `startAttempt()` · `saveAnswer()` · `submitAttempt()` |
 | Kết quả | `app/(portal)/portal/ket-qua/page.tsx` | `getStudentExamResults()` · `getStudentAssignmentResults()` |
 | Data helpers dùng chung | `lib/portal/learning.ts` | tất cả helper `getStudent*` |
+| Presign link tài liệu (L8.3) | dùng trong `bai-giang` + `bai-tap/[assignmentId]` | `lib/storage/signed-url.ts` → `resolveMediaUrl()` |
 | Quản lý session portal | `lib/portal/session.ts` | `requireActiveStudent()` · `assertOwnsStudent()` |
 
 ---
@@ -56,6 +57,20 @@ Mỗi bài giảng hiển thị:
 - Tiêu đề + ngày dạy (`taughtAt`)
 - Mô tả, nội dung văn bản (`content`), mục tiêu (`objectives[]`), dụng cụ/vật liệu (`materials[]`)
 - Danh sách tài liệu đính kèm (`documents[]`) — nút tải về trỏ `fileUrl` (Cloudflare R2)
+
+**Presign link tài liệu (L8.3, 04/07/2026):** trước khi render, page map từng `documents[].fileUrl` qua `resolveMediaUrl()` (`lib/storage/signed-url.ts` — tái dùng hạ tầng R7-09 của trang Hình ảnh). Flag `MEDIA_SIGNED_URL` **ON** → link thành **presigned GET** R2 TTL ngắn (600s mặc định), chia sẻ ra ngoài hết hạn là `403`; **OFF** (mặc định) → giữ `fileUrl` trần như cũ.
+
+```ts
+// app/(portal)/portal/bai-giang/page.tsx — L8.3
+const lessons = await Promise.all(
+  rawLessons.map(async (l) => ({
+    ...l,
+    documents: await Promise.all(
+      l.documents.map(async (d) => ({ ...d, fileUrl: await resolveMediaUrl(d.fileUrl) })),
+    ),
+  })),
+);
+```
 
 ### Quyền truy cập
 
@@ -94,6 +109,8 @@ Chuyển chế độ qua `setPortalViewAction(view)` — Server Action ghi cooki
 | `GRADED` | Đã chấm | Giáo viên đã cho điểm |
 
 **Enum loại bài `AssignmentKind`:** `CLASSWORK` (bài trên lớp) · `HOMEWORK` (bài về nhà) — nhãn hiển thị thuần, không drive logic.
+
+**Presign link trên trang chi tiết (L8.3):** `bai-tap/[assignmentId]/page.tsx` cũng đưa qua `resolveMediaUrl()` cả **tài liệu đính kèm** của bài tập (`a.documents[].fileUrl`) lẫn **file bài đã nộp** (`sub.fileUrl` → `initialFileUrl` truyền vào `SubmitForm` — GV/PH xem lại). Cùng flag `MEDIA_SIGNED_URL`: ON → presigned GET TTL ngắn, OFF → hành vi cũ.
 
 #### Luồng nộp bài tập
 
@@ -396,6 +413,7 @@ Lấy `AssignmentSubmission` có status `SUBMITTED / LATE / GRADED`. Hiển th�
 4. **Không lộ đáp án**: `getStudentHomeworkDetail` và `ExamTakingPage` select `Choice` **không có `isCorrect`**.
 5. **Portal view gate**: `getStudentHomeworkDetail` trả `null` nếu `portal_view !== "student"` — phụ huynh không thể xem nội dung đề bằng cách gọi thẳng URL.
 6. **Deadline server-authoritative**: `saveAnswer` và `submitAttempt` tính deadline độc lập phía server — client không thể gia hạn.
+7. **Presign link file (L8.3)**: tài liệu bài giảng, tài liệu bài tập và file bài nộp đi qua `resolveMediaUrl()` — flag `MEDIA_SIGNED_URL` ON → presigned GET R2 TTL ngắn (link hết hạn tự vô hiệu, chống hotlink); OFF → `fileUrl` trần; lỗi ký → fail-safe trả URL gốc, không vỡ trang.
 
 ---
 

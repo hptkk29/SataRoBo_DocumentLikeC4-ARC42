@@ -5,7 +5,7 @@ sidebar:
   order: 6
 ---
 
-> Subsystem SCORM triển khai theo R7-11 (ingest) + R7-12 (player/runtime), mở rộng ở **FixLMS**: mỗi buổi có 1 **giáo án/học liệu** dạng **gói SCORM** hoặc **1 file PDF (slide)**, chung 1 khung trình chiếu. Mọi mô tả lấy từ `lib/scorm/`, `lib/events/handlers/scorm-ingest.ts`, `app/api/scorm/`, `app/(admin)/admin/scorm/play/[id]/page.tsx`, và `components/admin/{scorm-player,pdf-slide-player,slide-stage,scorm-api}.tsx`.
+> Subsystem SCORM triển khai theo R7-11 (ingest) + R7-12 (player/runtime), mở rộng ở **FixLMS**: mỗi buổi có 1 **giáo án/học liệu** dạng **gói SCORM** hoặc **1 file PDF (slide)**, chung 1 khung trình chiếu. Mọi mô tả lấy từ `lib/scorm/`, `lib/events/handlers/scorm-ingest.ts`, `app/api/scorm/`, `app/(admin)/admin/scorm/play/[id]/page.tsx`, viewer mirror trên site GV `app/(teacher)/teacher/scorm/play/[id]/page.tsx`, và `components/admin/{scorm-player,pdf-slide-player,slide-stage,scorm-api}.tsx`.
 
 :::caution[Bản chất: SCORM = theo dõi GV giảng, KHÔNG nối học bạ HV]
 `ScormAttempt` ghi nhận **GV/staff hoàn thành GIẢNG** một gói học liệu (delivery tracking). `learner = session.user.id` của **giáo viên**, KHÔNG phải `studentId`. Học viên **không** xem SCORM. Hệ thống **KHÔNG** ghi điểm/tiến độ HV từ SCORM và **KHÔNG** nối vào học bạ. `scoreRaw` chỉ là self-check của GV.
@@ -24,6 +24,8 @@ sidebar:
 | API runtime ghi tiến độ giảng của GV | `app/api/scorm/runtime/route.ts` |
 | API asset resolver (PROXY byte từ R2) | `app/api/scorm/asset/[...path]/route.ts` |
 | Trang mở player (Server Component) | `app/(admin)/admin/scorm/play/[id]/page.tsx` |
+| Trang mở player trên **site GV** (mirror admin) | `app/(teacher)/teacher/scorm/play/[id]/page.tsx` |
+| Thư viện tài liệu site GV (điểm vào viewer) | `app/(teacher)/teacher/tai-lieu/page.tsx` |
 | Player SCORM (iframe + runtime API) | `components/admin/scorm-player.tsx` |
 | Player PDF slide (pdf.js) | `components/admin/pdf-slide-player.tsx` |
 | Khung trình chiếu chung (watermark/blur/full) | `components/admin/slide-stage.tsx` |
@@ -57,7 +59,7 @@ flowchart TD
     H --> I["status: TESTING\nĐào tạo xem thử"]
     I --> KP
     KP --> K["status: PUBLISHED\nisActiveForLesson=true (safe-swap)"]
-    K --> L["GV mở\n/admin/scorm/play/[id]?sessionId=..."]
+    K --> L["GV mở player\n/admin/scorm/play/[id]?sessionId=...\nhoặc site GV /teacher/scorm/play/[id]"]
     L --> M["Server: canOpenScorm()\nsignScormTicket TTL 10p\nghi ScormAccessLog"]
     M --> N["SlideStage (client)\niframe/canvas src=/api/scorm/asset/...?t=ticket"]
     N -->|SCORM| O["window.API (1.2)\nwindow.API_1484_11 (2004 stub)"]
@@ -435,13 +437,22 @@ Cả SCORM (iframe) và PDF (canvas pdf.js) render **trong chung `SlideStage`** 
 | Cơ chế | Mô tả |
 |---|---|
 | **Blur overlay** | Ẩn nội dung khi **rời thật** (đổi tab / thu nhỏ / sang app khác); bỏ qua khi focus vào iframe hoặc lúc bật/tắt toàn màn hình (guard 700ms) |
-| **Watermark lặp kín** | Phủ `mã NV · tên · giờ` chéo (18 nhãn) khắp nội dung; đổi mỗi giây — gỡ hết lớp watermark = phá luôn nội dung |
+| **Watermark (câu 56 — #14)** | 1 chữ **"SataRobo"** cỡ LỚN, rất mờ (`opacity 0.07`) giữa khung — vẫn đọc slide bình thường; + nhãn `mã NV · tên · HH:mm:ss` nhỏ ở góc phải dưới (`opacity 0.35`) để truy vết người trình chiếu. `pointer-events: none` — không chặn thao tác; đồng hồ re-render mỗi giây → React tự dựng lại lớp watermark nếu bị can thiệp DOM |
 | **Chặn phím** | Chặn chuột phải + `Ctrl/Cmd+P/S`; `PrintScreen` → ghi đè clipboard + blur 800ms |
-| **iframe sandbox** | `allow-scripts allow-same-origin allow-forms allow-popups` — **không** `allow-downloads` |
+| **iframe sandbox** | `allow-scripts allow-same-origin allow-forms allow-popups` — **không** `allow-downloads` (chặn tải giữ nguyên) |
 | **referrerPolicy** | `no-referrer` — không leak URL |
 | **Toàn màn hình** | Nút full/thoát full ngay trên thanh tiêu đề |
 
-> Web **không thể** chặn chụp màn hình cấp OS (`Win+Shift+S`) — watermark truy vết là biện pháp răn đe chính.
+> **Watermark chỉnh theo câu 56 (Toại — tối giản để không phá trải nghiệm bé):** bản trước phủ lặp kín 18 nhãn chéo khắp slide; bản hiện tại rút về 1 chữ brand mờ + 1 nhãn ID góc như trên. Web **không thể** chặn chụp màn hình cấp OS (`Win+Shift+S`) — watermark truy vết là biện pháp răn đe chính; cơ chế **chặn tải** (proxy asset + không `allow-downloads` + không nút tải) giữ nguyên.
+
+### 9.1 Viewer trên site GV — `/teacher/scorm/play/[id]` (#06 L6)
+
+Site giáo viên có route viewer **mirror** trang admin (`app/(teacher)/teacher/scorm/play/[id]/page.tsx`), **GIỮ NGUYÊN** toàn bộ gate: `canOpenScorm` (GV phân công ∪ `training:manage`), ghi `ScormAccessLog`, vé HMAC TTL 10 phút, watermark/blur câu 56. Tái dùng nguyên `components/admin/{scorm-player,pdf-slide-player,scorm-api}` — `/api/scorm/*` pass-through trên host giáo viên nên runtime/asset chạy y hệt admin. Khác biệt duy nhất:
+
+- Fail-gate → `redirect("/teacher")` (home site GV) thay vì `notFound()` của khu admin.
+- Watermark chỉ chứa danh tính **GV đang đăng nhập** (mã NV + tên) — KHÔNG có dữ liệu HV/PH trong payload client (câu 46).
+
+Điểm vào: trang **Thư viện tài liệu** site GV (`/teacher/tai-lieu`) — bảng theo khoá GV đang dạy (suy từ `assignedClassIds` → `courseId`) → bài giảng khung chương trình: tài liệu `Document` (mở tab mới) + nút mở SCORM qua viewer trên. Xem [Site Giáo viên — tổng quan](/teacher/tong-quan/).
 
 ---
 

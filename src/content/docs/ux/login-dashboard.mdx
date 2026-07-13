@@ -1,21 +1,28 @@
 ---
 title: "UI/UX — Đăng nhập & Dashboard (Admin)"
-description: Luồng tương tác thực tế của người dùng từ trang /login đến dashboard theo vai trò — form, banner, shell sidebar/topbar, và 6 loại dashboard đọc từ code component thật.
+description: Luồng tương tác thực tế của người dùng từ trang /login (giao diện "Waves") đến dashboard theo vai trò — form, banner, shell sidebar/topbar, panel Quản lý 5 KPI và 6 loại dashboard đọc từ code component thật.
 sidebar:
   order: 2
 ---
 
 > Tài liệu này mô tả **giao diện và luồng tương tác** người dùng nhìn thấy. Mọi chi tiết đọc thẳng từ `app/(auth)/login/`, `app/(admin)/admin/dashboard/`, `components/admin/sidebar.tsx`, và `components/admin/topbar.tsx`.
 
-## 1. Trang đăng nhập (`/login`)
+## 1. Trang đăng nhập (`/login`) — giao diện "Waves"
 
-### Bố cục trang
+### Bố cục trang (redesign 06/07/2026)
 
-Trang được render bởi `app/(auth)/login/page.tsx`. Nền xám nhạt (`bg-gray-50`), trung tâm màn hình. Card trắng (`rounded-2xl border border-gray-200 shadow-sm`) chứa:
+Trang được render bởi `app/(auth)/login/page.tsx` bên trong layout `app/(auth)/layout.tsx` — cổng đăng nhập **"Waves"** (port từ AuthenUI, style ở `app/(auth)/auth.css`):
 
-1. Logo `/brand/logo-satarobo.jpg` (200×60 px), click về `/`.
-2. Dòng phụ: **"Đăng nhập vào hệ thống quản trị"**.
-3. Form `<LoginForm>` — Client Component (RHF + Zod + next-auth `signIn`).
+- **Nền sóng động**: layout dựng 4 lớp `<path>` SVG sóng gradient (`wave-1…4`) + 3 blob tròn mờ (`bg-blobs`) phủ đáy màn hình.
+- **Toggle sáng/tối tự quản**: nút `Sun`/`Moon` góc màn — class `.dark` đặt trên `.auth-root`, lưu `localStorage` key `auth-theme`; **không** cần ThemeProvider toàn cục, không đụng phần còn lại của app.
+- **Card form `.my-form`** (floating card) chứa:
+  1. Nút back (`ArrowLeft`) — login về `/`, kich-hoat về `/login`.
+  2. **Logo thương hiệu** `/brand/logo-satarobo.png` (nền trong suốt, render h-16), căn giữa.
+  3. Heading **"Chào mừng trở lại"** + dòng phụ **"Đăng nhập vào hệ thống Sata Robo."**
+  4. Form `<LoginForm>` — Client Component (`useState` + Zod `loginSchema.safeParse` + next-auth `signIn`; **không dùng RHF**).
+- Input kiểu **floating label** (`.input__wrapper`): icon `AtSign`/`Lock` trái, label nổi lên khi nhập; ô mật khẩu có nút hiện/ẩn ký tự (`Eye`/`EyeOff`, aria-label "Hiện ký tự"/"Ẩn ký tự").
+- **Đã bỏ đăng ký** — chỉ còn link "Kích hoạt tài khoản" cho phụ huynh mới. Luồng Auth.js `signIn` giữ nguyên.
+- Đường vào từ public site: header `satarobo.vn` có nút **"Đăng nhập"** (tím violet-500) ngay sau "Đăng ký tư vấn" → `/login`.
 
 ### Luồng đăng nhập
 
@@ -34,21 +41,23 @@ flowchart TD
 
 ### Inputs & validation (Zod schema: `lib/validators/auth.ts`)
 
-| Field | Type | Placeholder | Thông báo lỗi Zod |
-|---|---|---|---|
-| Email | `email` | `phuc@satarobo.vn` | "Email không hợp lệ" |
-| Mật khẩu | `password` | `••••••••` | "Mật khẩu tối thiểu 8 ký tự" |
+Input floating-label không dùng placeholder chữ (`placeholder=" "` — label nổi thay thế):
 
-Nút submit: **"Đăng nhập"** — nền cam `#F97316`, hover `#ea6c0a`, full-width. Khi đang gửi: icon `Loader2` quay + disabled.
+| Field | Type | Label | Thông báo lỗi Zod |
+|---|---|---|---|
+| Email | `email` | "Email" (icon `AtSign`) | "Email không hợp lệ" |
+| Mật khẩu | `password` (toggle hiện/ẩn) | "Mật khẩu" (icon `Lock`) | "Mật khẩu tối thiểu 8 ký tự" |
+
+Nút submit: **"Đăng nhập"** (`.my-form__button`, tông cam brand) — full-width; khi đang gửi: icon `Loader2` quay + disabled. Lỗi Zod/đăng nhập sai hiển thị inline (`.password-error`) kèm `toast.error`.
 
 ### Tham số URL `?reason=`
 
-`<LoginForm>` đọc `searchParams.get("reason")` để hiển thị banner trước form:
+`<LoginForm>` đọc `searchParams.get("reason")` để hiển thị banner `.auth-alert` trong card, phía trên các ô input:
 
-| `reason` | Banner | Màu | Icon | Tiêu đề | Nội dung |
-|---|---|---|---|---|---|
-| `session-invalidated` | Amber | `border-amber-200 bg-amber-50 text-amber-800` | `AlertTriangle` | "Phiên đăng nhập đã hết hạn" | "Tài khoản của bạn vừa được cập nhật bởi admin (vai trò, mật khẩu, hoặc quyền). Vui lòng đăng nhập lại." |
-| `session-disabled` | Đỏ | `border-red-200 bg-red-50 text-red-800` | `Ban` | "Tài khoản đã bị vô hiệu hoá" | "Liên hệ admin nếu cần hỗ trợ." |
+| `reason` | Banner | Icon | Nội dung |
+|---|---|---|---|
+| `session-invalidated` | `.auth-alert--warn` (amber) | `AlertTriangle` | "**Phiên đăng nhập đã hết hạn.** Tài khoản vừa được cập nhật (vai trò, mật khẩu hoặc quyền). Vui lòng đăng nhập lại." |
+| `session-disabled` | `.auth-alert--danger` (đỏ) | `Ban` | "**Tài khoản đã bị vô hiệu hoá.** Liên hệ admin nếu cần hỗ trợ." |
 
 Banner `session-invalidated` kích hoạt khi layout admin phát hiện `tokenVersion` không khớp hoặc user bị xoá mềm (xem [Xác thực phiên](/auth/xac-thuc-phien/)).
 
@@ -66,7 +75,7 @@ Dưới nút submit:
 
 ## 2. Luồng kích hoạt tài khoản phụ huynh (`/kich-hoat`)
 
-Component: `app/(auth)/kich-hoat/activate-form.tsx` — 3 bước (state machine `"email" → "verify" → "done"`).
+Component: `app/(auth)/kich-hoat/activate-form.tsx` — 3 bước (state machine `"email" → "verify" → "done"`). Trang cũng dùng giao diện **"Waves"** (cùng layout `(auth)` + card `.my-form`, nút back về `/login`).
 
 ```mermaid
 flowchart TD
@@ -131,7 +140,7 @@ Layout render:
 
 **Brand header:** Logo chữ gradient "**SataRobo**" (cam→tím, tím→cam) + nhãn nhỏ "Admin". Click về `/dashboard`.
 
-**13 nhóm menu (NAV_GROUPS):**
+**12 nhóm menu (NAV_GROUPS) + footer:**
 
 | # | Nhóm | Các mục chính |
 |---|---|---|
@@ -139,21 +148,21 @@ Layout render:
 | 2 | CRM & Tuyển sinh | Leads, Cấu hình chia lead, Bàn giao lead, Chuyển lead liên CS, Học thử, Lớp trải nghiệm |
 | 3 | Học viên & Đăng ký học | Học viên, Đăng ký học, Chuyển lớp/cơ sở, Sắp hết khoá, Hoàn thành khoá & chứng chỉ, Học bạ, Học bạ năng lực, SataCoin |
 | 4 | Lớp học & Lịch học | Lớp học, Nhóm lớp, Buổi học, Điểm danh, Ảnh lớp học, Học bù, Cơ sở, Phòng học, Lịch nghỉ |
-| 5 | LMS / Học liệu | Chương trình học, Khoá học/Gói học, Khoá tiên quyết, Tài liệu giảng dạy, Bài tập về nhà, Khoá dạy, SCORM (flag: `scorm`) |
-| 6 | CSKH & Phụ huynh | Yêu cầu phụ huynh, Đánh giá PH, Khảo sát/NPS, Đánh giá & Khảo sát (flag: `eval`), Thông báo PH, Cảnh báo rủi ro, Chăm sóc HV |
+| 5 | LMS / Học liệu | Chương trình học, Khoá học, Khoá tiên quyết, Tài liệu giảng dạy, Bài tập về nhà, Tài liệu lớp tôi, SCORM (flag: `scorm`) |
+| 6 | CSKH & Phụ huynh | Tin nhắn, Yêu cầu phụ huynh, Đánh giá PH, Khảo sát/NPS, Đánh giá & Khảo sát (flag: `eval`), Thông báo PH, Cảnh báo rủi ro, Chăm sóc HV |
 | 7 | Nhân sự & Giáo viên | Giáo viên, Nhân sự, Chấm công, Lịch ca của tôi, Yêu cầu chỉnh công, Duyệt chỉnh công, Tổng hợp công ca, Duyệt ca (Excel), Tuyển dụng, Vinh danh |
-| 8 | Sản phẩm & Kho | Học cụ (Kits), Sản phẩm bán/thuê |
-| 9 | Tài chính | Đơn hàng, Thanh toán, Công nợ, Mã khuyến mãi, Phương thức TT |
+| 8 | Sản phẩm & Kho | Học cụ (Kits), Sản phẩm bán/thuê, Tồn kho, Kiểm kê kho |
+| 9 | Tài chính | Đơn hàng, Thanh toán, Công nợ, Hoàn tiền, Mã khuyến mãi, Phương thức TT |
 | 10 | Website & Marketing | Tin tức, Nội dung website, Tracking |
 | 11 | Hệ thống & Cấu hình | Tài khoản, Email Templates, Email Logs, Audit Log, Tích hợp, Cấu hình vận hành, Cài đặt |
-| 12 | Báo cáo | Báo cáo Lead, Báo cáo trải nghiệm, Báo cáo đào tạo, Báo cáo trung tâm |
-| 13 | *(footer)* | "Sata Robo Admin · v4.UI.FINAL · 2026" |
+| 12 | Báo cáo | Báo cáo Lead, Báo cáo trải nghiệm, Báo cáo đào tạo, Báo cáo trung tâm, Hiệu suất GV, Cohort tiến độ, Churn, Doanh thu vs mục tiêu |
+| — | *(footer)* | "Sata Robo Admin · v4.UI.FINAL · 2026" |
 
-**Lọc menu theo quyền:**
-- Mục có `perm: []` → hiện nếu user `can(user, action)` cho ít nhất 1 action trong mảng.
+**Lọc menu theo quyền (cơ chế mới 10/07/2026):**
+- Layout tính sẵn mảng `granted` ở **server** bằng `grantedMenuActions()` — cùng hàm quyết định với cổng trang (`evaluatePermission` + cờ `RBAC_V2_ENABLED`); sidebar chỉ so `perm` với `granted` (không tự gọi `can()` nữa).
+- Mục có `perm: []` → hiện nếu user có ≥1 action trong mảng; các trang nhạy cảm lấy `perm` từ `PAGE_GATES` (`lib/auth/page-gates.ts`) — menu và cổng trang không thể lệch nhau.
 - Mục không có `perm` (Dashboard) → luôn hiện.
-- Mục có `flag: "scorm"` → chỉ hiện khi `scormEnabled = true`.
-- Mục có `flag: "eval"` → chỉ hiện khi `evalV2Enabled = true`.
+- Mục có `flag: "scorm"` → chỉ hiện khi `scormEnabled = true`; `flag: "eval"` → khi `evalV2Enabled = true`.
 - Nhóm rỗng sau lọc → ẩn hoàn toàn.
 - Multi-role (3B): quyền = union tất cả vai trò.
 
@@ -198,20 +207,25 @@ Greeting: **Xin chào, `{tên cuối}` 👋** — nếu multi-role, dòng phụ 
 
 ### 5.1 Khu "Cần xử lý" — `PendingTasksSection`
 
-Luôn render phía trên tất cả panel (nếu có việc). Gom mọi loại việc tồn đọng theo quyền + cơ sở:
+Luôn render phía trên tất cả panel (nếu có việc). Gom mọi loại việc tồn đọng theo quyền + cơ sở (`lib/pending-tasks.ts` — quyền check qua `makePermChecker`, cùng cờ RBAC_V2 với cổng trang):
 
 | Loại việc (`type`) | Label | Hiện với ai |
 |---|---|---|
-| `class_approval` | Lớp chờ duyệt | SUPER_ADMIN, CENTER_MANAGER |
-| `timesheet_adjust` | Chỉnh công chờ duyệt | `hr_attendance:adjust` |
-| `parent_request` | Yêu cầu phụ huynh | `parent-requests:manage` |
-| `media_approval` | Ảnh lớp chờ duyệt | `media:view` + manager |
-| `session_incomplete` | Buổi học chưa hoàn tất | `sessions:view` |
-| `center_checklist` | Checklist cơ sở | manager |
-| `lead_followup` | Lead cần theo dõi | `leads:view-all`, `leads:view-own` |
-| `renewal` | Học viên sắp hết khoá | `enrollments:view-all`, `leads:view-all` |
-| `student_risk` | Cảnh báo rủi ro | `students:view-all` |
-| `student_care` | Chăm sóc HV | `students:view-all`, `students:view-own-class` |
+| `class_approval` | Lớp chờ duyệt | manager (SUPER_ADMIN, CENTER_MANAGER) |
+| `timesheet_adjust` | Yêu cầu chỉnh công | `hr_attendance:adjust` |
+| `parent_request` | Yêu cầu phụ huynh — **SLA 12h (câu 08)**: quá 12h tính quá hạn | `parent-requests:manage` |
+| `media_approval` | Ảnh chờ duyệt | `media:approve` |
+| `session_incomplete` | Buổi học chưa hoàn tất | manager |
+| `report_card_milestone` 🆕 | Học bạ kỳ chưa viết (buổi 5 / buổi 12) — #17 | manager hoặc TEACHER |
+| `center_checklist` | Checklist cơ sở hôm qua | manager |
+| `lead_followup` | Lead cần xử lý | `leads:view-all`, `leads:view-own` |
+| `renewal` | Học viên sắp hết khoá | `enrollments:view-all`, `enrollments:view-own` |
+| `student_risk` | Cảnh báo rủi ro HV | manager |
+| `student_care` | Việc chăm sóc HV | SUPER_ADMIN, CENTER_MANAGER, SALES_CSM |
+| `class_no_teacher` 🆕 | Lớp thiếu GV ngày mai — #10: buổi ngày mai không có GV chính/thực/dạy-thay, luôn tính quá hạn | manager |
+| `registered_stale` 🆕 | Khách đã đăng ký quá lâu — #10 câu 38: lead `REGISTERED` chưa chốt ghi danh > 3 ngày → `/leads?status=REGISTERED` | `leads:view-all`, `leads:view-own` (Sale chỉ khách của mình) |
+
+🆕 = nguồn việc thêm 07–10/07/2026 (commit `a54b98d` #10, `ebc5e17` #17).
 
 Header: icon `ClipboardList` tím + **"CẦN XỬ LÝ"** + badge trắng số việc + badge đỏ số quá hạn.
 Mỗi nhóm việc = card link → trang xử lý tương ứng. Card có border đỏ nếu `overdueCount > 0`.
@@ -221,19 +235,24 @@ Empty state: nền `bg-emerald-50`, icon `CheckCircle2`, chữ "Đã sạch — 
 
 Vai trò: `SUPER_ADMIN`, `CENTER_MANAGER`. Nhãn panel (multi): **"Quản lý & Tổng quan"**.
 
-**4 KPI card (grid 4 cột):**
+**5 KPI câu 16 (#10, grid 5 cột — mọi số cách ly cơ sở qua `scopedDb`):**
 
-| Label | Giá trị | Icon | Màu icon |
+| Label | Giá trị | Icon | Ghi chú |
 |---|---|---|---|
-| Tổng leads | `db.lead.count` | `Users` | cam |
-| Leads tháng này | count + trend % so tháng trước | `UserPlus` | tím |
-| Học viên đăng ký | `db.student.count` | `BookOpen` | cam |
-| Conversion rate | `(ENROLLED/total)%` | `TrendingUp` | tím |
+| Doanh thu / mục tiêu (tháng) | Σ `Payment` (accountantStatus=CONFIRMED) format VND | `Target` tím | trend "% mục tiêu" (↑ nếu ≥ 100%) — ghép `getRevenueTargets` + `buildRevenueTargetReport` |
+| Khách hàng mới (tháng) | lead mới tháng này | `UserPlus` cam | trend ±% so với tháng trước |
+| Hẹn học thử hôm nay | `TrialClass` (cũ) + buổi `TrialClassV2` hôm nay | `FlaskConical` cam | |
+| GV đứng lớp hôm nay | `ClassSession` distinct theo GV thực (`actualTeacherId ?? class.teacherId`) | `GraduationCap` tím | |
+| Công nợ học phí | tổng nợ còn lại từ `getDebtRows` (đã cách ly cơ sở) | `Wallet` cam | trend "N ghi danh còn nợ" |
+
+**3 chỉ số tuyển sinh phụ (grid 3 cột, giữ từ bản cũ):** Tổng leads (`Users`) · Tổng học viên (đếm bảng `Student` — BUG-009 đổi nhãn rõ) · Tỉ lệ chuyển đổi (lead) %.
 
 **2 biểu đồ (grid 2 cột):**
 - **"Leads 14 ngày qua"** — `<LineChart>` màu `#F97316`, trục X = ngày dd/MM.
 - **"Phân bố theo trạng thái"** — `<BarChart>` màu `#F97316`, mỗi bar = 1 status.
 - Empty state: "Chưa có dữ liệu" (nếu không có data).
+
+**"Phễu lead theo tuần" (#10):** `<BarChart>` full-width — lead **mới** (`#F97316`) vs **đã chuyển đổi** (REGISTERED/ENROLLED, `#7C3AED`) mỗi tuần, **8 tuần gần nhất** (`groupByWeek` — `lib/reports/lead.ts`).
 
 **Việc cá nhân hôm nay:** `LeadTask` của chính user, `status=OPEN`, `dueAt <= endOfToday` (tối đa 20 việc). Nền `bg-orange-50 border-orange-200`. Việc quá hạn: chữ đỏ + nhãn "Quá hạn". Link mỗi dòng → `/leads/{id}`.
 
@@ -244,6 +263,8 @@ Vai trò: `SUPER_ADMIN`, `CENTER_MANAGER`. Nhãn panel (multi): **"Quản lý & 
 ### 5.3 Dashboard Giáo viên (`TeacherDashboard`)
 
 Vai trò: `TEACHER`. Nhãn panel: **"Giáo viên"**.
+
+> **Từ flip `TEACHER_SITE_ENABLED` (10/07/2026):** GV **thuần** không còn vào admin — đăng nhập bị chuyển sang site GV riêng `giaovien.satarobo.vn` (xem [Site giáo viên](/teacher/tong-quan/)). Panel này chỉ còn hiển thị cho **GV kiêm nhiệm** (giữ thêm vai trò admin khác).
 
 **Lớp dạy hôm nay:** lọc `myClasses` theo `scheduleDays.includes(weekday hôm nay)`. Mỗi dòng: tên lớp + giờ học + phòng + số HV + nút **"Điểm danh"** (tím `#7C3AED`) → `/attendance`.
 
@@ -273,6 +294,8 @@ Vai trò: `SALES_CSM`. Nhãn panel: **"Tư vấn / Sale"**.
 **Banner "Sắp hết khoá"** (nếu có): amber, icon `GraduationCap`, số HV ≤ 5 buổi còn lại + link `/students/sap-het-khoa`.
 
 **"Lead của tôi theo giai đoạn"**: tất cả `KANBAN_COLUMNS`, mỗi tag hiện số lead của user theo status, click → `/leads?status={s}`.
+
+**"Phễu lead theo tuần" (#10):** cùng biểu đồ như panel Quản lý nhưng chỉ tính **lead của tôi** — mới vs chuyển đổi, 8 tuần gần nhất (`groupByWeek`).
 
 **"Việc cần làm"**: danh sách `openTasks` quá hạn (đỏ) + đến hạn hôm nay, tối đa 8 dòng.
 

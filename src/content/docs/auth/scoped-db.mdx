@@ -1,30 +1,37 @@
 ---
 title: "Auth chi tiết — scopedDb (cách ly cơ sở)"
-description: scopedDb(actor) là tầng bọc Prisma tự động chèn centerId vào mọi query đọc, đảm bảo CS1 không bao giờ xem được dữ liệu của CS2 và ngược lại.
+description: scopedDb(actor) là tầng bọc Prisma tự động chèn centerId vào mọi query đọc, đảm bảo CS1 không bao giờ xem được dữ liệu của CS2; portalDb là biến thể ownership-scope cho portal phụ huynh.
 sidebar:
   order: 6
 ---
 
 > Tầng **cách ly dữ liệu** (data isolation) của Sata Robo. Mọi mô tả lấy thẳng từ
-> `lib/db-scope.ts` (309 dòng) + `lib/auth/lms-scope.ts` + test `lib/db-scope.test.ts`.
+> `lib/db-scope.ts` (395 dòng) + `lib/portal/db.ts` (portalDb) + `lib/auth/lms-scope.ts`
+> + test `lib/db-scope.test.ts`, `lib/portal/db.test.ts`.
 
 ## Vị trí code
 
 | File | Vai trò |
 |---|---|
-| `lib/db-scope.ts` | Toàn bộ logic scope: `scopedDb`, `injectScope`, `passesScope`, `withMakeupException`, `SCOPED_MODELS`, `SCOPE_EXEMPT` |
+| `lib/db-scope.ts` | Toàn bộ logic scope theo cơ sở: `scopedDb`, `injectScope`, `passesScope`, `findUniqueScoped`, `withMakeupException`, `SCOPED_MODELS`, `NULL_IS_GLOBAL_MODELS`, `SCOPE_EXEMPT` |
+| `lib/portal/db.ts` | `portalDb(owner)` — **ownership-scope** cho portal phụ huynh (#03): `portalWhereFor`, `portalPassesOwnership`, `portalTx` |
 | `lib/auth/lms-scope.ts` | Scope tầng LMS: `canManageClass`, `canGradeForClass`, `canStaffAccessStudent` (dùng `passesScope` nội bộ) |
-| `lib/auth/actor.ts` | Kiểu `Actor` mà `scopedDb` nhận — `isSuperAdmin`, `isHoLevel`, `visibleCenterIds`, `permissions` |
+| `lib/auth/actor.ts` | Kiểu `Actor` mà `scopedDb` nhận — `isSuperAdmin`, `isHoLevel`, `visibleCenterIds`, `permissions`, `grantsAllow` |
 | `lib/soft-delete.ts` | `injectSoftDelete` — bọc chung vào base `db`, tách riêng để tránh circular import với `db-scope.ts` |
-| `lib/eslint/db-import-allowlist.mjs` | Whitelist ~219 file được phép import `@/lib/db` trần (di sản trước A0-04); mục tiêu → 0 |
+| `lib/eslint/db-import-allowlist.mjs` | Allowlist file được phép import `@/lib/db` trần: **209 file di sản → còn 3 exception hợp lệ** (xem [Trạng thái enforce](#trạng-thái-enforce-hiện-tại)) |
 
 **Mục tiêu kiến trúc:** CS1 **không bao giờ** thấy dữ liệu CS2 và ngược lại. Kiểm tra bắt buộc trong CI (xem test `[A0-04]` bên dưới).
+
+:::caution[Giới hạn Prisma Client Extension]
+Extension chỉ chạy cho query **top-level**. Nested `include` **không** được auto-scope → khi
+`include` một model scoped khác, call-site phải tự thêm `where` (ghi chú AC7 trong `lib/db-scope.ts`).
+:::
 
 ---
 
 ## Cơ chế scopedDb
 
-`scopedDb(actor)` trả về một **Prisma Client Extension** (`db.$extends(...)`) — không phải proxy ES6, không dùng middleware. Extension ghi đè 6 method query (`findMany`, `findFirst`, `findFirst​OrThrow`, `count`, `aggregate`, `groupBy`) để chèn `where centerId IN [...]` trước khi query được gửi đến Postgres. `findUnique` xử lý hậu kỳ (trả `null` nếu record nằm ngoài scope — chặn IDOR).
+`scopedDb(actor)` trả về một **Prisma Client Extension** (`db.$extends(...)`) — không phải proxy ES6, không dùng middleware. Extension ghi đè 7 method query (`findMany`, `findFirst`, `findFirstOrThrow`, `count`, `aggregate`, `groupBy`, `findUnique`) — 6 method đầu chèn `where centerId IN [...]` trước khi query được gửi đến Postgres; `findUnique` xử lý hậu kỳ qua `findUniqueScoped` (trả `null` nếu record nằm ngoài scope — chặn IDOR, chịu được `select` hẹp).
 
 ```ts
 // lib/db-scope.ts
@@ -49,12 +56,12 @@ export function scopedDb(actor: Actor, opts?: { bypass?: boolean }) {
           return query(bypass ? args : injectScope(model, args, actor));
         },
         async findUnique({ model, args, query }) {
-          // Soft-delete do base `db` lo; chỉ chặn IDOR ở đây.
-          const r = await query(args);
-          if (bypass) return r;
-          return passesScope(model, r as { centerId?: string \| null } \| null, actor)
-            ? r
-            : null;
+          // Soft-delete null-filter do base `db` lo; ở đây chỉ chống IDOR theo scope.
+          if (bypass) return query(args);
+          return findUniqueScoped(model, args, query as FindUniqueQuery, actor);
+        },
+        async findFirstOrThrow({ model, args, query }) {
+          return query(bypass ? args : injectScope(model, args, actor));
         },
       },
     },
@@ -75,7 +82,11 @@ export function injectScope<A>(model: string, args: A, actor: Actor): A {
   if (visibleCenters === "ALL") return args;
 
   const a = (args ?? {}) as { where?: unknown };
-  const scopeWhere = { centerId: { in: visibleCenters } };
+  // #03 Pha B — với NULL_IS_GLOBAL_MODELS, `centerId = NULL` nghĩa là "toàn hệ thống",
+  // KHÔNG phải "chưa gán" → dùng OR-null để không ẩn nhầm bản ghi chung.
+  const scopeWhere = NULL_IS_GLOBAL_MODELS.has(model)
+    ? { OR: [{ centerId: null }, { centerId: { in: visibleCenters } }] }
+    : { centerId: { in: visibleCenters } };
   return { ...a, where: a.where ? { AND: [a.where, scopeWhere] } : scopeWhere } as A;
 }
 ```
@@ -84,8 +95,9 @@ export function injectScope<A>(model: string, args: A, actor: Actor): A {
 - `where` hiện hữu của call-site **không bị mất** — gộp qua `AND`.
 - `where: {}` (rỗng, cố lấy tất cả) vẫn bị AND với scope filter.
 - `visibleCenterIds = []` (user không thuộc cơ sở nào) → `centerId IN []` → trả 0 record (an toàn).
+- Model ∈ `NULL_IS_GLOBAL_MODELS` → filter là `centerId IS NULL OR centerId IN (...)` — bản ghi chung toàn hệ thống không bị ẩn.
 
-### SCOPED_MODELS — model nào bị scope
+### SCOPED_MODELS — model nào bị scope (34 model)
 
 ```ts
 // lib/db-scope.ts
@@ -101,10 +113,46 @@ export const SCOPED_MODELS = new Set<string>([
   "LeadTrialHistory",      // FL-R2 — lịch sử học thử theo cơ sở
   "Enrollment",            // FL3-02 — đăng ký học theo cơ sở (centerId denormalized từ class)
   "ClassSession",          // FL3-02 — buổi học theo cơ sở; vẫn ∈ MAKEUP_EXCEPTION_MODELS
+  "Attendance",            // #04 (08/07) — flip EXEMPT→SCOPED sau khi backfill centerId = 0 null
+  "ReportCard",            // #03 Pha B (10/07) — học bạ theo cơ sở (centerId denormalize từ Enrollment)
+  "ConversationMessage",   // #03 Pha B — tin nhắn PH↔nhân viên theo cơ sở
+  "EvaluationRound",       // #03 Pha B — centerId null = vòng TOÀN HỆ THỐNG → NULL_IS_GLOBAL_MODELS
 ]);
 ```
 
-Model có `centerId` nhưng **không** bị auto-scope gồm `SCOPE_EXEMPT`: `OrgUnit` (hạ tầng tổ chức), `User` (identity toàn cục), `LeadAssignmentConfig`, `SataCoinRule`, `FacebookPageMapping`, `WorkShiftConfig`, `RevenueTarget`, `ReportCard`, `EvaluationRound`, `RefundRequest`, `Attendance` (mấy cái cuối là tech-debt / scope thủ công — xem chú thích trong code).
+### NULL_IS_GLOBAL_MODELS — "centerId null = toàn hệ thống"
+
+```ts
+// lib/db-scope.ts
+export const NULL_IS_GLOBAL_MODELS = new Set<string>([
+  "Survey",          // khảo sát chung (không gắn cơ sở)
+  "SurveyResponse",  // phản hồi của khảo sát chung
+  "EvaluationRound", // vòng đánh giá scope SYSTEM / TEACHER_EVAL
+]);
+```
+
+Với 3 model này, `centerId = NULL` mang nghĩa "bản ghi **toàn hệ thống**", không phải "chưa gán". Inject `centerId IN (...)` trần sẽ ẩn nhầm bản ghi chung — đó là lý do trước đây `Survey` phải scope tay và `EvaluationRound` nằm ngoài `scopedDb`. Nay `injectScope`/`passesScope` hiểu semantics đó (`centerId IS NULL OR centerId IN (...)`). **Không** thêm model thường vào set này: với chúng, `centerId null` = dữ liệu chưa backfill và phải bị chặn.
+
+### SCOPE_EXEMPT — có centerId nhưng KHÔNG auto-scope (9 model)
+
+```ts
+// lib/db-scope.ts
+export const SCOPE_EXEMPT = new Set<string>([
+  "OrgUnit",              // centerId = link Center cũ (hạ tầng tổ chức)
+  "User",                 // identity/auth — đọc toàn cục
+  "LeadAssignmentConfig", // config, centerId null = quy tắc toàn hệ thống
+  "SataCoinRule",         // config, centerId null = áp mọi cơ sở
+  "FacebookPageMapping",  // mapping Page→center (cấu hình hạ tầng)
+  "WorkShiftConfig",      // R6-B2 — cấu hình ca per-center, null = mặc định toàn hệ thống
+  "RevenueTarget",        // LMS-16 — config KPI, null = mục tiêu toàn hệ thống; scope tay
+  "RefundRequest",        // W3-1 — scope qua quan hệ enrollment→class; centerId chỉ là snapshot nullable
+  "Center",               // RBAC-DECISION #5 (06/07) — ranh giới tenant, không tự scope theo chính nó
+]);
+```
+
+Ghi chú 2 entry đáng chú ý:
+- **`Center`** (RBAC-DECISION #5): Center **là** ranh giới tenant — tự scope theo chính nó là self-referential, sẽ vỡ mọi thao tác cross-center hợp lệ (HO xem toàn bộ center, branch switcher, super-admin list center). Lớp bảo vệ phải là **permission tường minh ở call-site** (`assertCan`/`can` theo `actor.visibleCenterIds`), không phải auto-filter tầng query.
+- **`RefundRequest`**: scope qua quan hệ `enrollment → class` (Class là `SCOPED_MODEL`); `centerId` chỉ là snapshot nullable (HO có `centerId = null`) nên auto-scope sẽ ẩn nhầm.
 
 Test CI (`[A0-04-T12-01]`) **bắt buộc mọi model có `centerId` phải xuất hiện trong đúng 1 trong 2 set** — thêm model mới có `centerId` mà không khai báo sẽ làm CI đỏ.
 
@@ -118,7 +166,7 @@ Test CI (`[A0-04-T12-01]`) **bắt buộc mọi model có `centerId` phải xu�
 // lib/db-scope.ts
 export function passesScope(
   model: string,
-  record: { centerId?: string \| null } \| null \| undefined,
+  record: { centerId?: string | null } | null | undefined,
   actor: Actor,
 ): boolean {
   if (!record) return false;
@@ -127,7 +175,11 @@ export function passesScope(
   const visibleCenters = getModelVisibleCenterIds(model, actor);
   if (visibleCenters === "ALL") return true;
 
-  return record.centerId != null && visibleCenters.includes(record.centerId);
+  // Bản ghi "toàn hệ thống" (centerId null hợp lệ) → ai cũng đọc được. Với model thường,
+  // centerId null = dữ liệu hỏng/chưa backfill → CHẶN (an toàn).
+  if (record.centerId == null) return NULL_IS_GLOBAL_MODELS.has(model);
+
+  return visibleCenters.includes(record.centerId);
 }
 ```
 
@@ -139,8 +191,33 @@ Hành vi theo test (`lib/db-scope.test.ts`):
 | CENTER_MANAGER@CS1 đọc Lead của CS2 | `false` — trả `null`, chặn IDOR |
 | HO_ACCOUNTANT đọc bất kỳ record | `true` — cross-center |
 | SUPER_ADMIN đọc bất kỳ record | `true` — bypass hoàn toàn |
-| Record `centerId = null` + user cơ sở | `false` — an toàn (không lộ record chưa gán center) |
+| Record `centerId = null` + user cơ sở (model thường) | `false` — an toàn (không lộ record chưa backfill) |
+| Record `centerId = null` + user cơ sở (model ∈ `NULL_IS_GLOBAL_MODELS`) | `true` — bản ghi toàn hệ thống |
 | Record `centerId = null` + HO | `true` — HO đọc config toàn hệ thống được |
+
+### Fix (10/07): findUnique + `select` hẹp trả null OAN — 28 call-site
+
+Bug có từ A0-04, quét ngày 10/07 phát hiện **28 call-site dính**: `passesScope` đọc `record.centerId`, nhưng nếu caller `select` không xin `centerId` thì field là `undefined` → **actor cấp cơ sở bị trả `null` oan trên chính record của cơ sở mình** (chuyển lớp, hoàn thành khoá, in phiếu thu, tin nhắn...). SUPER_ADMIN/HO không dính (bypass/ALL) nên bug ẩn tới khi có user cấp cơ sở thật.
+
+Fix — `findUniqueScoped` merge `centerId: true` vào `select`, check scope xong **strip** để trả đúng shape caller xin (`include` không cần merge vì mọi scalar top-level đã trả về):
+
+```ts
+// lib/db-scope.ts
+async function findUniqueScoped(model, args, query, actor) {
+  const a = args as FindUniqueArgs;
+  const needsMerge =
+    SCOPED_MODELS.has(model) && !!a?.select && !("centerId" in a.select);
+  const r = await query(
+    needsMerge ? { ...a, select: { ...a!.select, centerId: true } } : args,
+  );
+  if (!passesScope(model, r, actor)) return null;
+  if (needsMerge && r && typeof r === "object") {
+    const { centerId: _stripped, ...rest } = r as Record<string, unknown>;
+    return rest; // trả đúng shape caller xin
+  }
+  return r;
+}
+```
 
 ---
 
@@ -151,12 +228,6 @@ Hành vi theo test (`lib/db-scope.test.ts`):
 function bypassesScope(actor: Actor): boolean {
   return actor.isSuperAdmin;
 }
-
-export function getModelVisibleCenterIds(model: string, actor: Actor): "ALL" | string[] {
-  if (actor.isSuperAdmin) return "ALL";
-  // ... (xem chi tiết bên dưới)
-  return actor.isHoLevel ? "ALL" : actor.visibleCenterIds;
-}
 ```
 
 Tóm tắt quy tắc:
@@ -164,11 +235,13 @@ Tóm tắt quy tắc:
 | Loại actor | Tầm nhìn |
 |---|---|
 | `SUPER_ADMIN` | Bypass hoàn toàn (`bypassesScope → true`) |
-| HO level (`isHoLevel = true`) | `"ALL"` — cross-center theo chức năng |
+| HO level (`isHoLevel = true`) | `"ALL"` — cross-center **theo chức năng** (xem prefix bên dưới) |
 | Cơ sở (CENTER\_MANAGER@CS1 v.v.) | `visibleCenterIds` = `["c1"]` — chỉ cơ sở mình |
 | User không thuộc cơ sở nào | `[]` — không xem được gì |
 
-`getModelVisibleCenterIds` còn tham chiếu `actor.permissions` để tính scope theo action của model cụ thể (ví dụ HO_SALE có `leads:view-all` scope CENTER → chỉ nhìn thấy center được phân):
+### Cross-center bám chức năng — getModelPrefixes
+
+`getModelVisibleCenterIds(model, actor)` không nhìn `isHoLevel` trần mà tính scope theo **prefix action của model** (`getModelPrefixes`): ví dụ `Lead`/`MessengerConversation` → `leads:`, `ReportCard` → `report-cards:` + `enrollments:`, `Attendance` → `attendance:` + `classes:`. Actor chỉ được `"ALL"` cho model nếu có permission thuộc prefix đó với `centerScope = "ALL"` (hoặc per-user `grantsAllow` — coi như exception toàn cục):
 
 ```ts
 for (const p of actor.permissions) {
@@ -179,8 +252,13 @@ for (const p of actor.permissions) {
     }
   }
 }
-// per-user grantsAllow → coi như ALL (exception toàn cục)
 ```
+
+Nếu actor **không có** permission nào thuộc prefix của model: `scopedDb` là cổng **cách ly cơ sở**, không phải cổng phân quyền action (việc cho/cấm action do `can()` lo) — nên vẫn lọc theo tầm nhìn cơ sở từ cây OrgUnit: HO/ROOT → `"ALL"`, center-level → `visibleCenterIds`. Model không được map prefix nào → cùng fallback đó.
+
+:::caution[Bài học: flip model mà quên map prefix = lộ cross-center]
+Khi #04 flip `Attendance` vào `SCOPED_MODELS` nhưng **quên map prefix**, model rơi vào fallback `isHoLevel ? "ALL"` — tức bất kỳ ai có 1 role HO đều thấy điểm danh toàn hệ thống bất kể chức năng. `LeadTrialHistory` cũng thiếu map → Đào tạo/HO nhìn thấy lead cơ sở khác. Cả 2 đã được vá: `Attendance` bám `attendance:`/`classes:` (dữ liệu đào tạo, giống `ClassSession`), `LeadTrialHistory` bám `leads:` (dữ liệu lead, không phải đào tạo).
+:::
 
 ---
 
@@ -190,7 +268,7 @@ for (const p of actor.permissions) {
 flowchart LR
     A["Server Action / RSC\nscopedDb(actor).lead.findMany(args)"]
     B{"SCOPED_MODELS\n& !bypass?"}
-    C["injectScope:\n{ AND: [args.where, { centerId: { in: visibleCenterIds } }] }"]
+    C["injectScope:\n{ AND: [args.where, { centerId: { in: visibleCenterIds } }] }\n(NULL_IS_GLOBAL → OR centerId IS NULL)"]
     D["Prisma Extension\n→ query(scoped_args)"]
     E[(Postgres\nfilter tầng DB)]
 
@@ -199,17 +277,18 @@ flowchart LR
     B -- "Model scope\n+ user cơ sở" --> C --> D --> E
 ```
 
-Với `findUnique`:
+Với `findUnique` (qua `findUniqueScoped`):
 
 ```mermaid
 flowchart LR
-    A["scopedDb(actor).lead.findUnique({ where: { id } })"]
-    B["query(args) — không có scope filter"]
+    A["scopedDb(actor).lead.findUnique({ where: { id }, select })"]
+    M{"select có thiếu\ncenterId?"}
+    B["query(args)\n(merge centerId: true nếu thiếu)"]
     C{"passesScope?\nrecord.centerId ∈ visibleCenterIds"}
-    D["trả record"]
+    D["strip centerId đã merge\n→ trả record đúng shape"]
     E["trả null\n(chặn IDOR)"]
 
-    A --> B --> C
+    A --> M --> B --> C
     C -- "true" --> D
     C -- "false" --> E
 ```
@@ -237,18 +316,18 @@ export function withMakeupException(actor: Actor) {
     query: {
       $allModels: {
         async findMany({ model, args, query }) { return query(inject(model, args)); },
-        // ... (findFirst, count, aggregate, groupBy — cùng pattern)
+        // ... (findFirst, findFirstOrThrow, count, aggregate, groupBy — cùng pattern)
         async findUnique({ model, args, query }) {
-          const r = await query(args);
-          if (bypass || MAKEUP_EXCEPTION_MODELS.has(model)) return r;
-          return passesScope(model, r as { centerId?: string \| null } \| null, actor)
-            ? r : null;
+          if (bypass || MAKEUP_EXCEPTION_MODELS.has(model)) return query(args);
+          return findUniqueScoped(model, args, query as FindUniqueQuery, actor);
         },
       },
     },
   });
 }
 ```
+
+`Attendance` (đã SCOPED từ #04) **không cần** vào `MAKEUP_EXCEPTION_MODELS`: luồng makeup đọc Attendance qua `db` trần, không qua `scopedDb`.
 
 **Bảo đảm cách ly (AC6):** `Lead`, `Order`, `Student`, `Payment` **không** trong `MAKEUP_EXCEPTION_MODELS` → vẫn bị cách ly nguyên vẹn. Test `[R7-08-AC6]` xác nhận:
 
@@ -282,6 +361,77 @@ export async function logScopeBypass(actor: Actor, reason: string): Promise<void
 
 ---
 
+## portalDb — ownership-scope cho portal phụ huynh (#03, ĐÓNG 10/07)
+
+**Vì sao không dùng `scopedDb`:** actor `PARENT` không có `UserOrgRole` → `visibleCenterIds = []` → `scopedDb` inject `centerId IN []` = phụ huynh mất sạch dữ liệu con. Portal cách ly theo **quan hệ sở hữu** (`Student.parentUserId`), không theo cơ sở → cần client riêng: `portalDb(owner)` trong `lib/portal/db.ts`.
+
+`portalDb` là **belt-and-suspenders** trên các guard tay sẵn có (`requireActiveStudent` / `assertOwnsStudent` — `lib/portal/session.ts`), **không** thay thế chúng:
+
+- **READ** trên model có đường sở hữu → tự `AND` điều-kiện-sở-hữu vào `where`. Query hiện trạng vốn đã neo `studentId` đúng ⇒ kết quả không đổi; chỉ chặn thêm khi một query tương lai *quên* neo.
+- Scope theo **tất cả các con** (`childIds`), không theo `activeStudent` — tin nhắn xem cross-child là tính năng (trang tin nhắn dùng `getPortalContext`).
+- **WRITE không hook** — ownership của write nằm trong data + guard tay (giữ nguyên).
+- Model **không có đường sở hữu** (`Exam`/`Assignment`/`Survey`/`EvaluationRound`/`User`/`Class`...) → pass-through, guard tay là lớp bảo vệ như hiện trạng (fetch-by-id rồi hậu kiểm).
+
+### Bản đồ sở hữu — portalWhereFor
+
+```ts
+// lib/portal/db.ts
+export type PortalOwner = {
+  parentUserId: string;
+  /** id MỌI con của phụ huynh (getChildren) — [] = deny-all cho model sở hữu trực tiếp. */
+  childIds: string[];
+};
+
+/** Model sở hữu TRỰC TIẾP qua cột studentId. */
+const DIRECT_STUDENT = new Set([
+  "Enrollment", "Attendance", "ExamAttempt", "AssignmentSubmission", "MakeupNeed",
+  "StudentCareTask", "ParentRequest", "StudentConsent", "StudentSkillAssessment",
+  "MediaStudentTag",
+]);
+
+/** Model sở hữu qua studentId HOẶC parentUserId (cột phẳng, nullable từng cái). */
+const STUDENT_OR_PARENT = new Set(["SurveyResponse", "EvalResponse"]);
+
+/** Model sở hữu GIÁN TIẾP qua relation enrollment → studentId (FK thật). */
+const VIA_ENROLLMENT = new Set(["ConversationMessage"]);
+
+export function portalWhereFor(model: string, owner: PortalOwner) {
+  if (model === "Student") return { parentUserId: owner.parentUserId };
+  if (DIRECT_STUDENT.has(model)) return { studentId: { in: owner.childIds } };
+  if (STUDENT_OR_PARENT.has(model)) {
+    return {
+      OR: [{ studentId: { in: owner.childIds } }, { parentUserId: owner.parentUserId }],
+    };
+  }
+  if (VIA_ENROLLMENT.has(model)) {
+    return { enrollment: { studentId: { in: owner.childIds } } };
+  }
+  return null; // không có đường sở hữu → pass-through, guard tay lo
+}
+```
+
+### findUnique — hậu kiểm sở hữu, chịu select hẹp
+
+`findUniqueOwned` dùng đúng pattern `findUniqueScoped` của `scopedDb`: merge field sở hữu (`studentId`/`parentUserId`) vào `select` nếu caller không xin, hậu kiểm `portalPassesOwnership`, rồi strip để trả đúng shape. Riêng model `VIA_ENROLLMENT` (cần join) và model không map → verdict `"unknown"` → pass-through **có chủ đích** (guard tay chịu trách nhiệm, không đổi semantics hiện trạng). `childIds = []` → deny-all cho model sở hữu trực tiếp (fail-safe).
+
+### Transaction — portalTx
+
+```ts
+// lib/portal/db.ts — $transaction delegate về client GỐC: tx của client $extends
+// không khớp kiểu Prisma.TransactionClient mà các helper nhận (vd publishEvent({tx})).
+export function portalTx<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  return db.$transaction(fn);
+}
+```
+
+### Trạng thái #03: ĐÓNG
+
+Ngày 10/07, **15 file portal** (`app/(portal)/portal/**` — tin nhắn, yêu cầu, hồ sơ, khảo sát, bài thi, bài tập, đánh giá GV, hình ảnh, hồ sơ con...) đã migrate sang `portalDb` — **không còn file portal nào trong allowlist**; code portal mới bắt buộc đi `portalDb` hoặc helper `lib/portal/*`. Test: unit `lib/portal/db.test.ts` + e2e `tests/e2e/r4/portal-db-ownership.spec.ts`.
+
+Chi tiết các lớp chống IDOR phía portal (cookie HMAC, 3 hàm cổng): xem [Portal — Bảo mật & Ownership](/portal/bao-mat-truy-cap/).
+
+---
+
 ## Quan hệ với RBAC — scopedDb ≠ can()
 
 Hai lớp bảo vệ **độc lập và bổ sung cho nhau**:
@@ -300,22 +450,38 @@ Hai lớp bảo vệ **độc lập và bổ sung cho nhau**:
 
 ## Trạng thái enforce hiện tại
 
-**Đã dùng `scopedDb`:**
-- `app/(admin)/admin/sessions/[id]/_actions.ts` — điểm danh buổi học
-- `app/(admin)/admin/payments/_actions.ts` — khoản thanh toán
-- `app/(admin)/admin/trial-classes/` (page + actions) — lớp trải nghiệm
-- `lib/portal/billing.ts`, `lib/finance/debt.ts`, `lib/org/org-tree.ts` — các lib nghiệp vụ
-- `lib/actions/factory.ts` — action factory tổng quát
+### Migration đại trà đã hoàn tất — allowlist 209 → 3
 
-**Còn import `@/lib/db` trần (di sản trước A0-04):**
-File `lib/eslint/db-import-allowlist.mjs` liệt kê ~219 file được phép tạm thời. Mỗi file migrate sang `scopedDb(actor)` xong thì **xóa khỏi allowlist**. ESLint sẽ chặn mọi file mới cố import `@/lib/db` trực tiếp từ `app/(admin)` hoặc `app/(portal)` (mục tiêu → 0 entry trong allowlist).
+ESLint chặn import `@/lib/db` trần trong route group `app/(admin)` / `app/(portal)` (rule `no-restricted-imports`, cấu hình `eslint.config.mjs`); file di sản được grandfather qua `lib/eslint/db-import-allowlist.mjs`. Lộ trình dọn allowlist (theo git log):
 
-**Đã flip sang `SCOPED_MODELS` (FL3-02, phase B sau khi backfill `centerId` 100%):** `Enrollment`, `ClassSession` — trước đây scope tay qua `class.centerId`, nay auto-scope. `Attendance` **chưa** flip (ngoài scope FL3-02): vẫn cách ly thủ công qua `sessionId`/`classId IN scopedClassIds` ở trang điểm danh.
+| Mốc | Allowlist | Nội dung |
+|---|---|---|
+| Nhánh `fixlms` (01/07) | **209 file** | Hiện trạng grandfather ban đầu |
+| Batch A/B/C1/C2/D | → 58 | Migrate đại trà: HR/ops (29), finance/inventory (28), CRM/users/import (33), content/reports (31), academic/LMS (33) + students, classes, orders, leads, cham-cong, nhan-su, teachers, kits, products, vouchers, holidays, rooms, attendance, dashboard, media, news, khao-sat, parent-feedback, audit-log... |
+| #03 dọn stale (08/07) | 58 → 25 | Xoá 28 entry stale + migrate 5 file jobs/settings |
+| #03 Pha B (10/07) | 26 → 18 | Center-scope 3 model + `NULL_IS_GLOBAL` cho Survey → 7 file admin rời allowlist |
+| #03 portal (10/07) | 18 → **3** | 15 file portal sang `portalDb` — **ĐÓNG #03** |
 
-**Tech-debt ghi chú rõ trong code (`SCOPE_EXEMPT`):**
-- `ReportCard`, `EvaluationRound` — `centerId` nullable và có round `TEACHER_EVAL` toàn hệ thống (centerId = null); nếu auto-scope sẽ ẩn nhầm. Hiện dùng scope-check thủ công trong `lib/lms/*` + `lib/eval/*`. TODO: chuyển sang `SCOPED_MODELS` khi 2 model này center-scope hẳn.
-- `RefundRequest` — scope qua quan hệ `enrollment→class` (Class là `SCOPED_MODEL`); `centerId` chỉ là snapshot nullable (HO có centerId = null) nên auto-scope sẽ ẩn nhầm.
-- `Attendance` — `centerId` đã thêm + backfill (LMS-18) nhưng chưa auto-scope; cách ly qua `sessionId`/`classId` scoped. Flip ở ticket riêng sau khi verify.
+### 3 exception còn lại — đều hợp lệ, có lý do trong code
+
+| File | Lý do giữ `db` trần |
+|---|---|
+| `app/(admin)/admin/leads/actions.ts` | Mọi read Lead đã guard `passesScope('Lead', ...)`; nhưng `createLeadManual` + `updateLeadFields` check trùng SĐT **toàn hệ thống** (kể cả cơ sở khác) — swap `scopedDb` sẽ vỡ dedup cross-center cố ý. |
+| `app/(admin)/admin/report-cards/[enrollmentId]/page.tsx` | Carve-out câu 20 (#04): HV chuyển cơ sở → QL cơ sở **tiếp nhận** được xem học bạ cũ. `ReportCard.centerId` = cơ sở CŨ nên `sdb.reportCard.findUnique` sẽ trả null và giết carve-out trong im lặng. Cách ly do `checkEnrollmentScope(receivingCenterId)` lo. |
+| `app/(admin)/admin/report-cards/_actions.ts` | Đường GHI học bạ: mọi mutation trong `db.$transaction`, và `tx` của client mở rộng không khớp kiểu `Prisma.TransactionClient` mà helper `lib/lms/*` nhận. Cách ly ép tay bằng `checkEnrollmentScope`. |
+
+### Lịch sử flip model (fixlms → hiện tại)
+
+- **#04 (08/07)** — `Attendance` EXEMPT→SCOPED. Điều kiện đã đạt: backfill `centerId` prod = 0 null + mọi đường tạo Attendance set `centerId` (attendance/_actions, parent-requests, recordAttendance). HO/SUPER thấy toàn bộ; center-actor chỉ cơ sở mình.
+- **Vá prefix cross-center** — `Attendance` (bám `attendance:`/`classes:`) + `LeadTrialHistory` (bám `leads:`): thiếu map prefix → fallback `isHoLevel ? ALL` làm lộ cross-center bất kể chức năng (xem callout ở trên).
+- **#03 Pha A** — thêm cột `centerId` cho `ConversationMessage` + backfill `ReportCard` + ép mọi đường tạo set `centerId` (chưa flip).
+- **#03 Pha B (10/07)** — flip `ReportCard`, `ConversationMessage`, `EvaluationRound` vào `SCOPED_MODELS` sau khi PROD xác nhận 0 dòng `centerId NULL`; `Survey`/`SurveyResponse`/`EvaluationRound` vào `NULL_IS_GLOBAL_MODELS`.
+- **RBAC-DECISION #5 (06/07)** — `Center` vào `SCOPE_EXEMPT` (ranh giới tenant, không tự scope) + dọn `RevenueTarget` khai báo lặp.
+- **Fix findUnique select hẹp (10/07)** — 28 call-site trả null oan cho actor cấp cơ sở, fix bằng merge/strip `centerId` trong `findUniqueScoped` (áp cho cả `scopedDb` lẫn `withMakeupException`).
+
+:::note[Deploy-gate khi flip EXEMPT→SCOPED]
+Chỉ an toàn flip **sau khi** backfill `centerId` = 100% (0 null trên prod): `centerId null` sẽ bị inject `centerId IN [...]` → **ẩn nhầm record**. Đây là lý do #03/#04 đều đi 2 pha: Pha A thêm cột + backfill + ép đường tạo set `centerId`; Pha B mới flip. Xem e2e cách ly.
+:::
 
 ---
 
@@ -323,3 +489,4 @@ File `lib/eslint/db-import-allowlist.mjs` liệt kê ~219 file được phép t�
 
 - [RBAC động (OrgUnit + scopedDb)](/auth/rbac-v2/) — model phân quyền, OrgUnit tree, `can()` v2
 - [Điểm danh & học bù liên cơ sở](/lms/diem-danh-hoc-bu/) — luồng dùng `withMakeupException`
+- [Portal — Bảo mật & Ownership](/portal/bao-mat-truy-cap/) — cookie HMAC, guard tay mà `portalDb` bọc thêm

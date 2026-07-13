@@ -8,7 +8,7 @@ sidebar:
 Trang này dành cho **người mới**: đọc xong là hình dung được **một request đi qua các tầng nào**,
 code nghiệp vụ đặt ở đâu, khi nào dùng **Server Action** và khi nào dùng **API route**.
 
-Sata Robo là **modular monolith** — 3 site (public / admin / portal) chạy chung **1 app Next.js 16**,
+Sata Robo là **modular monolith** — 4 site (public / admin / portal / **site giáo viên** — mở 10/07/2026) chạy chung **1 app Next.js 16**,
 chia theo route group. Không microservice, không message broker; side-effect ngoài đi qua
 **DomainEvent outbox + Vercel Cron**.
 

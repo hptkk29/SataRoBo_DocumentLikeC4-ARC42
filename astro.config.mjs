@@ -133,6 +133,12 @@ export default defineConfig({
           ],
         },
         {
+          label: "👨‍🏫 Site Giáo viên",
+          items: [
+            { label: "Tổng quan Site GV", slug: "teacher/tong-quan" },
+          ],
+        },
+        {
           label: "💰 SIS / Finance",
           items: [
             { label: "Tổng quan SIS/Finance", slug: "sis-finance/tong-quan" },

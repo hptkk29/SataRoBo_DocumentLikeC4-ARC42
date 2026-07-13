@@ -7,7 +7,7 @@ sidebar:
 
 import C4View from "../../../components/C4View.astro";
 
-> Bản đồ **Portal phụ huynh** (`hocvien.satarobo.vn`, `app/(portal)/portal/`) theo code thật — **24 page** trên ~22 tính năng. Engine ở `lib/portal/*` + `lib/lms/media-consent.ts`.
+> Bản đồ **Portal phụ huynh** (`hocvien.satarobo.vn`, `app/(portal)/portal/`) theo code thật — **31 page** (thêm 8 trang đợt 02→12/07/2026: Cổng học sinh ×6, Giao diện, Hồ sơ con chi tiết). Engine ở `lib/portal/*` + `lib/lms/media-consent.ts` + `lib/conversation/service.ts`.
 
 ## Mô hình nền — PHƯƠNG ÁN A
 
@@ -33,8 +33,34 @@ Học sinh **không có tài khoản riêng**. Phụ huynh (role `PARENT`) đăn
 - **Cách ly bằng `parentUserId`, không phải center-scope**: PARENT không có `UserOrgRole`, nên ownership dựa trên `Student.parentUserId`. Cookie `portal_active_site` ký HMAC-SHA256, verify `timingSafeEqual`.
 - **Chống IDOR 4 lớp**: studentId chỉ từ cookie đã verify · mọi query AND `parentUserId` · double-check thuộc `children[]` · layout đẩy staff về `/dashboard`.
 - **Chỉ đọc dữ liệu đã "chốt"**: học bạ chỉ hiện `PUBLISHED` (đọc `publishedSnapshot`, không tính lại); biên lai chỉ hiện khi `Payment.accountantStatus = CONFIRMED`; công nợ tính từ **sổ Payment hợp nhất** (Σ `Enrollment.finalPrice` − Σ `Payment` `accountantStatus=CONFIRMED`), **không** đọc `Order` cũ; không có cổng thanh toán online.
-- **Portal V2 (merge SataUI)** — shell + dashboard phụ huynh mới, đứng sau flag `PORTAL_V2_ENABLED` (mặc định **OFF**), chạy **song song** portal hiện tại. Khi bật: layout đổi sang `PortalV2Shell`, trang chủ đổi sang `ParentDashboardV2` (đọc `getParentChildrenOverview` — dữ liệu thật theo từng con). Cùng cơ chế ownership `parentUserId`; sẽ gỡ portal cũ sau khi v2 ổn (2-phase).
+- **Portal V2 (merge SataUI)** — shell + dashboard phụ huynh mới, đứng sau flag `PORTAL_V2_ENABLED` (mặc định **OFF**), chạy **song song** portal hiện tại. Khi bật: layout đổi sang `PortalV2Shell`, trang chủ đổi sang `ParentDashboardV2` (đọc `getParentChildrenOverview` — dữ liệu thật theo từng con). Shell v2 nay còn có **child switcher** + **Cổng học sinh** + trang **Giao diện** (chi tiết bên dưới). Cùng cơ chế ownership `parentUserId`; sẽ gỡ portal cũ sau khi v2 ổn (2-phase).
+- **Login "Waves" + hồ sơ con chi tiết** — cổng đăng nhập redesign (`app/(auth)/layout.tsx` + `auth.css`, port từ AuthenUI): nền sóng SVG động + blobs, sáng/tối tự quản qua localStorage `auth-theme` (không đụng theme app), logo thương hiệu `public/brand/logo-satarobo.png`; áp dụng cho cả `/login` và `/kich-hoat`, **không sau flag**. Trang `/portal/ho-so-con/chi-tiet` (`lib/portal/child-detail.ts`): xem mã HV / lớp / kỹ năng (chỉ-đọc) + PH **tự sửa trường "mềm"** (ngày sinh, giới tính, khối, trường, sức khoẻ, dị ứng, ghi chú) qua `updateChildProfile` — vẫn `requireActiveStudent`, không lộ `studentId` trên URL.
 - **Bài thi chấm tự động trong transaction**: 5 guard (PUBLISHED, có câu hỏi, ownership, cửa sổ giờ, số lượt); trắc nghiệm → `GRADED`, tự luận → `SUBMITTED`.
-- **Quyền riêng tư media**: `StudentConsent` default-deny; thu hồi có hiệu lực ngay (kiểm realtime); object key không nhúng tên HS.
+- **Quyền riêng tư media**: `StudentConsent` default-deny; thu hồi có hiệu lực ngay (kiểm realtime); object key không nhúng tên HS. Từ 07/07: PH **tự bật/thu hồi** consent ảnh trên portal (self-service #08) — xem [Hình ảnh & Consent](/portal/hinh-anh-consent/).
+
+## Cổng học sinh & child switcher (V2)
+
+Trong shell v2, topbar có **switcher** (`ProfileSwitcher` trong `components/portal/v2-shell.tsx`): chip "Chế độ Phụ huynh / Học sinh" + dropdown liệt kê các con (`lib/portal/child-switcher-data.ts` — chỉ id, tên, initials, khoá đang học; **không** kéo attendance/công nợ ở layout). Chọn 1 con → gọi `setActiveSite(id)` (đổi cookie HMAC "con đang xem") rồi điều hướng vào **Cổng học sinh**.
+
+**Cổng học sinh (student-mode)** ở `/portal/hoc-sinh/*` — mode suy **từ URL** (stateless), sidebar cam với 6 mục:
+
+| Trang | Route | Data helper |
+|---|---|---|
+| Tổng quan | `/portal/hoc-sinh` | `lib/portal/student-home.ts` |
+| Lịch học | `/portal/hoc-sinh/lich` | `lib/portal/student-sessions.ts` |
+| Bài tập | `/portal/hoc-sinh/bai-tap` | `lib/portal/student-assignments.ts` |
+| Buổi học | `/portal/hoc-sinh/buoi-hoc` | `lib/portal/student-sessions.ts` |
+| Đánh giá giáo viên | `/portal/hoc-sinh/danh-gia-gv` | `lib/portal/student-teacher-eval.ts` |
+| Thông báo | `/portal/hoc-sinh/thong-bao` | (dùng chung feed thông báo) |
+
+Vẫn **PHƯƠNG ÁN A**: học sinh không có tài khoản — mọi page gọi `requireActiveStudent()` (con đang chọn từ cookie). Seed dữ liệu test đi kèm: `prisma/seed-test-skills.ts` + `prisma/seed-test-teacher-eval.ts`.
+
+## Tùy chỉnh giao diện (merge SataUI / feat/portal-appearance)
+
+Trang `/portal/giao-dien` (menu avatar → "Giao diện"; gate: role PARENT **và** `isPortalV2Enabled()`, flag OFF → `notFound()`). Logic thuần ở `lib/portal/appearance.ts` (unit-test được), provider `components/portal/appearance-provider.tsx` do `PortalV2Shell` mount.
+
+- **Hai trục độc lập**: `theme` (Sáng / Tối / Hệ thống — mặc định **light**) và `accents` — màu nhấn **riêng từng vai trò**. Mặc định: phụ huynh **TÍM** `#610C8D`, học sinh **CAM** `#FD8F2D` (`ROLE_DEFAULT_ACCENT`). 6 preset (Tím, Cam, San hô, Xanh ngọc, Xanh lá, Chàm) + ô nhập HEX tự do.
+- **Contrast guard**: chữ trên nền accent chọn giữa 2 mực (`INK_DARK #241A2E` / trắng) theo **tỉ lệ tương phản WCAG cao hơn** (`inkOn` so `contrastRatio` trực tiếp) — **không** dùng ngưỡng luminance 0.42 kiểu SataUI cũ (ngưỡng đó gán chữ trắng cho cam `#FD8F2D` → chỉ 2.3:1 trượt AA, trong khi mực tối cho 7.2:1). Trang Giao diện hiển thị tỉ lệ thực tế và cảnh báo khi dưới 4.5:1 (`WCAG_AA`).
+- **Phạm vi hiệu lực**: CSS variable gán inline lên `.portal-v2` — admin và site public **không** bị ảnh hưởng. Lưu localStorage key `sata-portal-appearance` (chỉ ghi màu **khác mặc định** — đổi mặc định sau này user vẫn nhận); migrate từ key cũ `portal-theme`.
 
 → Bắt đầu với [Bảo mật & Ownership](/portal/bao-mat-truy-cap/).

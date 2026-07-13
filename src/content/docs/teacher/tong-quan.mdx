@@ -1,0 +1,133 @@
+---
+title: Tổng quan Site Giáo viên
+description: Site giáo viên giaovien.satarobo.vn — mục đích, định tuyến GV thuần vs kiêm nhiệm, 14 trang chức năng, TeachUI design system, phiếu Trial rubric 8.0 và giới hạn quyền.
+sidebar:
+  order: 1
+---
+
+> **Site Giáo viên** (`giaovien.satarobo.vn`, route group `app/(teacher)/teacher/`) — khu làm việc **riêng cho giáo viên**, tách khỏi Admin CMS. Theo code thật: **14 trang** (`page.tsx`) + **1 route handler** xuất PDF phiếu Trial. Mở chính thức theo **phiếu BGĐ câu 7 (ký 04/07/2026)**, flag `TEACHER_SITE_ENABLED` **FLIP mặc định ON ngày 10/07/2026**.
+
+## Mục đích
+
+Trước đây giáo viên (role `TEACHER`) làm việc chung trên `admin.satarobo.vn` — thấy cả menu CRM/tài chính không liên quan và có nguy cơ lộ thông tin liên hệ phụ huynh. Site GV giải quyết 3 việc:
+
+1. **Đúng nghiệp vụ** — chỉ các màn giảng dạy: lịch dạy, điểm danh, nhận xét, giao bài & chấm bài, tài liệu, học bạ, Trial, bảng công.
+2. **Đúng dữ liệu** — mọi màn khoá theo `actor.assignedClassIds` (lớp GV được phân) hoặc own-rows theo `userId`/`teacherId`; GV **không** thấy lớp/học viên của GV khác.
+3. **Đúng quyền riêng tư (câu 46)** — payload gửi xuống client **không chứa SĐT/email/tên phụ huynh** (và không lộ `studentPhone`); có e2e chuyên trách (`tests/e2e/teacher/teacher-site-pii.spec.ts`) + job CI riêng `e2e-teacher` chạy với flag ON.
+
+## Host & điều kiện định tuyến
+
+Định tuyến nằm ở **tầng 1** của auth: `proxy.ts` map host → `HostKind`, rồi `decideRoute()` trong `lib/auth/route-policy.ts` quyết định. Chi tiết ma trận đầy đủ xem [Định tuyến host × role](/auth/dinh-tuyen-host/).
+
+| Điều kiện | Hành vi |
+|---|---|
+| Flag `TEACHER_SITE_ENABLED` | **Mặc định ON** (`!== "false"`, `lib/flags.ts`) — FLIP 10/07/2026, Kiệt duyệt sau merge batch 1–4 |
+| Có role `TEACHER` (kể cả kiêm nhiệm) vào `giaovien.satarobo.vn` | Vào site GV — clean URL rewrite nội bộ (`/lich` → `/teacher/lich`) |
+| **GV thuần** (role nhân sự duy nhất là `TEACHER`) đăng nhập `admin.satarobo.vn` | Bị chuyển sang site GV (`redirectHost teacher /` 307) |
+| **GV kiêm nhiệm** (TEACHER + CENTER_MANAGER/HR/…) | **Vẫn ở admin** (`isTeacherOnly = false`) — không bị đá |
+| Staff khác (không có TEACHER) vào `giaovien` | Đá về `admin /dashboard` (307) |
+| PARENT vào `giaovien` | Đá về `portal /` (307) |
+| Flag OFF (rollback) | Host giaovien bounce về admin; GV tiếp tục làm việc trên admin — **không đổi hành vi cũ** |
+
+```mermaid
+flowchart TD
+    GV(["Request của GV"]) --> HOST{"Host?"}
+    HOST -->|"giaovien.satarobo.vn"| FLAG{"TEACHER_SITE_ENABLED?"}
+    FLAG -->|"OFF"| ADM0["Bounce về admin /dashboard\n(PARENT → portal)"]
+    FLAG -->|"ON"| ROLE{"Có role TEACHER?"}
+    ROLE -->|"Có — kể cả kiêm nhiệm"| SITE["Site GV ✅\nrewrite /teacher/*"]
+    ROLE -->|"Staff khác"| ADM1["redirectHost admin /dashboard (307)"]
+    ROLE -->|"PARENT"| POR["redirectHost portal / (307)"]
+    HOST -->|"admin.satarobo.vn"| ONLY{"GV THUẦN?\n(chỉ TEACHER, flag ON)"}
+    ONLY -->|"Đúng"| SITE2["redirectHost teacher / (307)"]
+    ONLY -->|"Kiêm nhiệm"| STAY["Ở lại admin"]
+```
+
+Ngoài `decideRoute`, layout `app/(teacher)/teacher/layout.tsx` **gate lại 3 tầng** (defense-in-depth): (1) chưa login → `/login`; (2) flag OFF → về `/dashboard` (staff) hoặc `/portal` (PARENT); (3) không có role `TEACHER` → về đúng khu. Sau đó check liveness (disable user / soft-delete / bump `tokenVersion` → logout ngay request kế tiếp).
+
+:::tip[Rollback nhanh]
+Đặt env `TEACHER_SITE_ENABLED="false"` trên Vercel + redeploy — **không cần revert code**. Site GV đóng, GV quay lại làm việc trên admin y như trước (2-phase, xem comment `isTeacherSiteEnabled()` trong `lib/flags.ts`).
+:::
+
+:::note[Khu nội bộ — noindex]
+`proxy.ts` gắn `X-Robots-Tag: noindex` cho cả host admin **và** teacher (`withAdminHeaders`). Trên localhost/preview (không có subdomain), site GV dùng path thật `/teacher/*` không rewrite; proxy dev-mirror vẫn chuyển GV thuần từ `/dashboard` sang `/teacher`.
+:::
+
+## Danh sách trang (14 trang + 1 route PDF)
+
+Điều hướng trong từng trang đi **thuần server qua `searchParams`** (`?classId=`, `?sessionId=`, `?view=`…) — không cần route động, link chỉ-query chạy đúng cả trên host giaovien (clean URL) lẫn localhost.
+
+| Route | Trang | Mô tả | Nguồn dữ liệu chính |
+|---|---|---|---|
+| `/teacher` | Tổng quan | Banner nhắc điểm danh trước giờ học · 3 StatCard (lớp phụ trách / buổi chưa điểm danh / chưa nhận xét) · lớp dạy hôm nay · việc tồn 30 ngày · bài tập đang mở | `scopedDb` theo `assignedClassIds`, `Attendance`, `summarizeSessionFeedback` |
+| `/teacher/lop` | Lớp của tôi | 3 mức: danh sách lớp → buổi của lớp → **roster điểm danh 6 nhãn** | `withMakeupException`, `buildSessionAttendanceRows`, `saveClassAttendanceAction` |
+| `/teacher/lich` | Lịch làm việc | **3 view Tháng / Tuần / Danh sách** (`?view=thang\|tuan\|ds`) + toolbar lọc (Lớp & Trial / trạng thái / tìm kiếm) + chip sự kiện; nút **"Hoàn tất buổi"** + **"Đề xuất sửa giáo án"** | `ClassSession` (kèm buổi dạy thay/dạy bù), overlay Trial + ca làm + ngày nghỉ (`lib/lms/teacher-schedule`) |
+| `/teacher/nhan-xet` | Nhận xét buổi học | 3 mức: lớp → buổi 14 ngày gần (badge "đã nhận xét x/y HV") → nhận xét + chấm sao từng HV đi học | `StudentSessionFeedback`, action `saveSessionFeedback` |
+| `/teacher/cham-bai` | Bài tập & kiểm tra | Bảng bài **đã giao** ở lớp mình (7 cột) → chi tiết roster nộp → chấm nhanh / chấm rubric; nút **"Giao bài"** (dialog) | `Assignment`/`AssignmentSubmission`; tái dùng `gradeSubmission(Rubric)` của admin; `assignTemplateAction` |
+| `/teacher/tai-lieu` | Thư viện tài liệu | Bảng theo **khoá học GV đang dạy** (buổi/giáo án/bài tập) → bài giảng khung chương trình: tài liệu (`Document`) + SCORM | `Curriculum` ACTIVE, `Document`, SCORM (khi flag `SCORM_ENABLED` ON) |
+| `/teacher/trial` | Danh sách Trial | HV học thử **nhóm theo ngày + khung giờ** (own-rows theo `teacherId`) → phiếu đánh giá buổi + **phiếu rubric 8.0** | `lib/lms/teacher-schedule`, model `TrialRubricEval` |
+| `/teacher/trial/pdf/[enrollmentId]` | (route handler) | **Xuất PDF** phiếu rubric — chỉ HV trải nghiệm của chính GV, phải **lưu phiếu trước** | `@react-pdf/renderer`, `getTeacherTrialRubricContext` |
+| `/teacher/hoc-vien` | Hồ sơ học viên | Grid HV các lớp mình → hồ sơ: chuyên cần / năng lực học bạ / bài tập / nhận xét gần đây (chỉ đọc) | `attendanceSummary`, `ReportCard`, `AssignmentSubmission` |
+| `/teacher/hoc-ba` | Học bạ | Danh sách ghi danh lớp mình → **editor tái dùng `ReportCardEditor` của admin**; GV chỉ soạn/nộp (`capabilities = ["manage"]`), duyệt/phát hành làm trên admin | `ReportCard`; action `saveReportCardAction`/`transitionReportCardAction` của admin |
+| `/teacher/hoan-thanh` | Hoàn thành khoá | **READ-ONLY**: tiến độ buổi từng lớp → bảng HV (chuyên cần + trạng thái `CourseCompletion`) — RBAC v2 siết `completions:manage` khỏi TEACHER (QL xác nhận) | `CourseCompletion`, `Attendance` (batch, tránh N+1) |
+| `/teacher/anh-lop` | Ảnh lớp | Grid lớp → album gom ảnh **theo buổi** + badge trạng thái duyệt; GV upload → `PENDING` chờ QL duyệt (**consent C6.2** — tái dùng `uploadClassMedia` của admin, không viết luật consent riêng) | `ClassSessionMedia`, `resolveMediaUrls` |
+| `/teacher/bang-cong` | Bảng công | **4 StatCard** (Số ca · Buổi dạy · Tổng giờ công · Ngày nghỉ) + bảng chi tiết ca **gộp 3 loại**: Dạy (`ClassSession`) · Trải nghiệm (`TrialClassSession`) · Ca làm (`ShiftRegistration`); dialog "Yêu cầu chỉnh công" | `lib/lms/teacher-schedule` (own-rows), `createAdjustmentRequest` của admin |
+| `/teacher/scorm/play/[id]` | Trình chiếu bài giảng | **Mirror viewer SCORM/PDF của admin** — giữ nguyên gate `canOpenScorm` + `ScormAccessLog` + vé TTL 10 phút + watermark/blur; fail-gate → về `/teacher` | `ScormPackage`; flag `SCORM_ENABLED` (mặc định OFF) |
+| `/teacher/ho-so` | Hồ sơ cá nhân | Danh tính + cơ sở + lớp đang phụ trách (chỉ đọc) + đổi mật khẩu (tái dùng action `changePassword` của admin settings) | `User`, `Class` |
+
+:::note[Điểm danh 6 nhãn & học bù liên cơ sở]
+Panel điểm danh (`/teacher/lop` mức 3) cho GV đánh **4 trạng thái**: `PRESENT` / `LATE` / `ABSENT_EXCUSED` / `ABSENT_UNEXCUSED`; 2 nhãn còn lại `NEEDS_MAKEUP` / `MADE_UP` là **hệ suy** từ luồng học bù — đủ 6 nhãn SRS (xem [Điểm danh & Học bù](/lms/diem-danh-hoc-bu/)). Lịch/Lớp/Ảnh lớp đọc qua `withMakeupException(actor)` để GV **dạy bù/dạy thay liên cơ sở** vẫn thấy đúng buổi ở cơ sở khác — nhưng WHERE vẫn khoá theo `assignedClassIds`/`userId`, không lộ buổi của người khác.
+:::
+
+### "Hoàn tất buổi" & "Đề xuất sửa giáo án" (trang Lịch)
+
+- **Hoàn tất buổi** (`completeSessionAction`) — chỉ hiện khi flag `SESSION_LIFECYCLE_V2` ON (mặc định **OFF**): chuyển buổi `SCHEDULED`/`IN_PROGRESS` → `COMPLETED` theo state machine lifecycle v2; thiếu điểm danh → cảnh báo `needsConfirm`, GV bấm "Vẫn hoàn tất" mới đi tiếp.
+- **Đề xuất sửa giáo án** (`requestLessonChangeAction`) — GV gửi đề xuất chỉnh bài giảng của buổi → tạo `LessonChangeRequest` trạng thái OPEN; **Đào tạo (TRAINING) duyệt trên admin**, GV không tự sửa giáo án.
+
+## Phiếu đánh giá Trial — rubric 8.0
+
+Bộ tiêu chí **cố định trong code** (`lib/trial/rubric.ts`, không drive bằng DB), dùng chung cho form client + PDF server + action lưu:
+
+- **3 nhóm × 2 tiêu chí** (6 tiêu chí): Thái độ học tập (tập trung 1.5đ, tương tác 1.5đ) · Thao tác máy tính (bàn phím 1đ, bộ môn trải nghiệm 1đ) · Tư duy học tập (tiếp thu 1.5đ, logic 1.5đ). Mỗi tiêu chí chọn 1 trong 3 mức → **tổng tối đa 8.0**.
+- **Xếp loại**: ≥ 6.5 **Tốt** · ≥ 5 **Khá** · ≥ 3.5 **Trung bình** · còn lại **Cần cố gắng**. Nhận xét chung + "Định hướng của SataRobo" có văn mẫu prefill, GV chỉnh lại.
+- **Model mới `TrialRubricEval`** (`prisma/schema.prisma`): 1-1 với trial enrollment (`trialEnrollmentId @unique`), `scores Json` (criterionId → điểm), `totalScore`, `rank`, `generalComment`, `orientation`, `evaluatedById/Name`.
+- **Xuất PDF**: `GET /teacher/trial/pdf/[enrollmentId]` (`@react-pdf/renderer`, runtime nodejs) — guard own-teacher, phiếu chưa lưu → 404 "hãy lưu phiếu trước".
+
+Luồng Trial phía CRM (xếp lịch, convert) xem [Học thử (Trial)](/crm/hoc-thu/).
+
+## TeachUI — design system riêng của site GV
+
+Port từ bàn giao **TeachUI** (`satarobo-ui-giaovien`) về repo chính, giữ nguyên slug route tiếng Việt:
+
+- **Shell**: sidebar trái + topbar (thay top-nav ngang của admin) — `_components/app-shell.tsx`, nav 4 nhóm cấu hình ở `_components/nav-config.ts` (Tổng quan · Giảng dạy · Trial · Học viên & Học bạ · Ca & Chấm công).
+- **Cam-only**: cam `#F97316` là tone thương hiệu **duy nhất** (loại bỏ tím của admin), chỉ mang nghĩa "thương hiệu + hành động" (CTA, nav active, focus ring). Trạng thái ngữ nghĩa dùng thang riêng: emerald (thành công) / amber (chờ) / red (lỗi) / blue (thông tin).
+- **Token scoped**: toàn bộ CSS variables nằm dưới class `.teacher-root` trong `app/(teacher)/teacher/teacher.css` — **không đụng `:root`** → admin/portal/public giữ nguyên nhận diện cam+tím.
+- **Dark mode**: class `.dark` đặt trên chính `.teacher-root` (không phải `<html>`) — điều hướng client sang admin không bị dính nền tối; toggle Sáng/Tối ở topbar.
+- **Ràng buộc**: shadcn thuần — **không** Magic UI / Framer Motion / Recharts (ESLint chặn), và ESLint chặn import `@/lib/db` trần trong `app/(teacher)/**` (mọi read raw đi qua `scopedDb`/`withMakeupException` hoặc hàm `lib/**`).
+
+## Giới hạn quyền & bảo mật
+
+| Lớp | Cơ chế |
+|---|---|
+| Host | `decideRoute()` — chỉ role `TEACHER` vào host giaovien; layout gate lại 3 tầng + liveness |
+| Lớp/buổi | `actor.assignedClassIds` là ranh giới **cấp lớp** (chặt hơn cấp cơ sở) — guard trước mọi query chi tiết, chống IDOR đổi `classId`/`sessionId` trên URL |
+| Cơ sở | `scopedDb(actor)` cách ly cơ sở (xem [scopedDb](/auth/scoped-db/)); riêng buổi dạy bù/dạy thay đi qua `withMakeupException` |
+| Hành động ghi | Tái dùng action admin đã gate sẵn (`gradeSubmission`, `saveReportCardAction`, `uploadClassMedia`, `createAdjustmentRequest`…) + capability riêng `assignments:assign-own` cho "Giao bài" |
+| PII (câu 46) | Không SĐT/email/tên phụ huynh, không `studentPhone` trong payload client; riêng Trial **ẩn hẳn phụ huynh** (chỉ tên HV + năm sinh + khoá quan tâm). URL teacher/admin cho phép `studentId` — chỉ portal cấm |
+| Kiểm chứng | `route-policy.test.ts` (tổ hợp host × role) + e2e PII `tests/e2e/teacher/teacher-site-pii.spec.ts` + job CI **`e2e-teacher`** ("E2E site GV #06", browser + prebuilt server, flag ON) |
+
+:::caution[TEACHER ≠ TRAINING]
+Hệ thống có **9 role**, trong đó `TRAINING` (Đào tạo) quản lý **toàn bộ LMS** (curriculum, SCORM, ngân hàng câu hỏi, thư viện đầu bài) — còn `TEACHER` chỉ thao tác trên **lớp mình được giao**: giao đầu bài có sẵn (`assignments:assign-own`, không tạo template mới), soạn/nộp học bạ (không duyệt), gửi yêu cầu chỉnh công (không tự sửa), đề xuất sửa giáo án (TRAINING duyệt), xem tiến độ hoàn thành khoá (QL xác nhận). TRAINING **không** vào site GV trừ khi kiêm role TEACHER.
+:::
+
+:::note[Backlog đã ghi nhận trong code]
+"Đơn từ" của TeachUI **chưa có** trên site thật (cần model mới — batch 2, xem `nav-config.ts`); nút "Đề xuất hoàn thành" của mock trang Hoàn thành khoá cũng là backlog (cần chốt model/quyền).
+:::
+
+## Xem thêm
+
+- [Định tuyến host × role](/auth/dinh-tuyen-host/) — ma trận `decideRoute()` đầy đủ 5 host.
+- [Điểm danh & Học bù](/lms/diem-danh-hoc-bu/) — 6 nhãn, luồng makeup liên cơ sở.
+- [Bài tập, Kỹ năng & Rubric](/lms/bai-tap-ky-nang/) — template, chấm rubric phía admin.
+- [Đánh giá năng lực & Học bạ](/lms/danh-gia-hoc-ba/) — vòng đời ReportCard mà GV tham gia khâu soạn/nộp.
+- [SCORM Runtime & Ingest](/lms/scorm/) — nền tảng viewer được mirror sang site GV.

@@ -18,6 +18,8 @@ sidebar:
 | Rubric 6 tiêu chí + tính điểm | `lib/rubric/criteria.ts` |
 | DomainEvent handler giao bài tự động | `lib/events/handlers/homework-assign.ts` |
 | Server Actions CRUD + chấm bài (admin) | `app/(admin)/admin/assignments/_actions.ts` |
+| Copy field template → data tạo Assignment (THUẦN) | `lib/assignments/template.ts` → `templateToAssignmentData` |
+| Site GV — GV giao template + chấm bài | `app/(teacher)/teacher/cham-bai/` (`_actions.ts` · `_components/assign-dialog.tsx` · `grade-form.tsx`) |
 | Schema chính | `prisma/schema.prisma` — cụm E5 (Assignment) và C3 (Rubric) |
 
 ---
@@ -234,6 +236,25 @@ Luồng:
 ```
 
 `cloneQuestionForAssignment` sao chép nguyên field câu hỏi (type/text/explanation/imageUrl/difficulty/tags/`curriculumId`/`courseId`/`points`/`timeLimitSec`/`lessonId`/correctAnswer/isPublic/notes) + `choices` (order/text/isCorrect/imageUrl). GV mở lớp sẽ thấy bài `DRAFT` sẵn để rà rồi `publish`.
+
+### GV giao bài từ site GV — `assignTemplateAction` (#06 L6)
+
+Ngoài đường tự sinh khi tạo lớp ở trên, GV **tự giao** một template cho lớp mình ngay trên **site giáo viên** `/teacher/cham-bai` (dialog "Giao bài" — `assign-dialog.tsx`, action `assignTemplateAction` @ `app/(teacher)/teacher/cham-bai/_actions.ts`):
+
+```
+GV chọn template (thư viện admin) + lớp mình + hạn nộp (tuỳ chọn)
+  → sinh Assignment status = PUBLISHED NGAY (khác admin: sinh DRAFT rồi publish riêng)
+  → templateToAssignmentData copy field + clone câu hỏi template (nếu có)
+  → tạo AssignmentSubmission NOT_SUBMITTED cho mọi HV active (skipDuplicates)
+  → writeAudit
+```
+
+**Quyền khoá 2 lớp:**
+
+1. `checkPermission("assignments:assign-own")` — capability **RIÊNG** của GV (matrix: `SUPER_ADMIN` · `CENTER_MANAGER` · `TEACHER`), tách khỏi `assignments:create` của Đào tạo — GV **không** soạn kho template, không sửa bài admin, chỉ được giao lại template có sẵn.
+2. `classId ∈ actor.assignedClassIds` — khoá **cấp LỚP** (không phải cấp cơ sở): GV chỉ giao vào lớp mình phụ trách, chống IDOR đổi `classId` từ client.
+
+Hạn nộp: input `"YYYY-MM-DD"` → **cuối ngày đó theo giờ VN** (`T23:59:59+07:00`); rỗng = không hạn. Ràng buộc `@@unique([classId, templateId])` vẫn áp — mỗi template tối đa 1 bài/lớp (giao trùng → lỗi). Chấm bài từ site GV **tái dùng** `gradeSubmission` / `gradeSubmissionRubric` của admin (`grade-form.tsx` import thẳng — gate quyền nằm trong action). Chi tiết site GV → [Site Giáo viên — tổng quan](/teacher/tong-quan/).
 
 ---
 

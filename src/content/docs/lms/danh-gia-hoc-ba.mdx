@@ -18,11 +18,17 @@ sidebar:
 | Tổng hợp kết quả (aggregate, pure + DB) | `lib/eval/aggregate.ts` |
 | Học bạ — logic thuần (pure, safe client) | `lib/lms/report-card-core.ts` |
 | Học bạ — DB layer + re-export core | `lib/lms/report-card.ts` |
+| Mốc kỳ học bạ buổi 5/12 (pure — #17) | `lib/lms/report-card-milestone.ts` |
+| Nhắc việc "học bạ kỳ chưa viết" (dashboard) | `lib/pending-tasks.ts` → `reportCardMilestone()` |
+| Data helper editor học bạ cho site GV | `lib/lms/report-card-editor-data.ts` |
 | Xuất PDF học bạ (@react-pdf) | `lib/pdf/report-card.tsx` |
+| Phiếu Trial rubric 8.0 + PDF (site GV) | `lib/trial/rubric.ts` · `lib/pdf/trial-eval.tsx` |
 | Kỹ năng robotics (labels + thang điểm) | `lib/lms/skills.ts` |
 | Feature flag | `lib/flags.ts` → `isEvalV2Enabled()` |
 | Admin UI — form/rounds/kết quả | `app/(admin)/admin/evaluations/` |
 | Admin UI — học bạ + tiêu chí | `app/(admin)/admin/report-cards/` |
+| Site GV — GV nhập học bạ lớp mình | `app/(teacher)/teacher/hoc-ba/page.tsx` |
+| Site GV — phiếu Trial + xuất PDF | `app/(teacher)/teacher/trial/` (`_actions.ts` · `pdf/[enrollmentId]/route.ts`) |
 | Portal — HV đánh giá GV | `app/(portal)/portal/danh-gia-gv/` |
 | Portal — PH khảo sát trung tâm | `app/(portal)/portal/khao-sat/` |
 | Phiếu đánh giá buổi (SESSION_EVAL) — logic | `lib/eval/session-eval.ts` · `session-eval-actions.ts` |
@@ -387,6 +393,19 @@ const existing = await tx.evalResponse.findFirst({
 
 ---
 
+## 5C. Phiếu đánh giá Trial — rubric thang 8.0 (site GV)
+
+Khác `SESSION_EVAL` (form động qua `EvalForm`), phiếu đánh giá **buổi trải nghiệm** dùng bộ rubric **CỐ ĐỊNH trong code** (`lib/trial/rubric.ts`): 3 nhóm × 2 tiêu chí (Thái độ học tập · Thao tác máy tính · Tư duy học tập), mỗi tiêu chí chọn 1 trong 3 mức điểm, tổng tối đa `RUBRIC_MAX = 8`. Xếp loại theo `rankOf(total)`: **Tốt** ≥ 6.5 · **Khá** ≥ 5 · **Trung bình** ≥ 3.5 · còn lại **Cần cố gắng**.
+
+Kết quả lưu vào model **`TrialRubricEval`** (`trialEnrollmentId @unique` — 1 phiếu/ghi danh trải nghiệm; `scores` JSON `criterionId → points`, `totalScore`, `rank`, `generalComment`, `orientation`, `evaluatedBy*`). Tổng điểm + xếp loại **tính lại ở server** (`saveTrialRubricAction` — không tin client); điểm mỗi tiêu chí phải ∈ mức hợp lệ của rubric.
+
+- GV nhập phiếu tại **site GV** `/teacher/trial` — guard `trials:feedback` + own-teacher (`getTeacherTrialRubricContext` trả `null` nếu không phải HV trải nghiệm của GV).
+- Xuất PDF: `GET /teacher/trial/pdf/[enrollmentId]` (`lib/pdf/trial-eval.tsx`) — chỉ khi phiếu **đã lưu** (chưa lưu → 404 "hãy lưu phiếu trước").
+
+Chi tiết UI/luồng site GV → xem [Site Giáo viên — tổng quan](/teacher/tong-quan/).
+
+---
+
 ## 6. Học bạ (ReportCard)
 
 ### State machine `ReportCardStatusValue`
@@ -420,18 +439,45 @@ export const REPORT_CARD_TRANSITIONS: Record<ReportCardStatusValue, TransitionRu
 - `capability=review` → QL/Đào tạo duyệt, trả lại, thu hồi.
 - `reasonRequired=true` → `reason` bắt buộc không rỗng (trả lại + thu hồi).
 
-Nội dung học bạ (fields text) chỉ được sửa ở `DRAFT` hoặc `RECALLED` (`isReportCardEditable`).
+Nội dung học bạ (fields text) chỉ được sửa ở `DRAFT` hoặc `RECALLED` (`isReportCardEditable`). **#17 Gap 3 (câu 55)** siết thêm theo capability qua `canEditReportCardContent` (pure, `report-card-core.ts`):
 
-### T5 scope — cách ly cơ sở
+```ts
+// lib/lms/report-card-core.ts — #17 Gap3
+export function canEditReportCardContent(
+  status: ReportCardStatusValue,
+  capabilities: ReportCardCapability[],
+): boolean {
+  if (!isReportCardEditable(status)) return false;
+  const required: ReportCardCapability = status === "RECALLED" ? "review" : "manage";
+  return capabilities.includes(required);
+}
+```
+
+| Trạng thái | Ai sửa được nội dung |
+|---|---|
+| `DRAFT` (mới) | cần `manage` — GV nhập |
+| `RECALLED` (từng phát hành, đã thu hồi) | cần `review` — **chỉ QL cơ sở / Đào tạo / Admin**; GV (manage-only) bị chặn với thông báo "Học bạ đã phát hành & thu hồi — chỉ Quản lý cơ sở hoặc Đào tạo được sửa lại" |
+| `PENDING_REVIEW` / `PUBLISHED` | khoá hoàn toàn (`isReportCardEditable = false`) |
+
+`saveReportCardAction` gọi rule này ở tầng action — "sửa-sau-phát-hành" luôn qua tay người duyệt.
+
+### T5 scope — cách ly cơ sở + carve-out câu 20
 
 ```ts
 // lib/lms/report-card-core.ts
 export function checkEnrollmentScope(input: {
   actor: ScopeActor; centerId: string | null; classId: string; capabilities: ReportCardCapability[];
+  // #04 carve-out câu 20: cơ sở HIỆN TẠI của HV — CHỈ đường ĐỌC truyền vào
+  receivingCenterId?: string | null;
 }): { ok: boolean; error?: string } {
   if (actor.isSuperAdmin || actor.isHoLevel) return { ok: true };
   // Mọi vai khác: centerId của lớp phải ∈ actor.visibleCenterIds
   if (!centerId || !actor.visibleCenterIds.includes(centerId)) {
+    // Carve-out câu 20 (READ-only): học bạ ngoài cơ sở NHƯNG HV hiện thuộc cơ sở
+    // actor quản lý (đã chuyển về) → cho XEM.
+    if (receivingCenterId && actor.visibleCenterIds.includes(receivingCenterId)) {
+      return { ok: true };
+    }
     return { ok: false, error: "Học bạ ngoài phạm vi cơ sở của bạn" };
   }
   // GV (capability=manage only, KHÔNG review): classId phải ∈ actor.assignedClassIds
@@ -442,6 +488,41 @@ export function checkEnrollmentScope(input: {
   return { ok: true };
 }
 ```
+
+:::note[Carve-out câu 20 — QL cơ sở TIẾP NHẬN được XEM học bạ cũ (#04, 2 QL đã ký)]
+HV **chuyển cơ sở** → QL cơ sở tiếp nhận được **XEM** học bạ cũ của HV (gồm phần làm ở cơ sở cũ), là **ngoại lệ duy nhất** của cách ly T5. Cơ chế: trang xem học bạ (`/admin/report-cards/[enrollmentId]`) truyền `receivingCenterId = Student.centerId` (cơ sở **hiện tại** của HV, lấy qua `getEnrollmentContext().studentCurrentCenterId`). **Đường GHI** (save / nộp / duyệt / thu hồi trong `_actions.ts`) **KHÔNG truyền** tham số này → quyền SỬA vẫn cách ly như cũ (cơ sở cũ + Đào tạo).
+
+`ReportCard` đã vào `SCOPED_MODELS` (#03 Pha B) nhưng `checkEnrollmentScope` vẫn là cổng scope TAY cho đường đọc **raw `db`** — cố ý giữ để carve-out hoạt động; migrate các call-site này sang `scopedDb` sẽ giết carve-out (ghi chú ngay trong code).
+:::
+
+### Mốc kỳ học bạ — buổi 5 & buổi 12 (#17 Gap 1, câu 55)
+
+Yêu cầu nghiệp vụ: *"Giáo viên hoàn thiện đánh giá mỗi buổi, thực hiện viết đánh giá ở BUỔI 5 và BUỔI 12."* Mô hình hoá **KHÔNG đổi schema** (`lib/lms/report-card-milestone.ts` — pure):
+
+```ts
+// lib/lms/report-card-milestone.ts
+export const REPORT_CARD_MILESTONES = [5, 12] as const;
+export function milestonePeriodKey(m: ReportCardMilestone): string {
+  return `SESSION_${m}`; // khoá kỳ cố định lưu trong periodComments[].period
+}
+```
+
+- `ReportCard.enrollmentId` là `@unique` (1 bản/ghi danh) — thay vì bỏ unique + migration 2 pha, hai kỳ được **cố định khoá `SESSION_5` / `SESSION_12`** ngay trong `periodComments` (JSON). Dữ liệu cũ (period tự do) không vỡ — `isMilestonePeriod` phân biệt kỳ chuẩn với period tự do.
+- **"Đạt buổi N"** = lớp đã có N buổi `COMPLETED` (`ClassSession` không có số thứ tự buổi; buổi `CANCELLED` không tính — buổi bù là `ClassSession` riêng sinh cuối lịch).
+- `ensureMilestonePeriods(completedSessions, periodComments)` — form editor **luôn hiện sẵn** ô nhập cho mọi mốc đã đạt (GV thấy đúng 2 ô "buổi 5"/"buổi 12", không phải tự thêm giai đoạn); period tự do cũ giữ ở cuối. Cả trang admin lẫn site GV đều dùng.
+- `missingMilestoneComments(completed, periodComments)` — mốc đã đạt nhưng nhận xét còn trống = "việc chưa xong".
+
+**Nhắc việc trên dashboard** (`lib/pending-tasks.ts` → `reportCardMilestone()`): nhóm task `report_card_milestone` — *"Học bạ kỳ chưa viết (buổi 5 / buổi 12)"*. GV thấy lớp **mình** dạy (teacher/assistant); quản lý thấy lớp trong cơ sở mình. Đạt buổi 12 mà kỳ buổi 5 vẫn trống → đánh dấu `overdue`. Lưu ý fix kèm: lọc ghi danh dùng `ENROLLMENT_ACTIVE_STATUS_LIST` (CONFIRMED/STUDYING/PAUSED/…) thay vì status `"ACTIVE"` trần — `ACTIVE` là status **legacy**, lọc trần sẽ bỏ sót gần hết ghi danh thật (đã vá).
+
+### Nhập học bạ từ site GV (`/teacher/hoc-ba`)
+
+GV nhập học bạ ngay trên **site giáo viên** (câu 55): danh sách ghi danh các lớp mình (kèm trạng thái học bạ + mốc buổi 5/12) → editor **tái dùng** `ReportCardEditor` + server actions của admin (`saveReportCardAction` / `transitionReportCardAction` — gate nằm trong action). Điểm khác admin:
+
+- Gác ĐỌC chống IDOR: `enrollment.classId` PHẢI ∈ `actor.assignedClassIds` trước khi assemble data.
+- Data đọc raw đi qua helper `lib/lms/report-card-editor-data.ts` (app/(teacher) không được import `@/lib/db` trần — ESLint R6-F1).
+- GV capabilities = `["manage"]` (KHÔNG `review`) — duyệt/phát hành vẫn làm trên admin; học bạ `PENDING_REVIEW`/`PUBLISHED` mở read-only, `RECALLED` chỉ QL/Đào tạo sửa lại (`canEditReportCardContent`).
+
+Chi tiết site GV → [Site Giáo viên — tổng quan](/teacher/tong-quan/).
 
 ---
 
@@ -620,3 +701,5 @@ Font: `NotoSans-Regular.ttf` / `NotoSans-Bold.ttf` từ `public/fonts/` (hỗ tr
 | Học bạ học viên | [`/admin/report-cards/`](/admin/hoc-vien/) | GV nhập, QL duyệt, phát hành |
 | Tiêu chí năng lực theo khóa | `/admin/report-cards/criteria/` | Đào tạo cấu hình `ReportCardCriterion` |
 | Hồ sơ học viên (xem học bạ) | `/admin/hoc-vien/[id]/` | Xem danh sách học bạ của 1 HV |
+| Site GV — học bạ lớp mình | [`/teacher/hoc-ba`](/teacher/tong-quan/) | GV nhập/nộp (capability `manage`); mốc buổi 5/12 |
+| Site GV — phiếu Trial rubric 8.0 | [`/teacher/trial`](/teacher/tong-quan/) | GV nhập phiếu + xuất PDF (`TrialRubricEval`) |

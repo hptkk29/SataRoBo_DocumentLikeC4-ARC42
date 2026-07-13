@@ -326,6 +326,13 @@ export async function recordInstallmentPlan(params: {
   // ...validate: tổng 2 đợt === totalAmount, dot2Amount > 0 → bắt buộc dueDate
   await db.$transaction(async (tx) => {
     await tx.orderInstallment.deleteMany({ where: { orderId } }); // ghi đè hoàn toàn
+    // K3 (S1-fix double-write) — kế hoạch 2 đợt là NGUỒN SỰ THẬT về tiền của đơn:
+    // xoá mềm MỌI Payment auto cũ ([auto:order-confirm] + [auto:order-installment:dotN]
+    // của lần lưu trước) TRƯỚC khi dựng lại — chặn cộng đôi "đã nộp" & no-op khi sửa đợt.
+    await tx.payment.updateMany({
+      where: { orderId, deletedAt: null, note: { contains: "[auto:" } },
+      data: { deletedAt: now },
+    });
     await tx.orderInstallment.create({
       data: { orderId, soDot: 1, amount: dot1Amount,
         status: dot1Amount > 0 ? "PAID" : "PENDING",
@@ -356,6 +363,8 @@ export async function recordInstallmentPlan(params: {
 
 > **Ghi tiền hợp nhất (S1):** đợt 1 đã thu ghi thẳng `Payment(saleStatus=RECORDED)` qua `ensureOrderPaymentRecorded` (idempotent theo `(orderId, soDot)`) → Ledger-A (Payment) khớp Ledger-B (OrderInstallment). Xem [Thanh toán & Biên lai](/sis-finance/thanh-toan-bien-lai/).
 
+> **Vá cộng đôi "đã nộp" (K3):** khi đơn đã `CONFIRMED` (có khoản auto `[auto:order-confirm]` = full tổng) rồi mới lưu kế hoạch 2 đợt, hoặc khi sửa lại số tiền đợt — bước xoá mềm `[auto:*]` ở trên đảm bảo sổ Payment luôn được dựng lại **từ kế hoạch trả góp** (nguồn sự thật), không còn cộng trùng. Đơn cũ bị cộng đôi được data-fix bằng migration `20260630000100_cleanup_duplicate_auto_payments` (idempotent). Chi tiết + unit test PAY-DEDUP: [Thanh toán & Biên lai §1.5](/sis-finance/thanh-toan-bien-lai/#15-k3--vá-cộng-đôi-đã-nộp-kế-hoạch-trả-góp-là-nguồn-sự-thật).
+
 > **Nhắc nợ (R7-04 / QĐ-O7):** `reminderDays` (số ngày trước `dueDate`) lưu trên từng `OrderInstallment`. `null` → Vercel Cron đọc `SystemSetting` default = 14 ngày. Trường `lastReminderAt` chặn nhắc trùng (1 nhắc/ngày).
 
 ### Đánh dấu đợt 2 đã đóng (`markInstallmentPaid`)
@@ -383,9 +392,30 @@ export async function markInstallmentPaid(
 }
 ```
 
+### Badge suy diễn tiến độ trả góp — `deriveInstallmentBadge`
+
+`lib/orders/status.ts` (K3) thêm badge **suy diễn** từ các dòng `OrderInstallment` — KHÔNG thêm giá trị `OrderStatus` mới (tránh migration + sửa state machine):
+
+```ts
+// lib/orders/status.ts
+export function deriveInstallmentBadge(installments: InstallmentBadgeInput[]): InstallmentBadge | null {
+  const dot1 = installments.find((i) => i.soDot === 1);
+  const dot2 = installments.find((i) => i.soDot === 2);
+  if (!dot2) return null; // không phải kế hoạch 2 đợt
+  if (dot2.status === "PENDING") {
+    return dot1?.status === "PAID"
+      ? { label: "Đã đóng đợt 1", color: "emerald" }
+      : { label: "Trả góp 2 đợt", color: "amber" };
+  }
+  return null; // cả 2 đợt PAID → trạng thái đơn đã đủ thông tin
+}
+```
+
+Danh sách đơn (`queryOrders`) select thêm `installments: { soDot, status }` để hiển thị badge này ở list/detail (đồng bộ cả UI leads/orders/convert).
+
 ### Duyệt kế hoạch 2 đợt — `installmentApprovalStatus`
 
-Kế hoạch **có đợt 2** phải được **CENTER_MANAGER / SUPER_ADMIN** duyệt (quyền `installments:approve`) trước khi tiền đợt 2 được tính vào sổ hợp nhất (`Payment`). Trạng thái duyệt lưu trên `Order`:
+Kế hoạch **có đợt 2** phải được duyệt (quyền `installments:approve`) trước khi tiền đợt 2 được tính vào sổ hợp nhất (`Payment`). Trạng thái duyệt lưu trên `Order`:
 
 ```prisma
 enum InstallmentApprovalStatus { PENDING_APPROVAL  APPROVED  REJECTED }
@@ -402,9 +432,18 @@ model Order {
 
 | Hàm | Quyền | Tác dụng |
 |---|---|---|
-| `requestInstallmentApproval` | — (Sale) | `PENDING_APPROVAL` + audit `INSTALLMENT_APPROVAL_REQUEST` |
+| `requestInstallmentApproval` | `orders:manage` (Sale — gate ở wrapper) | `PENDING_APPROVAL` + audit `INSTALLMENT_APPROVAL_REQUEST` |
 | `approveInstallmentPlan` | `installments:approve` | `APPROVED` + ghi bù `Payment` đợt 2 nếu đã PAID; audit |
 | `rejectInstallmentPlan` | `installments:approve` | `REJECTED` (reason **bắt buộc**) + audit |
+
+**Gate theo cờ `RBAC_V2_ENABLED` (#17/#09):** trước đây approve/reject **chỉ** gate bằng `assertCan` (matrix v1) bên trong lib → không theo cờ, không sinh shadow-diff — mọi thay đổi quyền ở v2 vô hiệu trên đường này. Nay gate **chính** là `checkPermission("installments:approve")` đặt ở wrapper server action `app/(admin)/admin/orders/_components/_installment-approval-actions.ts` (nơi đã có auth + `resolveActor` + `scopedDb` chống IDOR, và là nơi cờ `RBAC_V2_ENABLED` có hiệu lực + sinh shadow-diff); `assertCan` trong lib giữ lại làm **lớp phòng thủ** cho caller gọi thẳng lib (e2e).
+
+Role có `installments:approve`:
+
+| Matrix | Role |
+|---|---|
+| v1 (`lib/auth/permissions.ts`) | `SUPER_ADMIN` · `CENTER_MANAGER` · `ACCOUNTANT` (thêm ACCOUNTANT để sau flip kế toán Hội sở không qua được gate v2 rồi bị chính lib chặn) |
+| v2 (`prisma/seed-roles.ts`) | `HO_ACCOUNTANT` — chuyển khỏi `CENTER_MANAGER` (tiền & kho quản lý tập trung, đề xuất scope §3.3) |
 
 ---
 
@@ -562,7 +601,7 @@ export const orderCreateManualSchema = z.object({
 |---|---|
 | `orders:view` | `queryOrders` — xem danh sách |
 | `orders:manage` | `createOrderManualAction`, `changeOrderStatusAction`, `updateOrderNoteAction`, `recordOrderInstallmentsAction`, `markOrderInstallmentPaidAction`, `sendManualOrderEmailAction` |
-| `installments:approve` | `approveInstallmentPlan`, `rejectInstallmentPlan` — duyệt/từ chối kế hoạch trả góp 2 đợt (CENTER_MANAGER / SUPER_ADMIN) |
+| `installments:approve` | `approveInstallmentPlanAction`, `rejectInstallmentPlanAction` — duyệt/từ chối kế hoạch trả góp 2 đợt; gate `checkPermission` theo cờ `RBAC_V2_ENABLED` (v1: SUPER_ADMIN / CENTER_MANAGER / ACCOUNTANT · v2: HO_ACCOUNTANT) |
 
 Scope cơ sở được kiểm tra qua `passesScope("Order", order, actor)` trước mọi mutation — ngăn IDOR chéo cơ sở (R7-00 AC4).
 

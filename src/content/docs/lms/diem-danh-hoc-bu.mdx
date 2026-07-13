@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-> Tài liệu này mô tả **engine & domain logic** của subsystem Điểm danh và Học bù. Mọi mô tả lấy trực tiếp từ `lib/lms/attendance-record.ts`, `lib/lms/attendance-rate.ts`, `lib/lms/makeup.ts`, `lib/lms/makeup-service.ts`, và `lib/makeup/service.ts`. Giao diện admin (form điểm danh, bảng học bù) xem [/admin/lop-lich-hoc/](/admin/lop-lich-hoc/). Cấu trúc chương trình/buổi học xem [/lms/chuong-trinh-buoi-hoc/](/lms/chuong-trinh-buoi-hoc/).
+> Tài liệu này mô tả **engine & domain logic** của subsystem Điểm danh và Học bù. Mọi mô tả lấy trực tiếp từ `lib/lms/attendance-record.ts`, `lib/lms/attendance-rate.ts`, `lib/lms/attendance-edit-policy.ts`, `lib/lms/makeup.ts`, `lib/lms/makeup-service.ts`, và `lib/makeup/service.ts`. Giao diện admin (form điểm danh, bảng học bù) xem [/admin/lop-lich-hoc/](/admin/lop-lich-hoc/); điểm danh 6 nhãn trên **site giáo viên** xem mục 2C. Cấu trúc chương trình/buổi học xem [/lms/chuong-trinh-buoi-hoc/](/lms/chuong-trinh-buoi-hoc/).
 
 ## Vị trí code
 
@@ -13,9 +13,13 @@ sidebar:
 |---|---|
 | `lib/lms/attendance-record.ts` | Ghi điểm danh — upsert + tạo `MakeupNeed` + audit |
 | `lib/lms/attendance-rate.ts` | Tính tỉ lệ chuyên cần (THUẦN, không DB) |
+| `lib/lms/attendance-edit-policy.ts` | **#16** — quyết định THUẦN đánh mới (mark) vs sửa/hồi tố (edit) + cửa sổ 7 ngày |
+| `lib/labels.ts` | `ATTENDANCE_LABELS` + `attendanceLabel()` — map status/makeup → **6 nhãn** hiển thị |
 | `lib/lms/makeup.ts` | State machine `MakeupNeedStatus` + guard tiến độ (THUẦN) |
 | `lib/lms/makeup-service.ts` | CRUD vòng đời học bù (lớp `MakeupError`, `requestMakeup`, `scheduleMakeup`, `completeMakeup`) |
 | `lib/makeup/service.ts` | **Cụm B1 / R7-08** — gợi ý buổi bù liên cơ sở, xếp lịch có re-check sức chứa trong transaction |
+| `app/(admin)/admin/attendance/_actions.ts` | `markAttendance` (admin) — gate #16 + audit sửa hồi tố + báo GV |
+| `app/(teacher)/teacher/lop/_actions.ts` · `_components/attendance-panel.tsx` | Điểm danh 6 nhãn trên **site GV** (câu 50) + học bù liên cơ sở (câu 47) |
 
 ---
 
@@ -39,6 +43,24 @@ Trường `makeupStatus` (kiểu `MakeupStatus`) trên bảng `Attendance` theo 
 | `NONE` | Mặc định — buổi không cần bù |
 | `NEEDS_MAKEUP` | Vắng, chờ xếp buổi bù |
 | `MADE_UP` | Đã học bù xong (tính như có mặt khi cần) |
+
+### 6 nhãn hiển thị — `attendanceLabel()` (`lib/labels.ts`)
+
+UI (site GV, báo cáo) không hiển thị enum thô mà map `(status, makeupStatus, sessionStatus)` → 1 trong **6 nhãn** (+ nhãn buổi hủy), ưu tiên: buổi hủy > đã học bù > chờ học bù > trạng thái điểm danh:
+
+| Nhãn (`ATTENDANCE_LABELS`) | Hiển thị | Tone | Tính có mặt? |
+|---|---|---|---|
+| `PRESENT` | Có mặt | green | ✅ |
+| `LATE` | Đi muộn | amber | ✅ |
+| `ABSENT_EXCUSED` | Vắng có phép | blue | ❌ |
+| `ABSENT_UNEXCUSED` | Vắng không phép | red | ❌ |
+| `NEEDS_MAKEUP` | Chờ học bù | amber | ❌ |
+| `MADE_UP` | Đã học bù | purple | ✅ |
+| `CANCELLED` | Buổi học bị hủy | neutral | — (không tính) |
+
+:::note[Attendance đã SCOPED theo cơ sở (#04, flip 08/07)]
+`Attendance` đã vào `SCOPED_MODELS` (`lib/db-scope.ts`): `centerId` denormalize từ buổi/lớp ở **mọi đường tạo** (admin `markAttendance`, site GV `saveClassAttendanceAction`, `recordAttendance`, parent-requests). HO/SUPER thấy toàn bộ; actor cấp cơ sở chỉ thấy điểm danh cơ sở mình khi đọc qua `scopedDb`. Luồng makeup đọc `Attendance` qua raw `db` nên không cần vào `MAKEUP_EXCEPTION_MODELS`.
+:::
 
 ---
 
@@ -115,6 +137,57 @@ export async function recordAttendance(
 
 ---
 
+## 2B. Ai được SỬA điểm danh — `attendance:edit` (#16, Kiệt duyệt 07/07/2026)
+
+RBAC matrix (`lib/auth/permissions.ts`): `attendance:mark` = `TEACHER` · `SUPER_ADMIN` · `CENTER_MANAGER`; **`attendance:edit`** = `SUPER_ADMIN` · `CENTER_MANAGER` · **`SALES_CSM`** (CSKH — thêm ở #16, Phương án A; seed v2 còn cấp scope CENTER cho `CENTER_SALES_CSM` + RoleDef mới `CENTER_CLASS_MANAGER` — `prisma/seed-roles.ts`).
+
+Quyết định ghi tách thành hàm THUẦN `decideAttendanceWrite` (`lib/lms/attendance-edit-policy.ts`) — được `markAttendance` (admin) gọi:
+
+```ts
+// lib/lms/attendance-edit-policy.ts
+export const ATTENDANCE_RETRO_WINDOW_DAYS = 7;
+
+export function decideAttendanceWrite(params: {
+  canManage: boolean;            // GV chính/trợ giảng lớp, CM cùng cơ sở, SUPER_ADMIN
+  hasEditPermission: boolean;    // attendance:edit theo cơ sở (CSKH / Quản lý lớp học)
+  hasExistingAttendance: boolean;// buổi đã có bản ghi (SỬA) hay chưa (ĐÁNH MỚI)
+  sessionDate: Date;
+}): AttendanceWriteDecision
+```
+
+| Người thao tác | Quyền | Giới hạn thời gian |
+|---|---|---|
+| GV chính/trợ giảng lớp mình · `CENTER_MANAGER` cùng cơ sở · `SUPER_ADMIN` (`canManageSessionClass`) | đánh mới (`mark`) + sửa (`edit`) | **KHÔNG giới hạn** |
+| CSKH (`SALES_CSM`) / "Quản lý lớp học" (`CENTER_CLASS_MANAGER`) — chỉ có `attendance:edit` theo cơ sở | chỉ **SỬA/hồi tố** | trong **7 ngày** kể từ ngày học (`ATTENDANCE_RETRO_WINDOW_DAYS`); quá hạn → `WINDOW_EXPIRED`, phải nhờ QL cơ sở/HO/SUPER_ADMIN |
+| Còn lại | — | `FORBIDDEN` |
+
+Khi quyết định ra `mode = "edit"` (buổi **đã có** bản ghi), `markAttendance` còn (best-effort, không chặn lưu):
+
+1. Ghi `AuditLog` action `attendance.edited` với **snapshot before/after** toàn bộ record của buổi.
+2. `notifyTeacherAttendanceEdited` (`lib/notify/attendance.ts`) — báo GV đứng lớp biết điểm danh buổi mình bị người khác sửa.
+
+"ĐÁNH MỚI" (buổi chưa có bản ghi) KHÔNG audit/notify theo cơ chế này.
+
+---
+
+## 2C. Điểm danh 6 nhãn trên site GV (câu 50) + học bù liên cơ sở (câu 47)
+
+GV điểm danh lớp mình ngay trên **site giáo viên** `/teacher/lop` (panel `attendance-panel.tsx`, action `saveClassAttendanceAction` — `app/(teacher)/teacher/lop/_actions.ts`):
+
+- GV **đánh 4 status markable**: `PRESENT` / `LATE` / `ABSENT_EXCUSED` / `ABSENT_UNEXCUSED`; 2 nhãn còn lại (`NEEDS_MAKEUP` / `MADE_UP`) là **hệ suy** từ `makeupStatus` → đủ **6 nhãn** theo SRS. Status cũ 2-phase (`ABSENT`/`EXCUSED`) được `normalize()` về nhãn mới khi hiển thị.
+- Suy `makeupStatus` khi component không gửi tường minh (`deriveMakeup`): vắng **KHÔNG phép** (`ABSENT_UNEXCUSED`/`ABSENT`) → `NEEDS_MAKEUP` → gọi `createMakeupNeed` (idempotent, mục 5.1); vắng có phép / có mặt → `NONE`.
+- Lưu cả lớp 1 lần: upsert theo `(sessionId, studentId)` trong `$transaction` (lỗi giữa chừng rollback trọn lô) + audit 1 dòng/buổi + `notifyAttendanceForSession` báo PH (best-effort).
+
+**Bảo mật 3 lớp chống IDOR:**
+
+1. Nạp buổi qua `withMakeupException(actor)` — `ClassSession ∈ MAKEUP_EXCEPTION_MODELS` nên **GV dạy bù LIÊN cơ sở nạp được buổi ở cơ sở khác** (câu 47); buổi ngoài phạm vi → `null`.
+2. `isSessionOwnedByTeacher` (`lib/lms/session-ownership.ts`) — quyền sở hữu THẬT: lớp mình (`assignedClassIds`) / dạy thay (`substituteTeacherId`) / thực dạy (`actualTeacherId`).
+3. `checkPermission("attendance:mark", { classId, centerId })` — role có được điểm danh không (seed v2: `TEACHER` scope CLASS).
+
+HV học bù từ cơ sở khác hiện badge **"Học bù từ …"** (tên cơ sở gốc — field `makeupFromCenter`) ngay trong bảng điểm danh. ⚠️ Câu 46: payload client chỉ có tên HV — KHÔNG SĐT/email/contact PH. Chi tiết site GV → [Site Giáo viên — tổng quan](/teacher/tong-quan/).
+
+---
+
 ## 3. Tính tỉ lệ chuyên cần — `attendance-rate.ts`
 
 **File:** `lib/lms/attendance-rate.ts` — các hàm THUẦN (không truy cập DB), testable độc lập.
@@ -156,7 +229,7 @@ export function needsMakeup(status: AttendanceStatus): boolean {
 }
 ```
 
-> Lưu ý R7-08: khi `ABSENT_UNEXCUSED` được dùng đầy đủ, `needsMakeup` sẽ cần map thêm giá trị mới này. Hiện tại (2-phase migration bước A) logic cũ vẫn giữ nguyên.
+> Lưu ý R7-08: `needsMakeup()` (dùng bởi `recordAttendance`) vẫn chỉ map `ABSENT` cũ. Site GV đánh giá trị mới `ABSENT_UNEXCUSED` và **tự suy** `NEEDS_MAKEUP` qua `deriveMakeup` trong action của nó (mục 2C) — không đi qua `needsMakeup()`. Khi 2-phase migration hoàn tất, `needsMakeup` sẽ cần map thêm `ABSENT_UNEXCUSED`.
 
 ---
 
@@ -342,11 +415,12 @@ Hai bảng được cập nhật atomic — không thể có trạng thái `Make
 ## 6. Bảng tổng hợp quan hệ trạng thái
 
 ```
-Attendance.status        │ needsMakeup() │ Attendance.makeupStatus
-─────────────────────────┼───────────────┼──────────────────────────
-PRESENT / LATE           │ false         │ NONE
-EXCUSED / ABSENT_EXCUSED │ false         │ NONE
-ABSENT / ABSENT_UNEXCUSED│ true          │ NEEDS_MAKEUP → MADE_UP
+Attendance.status        │ cần học bù?                        │ Attendance.makeupStatus
+─────────────────────────┼────────────────────────────────────┼──────────────────────────
+PRESENT / LATE           │ không                              │ NONE
+EXCUSED / ABSENT_EXCUSED │ không                              │ NONE
+ABSENT                   │ có — needsMakeup() (recordAttendance)│ NEEDS_MAKEUP → MADE_UP
+ABSENT_UNEXCUSED         │ có — deriveMakeup() (site GV, mục 2C)│ NEEDS_MAKEUP → MADE_UP
 ```
 
 ```
@@ -363,4 +437,5 @@ CANCELLED         │ Huỷ (PH/admin) — terminal state
 ## 7. Cross-link
 
 - **Giao diện admin điểm danh / học bù:** [Lớp & lịch học](/admin/lop-lich-hoc/)
+- **Điểm danh trên site giáo viên (`/teacher/lop`):** [Site Giáo viên — tổng quan](/teacher/tong-quan/)
 - **Cấu trúc Lesson / ClassSession:** [Chương trình & buổi học](/lms/chuong-trinh-buoi-hoc/)

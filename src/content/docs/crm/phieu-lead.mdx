@@ -14,6 +14,7 @@ sidebar:
 | Trạng thái & nhãn | `lib/leads/status.ts` |
 | Qualify L1→L2 | `lib/crm/lead-qualify.ts` |
 | SLA engine | `lib/crm/sla.ts` |
+| Mask PII lead (#11 T2) | `lib/lead/pii.ts` + `canViewLeadPii` (`lib/auth/permissions.ts`) |
 | Server Actions (mutation) | `app/(admin)/admin/leads/actions.ts` |
 | Schema enum/model | `prisma/schema.prisma` — `LeadStatus`, `LeadActivityType`, `LeadTaskStatus`, `LeadChildTrialStatus`, `OrderKind`, `Lead`, `LeadActivity`, `LeadTask` |
 
@@ -43,26 +44,35 @@ Enum thật trong `prisma/schema.prisma`. Nhãn hiển thị từ `LEAD_STATUS_L
 | `DUPLICATE` | Trùng lặp | Kết thúc | Bị dedup phone 90 ngày |
 | `DEMO_SCHEDULED` | Đã hẹn demo (cũ) | *(deprecated)* | Giữ back-compat, không dùng mới |
 
-Kanban board hiển thị 12/15 trạng thái (bỏ `TRIAL_IN_PROGRESS`, `REGISTERED`, `DEMO_SCHEDULED`):
+Kanban board hiển thị **14/15** trạng thái — chỉ bỏ `DEMO_SCHEDULED` (deprecated). Cột **`REGISTERED`** được thêm (NHÓM 03 — Việc 1) sau `AWAITING_DECISION`, trước `ENROLLED` (schema không có status `CONVERTED` riêng — `ENROLLED` đóng vai trò "đã chốt"; vị trí cột final còn chờ câu 38 phiếu xác nhận):
 
 ```ts
 // lib/leads/status.ts
 export const KANBAN_COLUMNS: LeadStatus[] = [
   "NEW", "ASSIGNED", "CONTACTED", "NO_ANSWER", "CONSULTING",
-  "TRIAL_SCHEDULED", "TRIAL_ATTENDED", "AWAITING_DECISION",
+  "TRIAL_SCHEDULED", "TRIAL_IN_PROGRESS", "TRIAL_ATTENDED",
+  "AWAITING_DECISION", "REGISTERED",
   "ENROLLED", "NURTURING", "LOST", "DUPLICATE",
 ];
 ```
+
+:::tip[Tab preset "Đã đăng ký" trên trang danh sách lead (NHÓM 03 — Việc 2)]
+Đầu trang `/leads` có cặp tab **"Tất cả" / "Đã đăng ký"** (`StatusTabs`, `app/(admin)/admin/leads/page.tsx`).
+Tab "Đã đăng ký" là preset `?view=table&status=REGISTERED` kèm **badge đếm** `registeredCount` —
+đếm mọi lead `REGISTERED` trong scope hiện tại, bất kể view/filter status đang chọn.
+Preset chỉ có ý nghĩa ở view bảng — Kanban luôn hiện đủ cột và bỏ qua filter status.
+:::
 
 ---
 
 ## 2. State machine — chuyển trạng thái hợp lệ
 
-Logic guard duy nhất trong code là hàm `canTransitionLeadStatus` (`lib/leads/status.ts`). Chuyển sang `REGISTERED` bị chặn trừ khi từ `AWAITING_DECISION` **và** đã có khoản Sale ghi nhận (`hasRecordedPayment === true`). Các chuyển khác đều được phép.
+Logic guard duy nhất trong code là hàm `canTransitionLeadStatus` (`lib/leads/status.ts`). Chuyển sang `REGISTERED` bị chặn trừ khi từ `AWAITING_DECISION` **và** đã có khoản Sale ghi nhận (`hasRecordedPayment === true`). Các chuyển khác đều được phép. Riêng luồng **import "khách đã đăng ký"** (Task #07 — xem [Nguồn lead](/crm/nguon-lead/)) *tạo mới* lead ở thẳng `REGISTERED` (backfill khách đã đóng tiền) — đây là create, không đi qua guard chuyển trạng thái.
 
 ```mermaid
 stateDiagram-v2
     [*] --> NEW : lead mới vào (form / Messenger / cron)
+    [*] --> REGISTERED : import "khách đã đăng ký" (Excel Sale, Task 07)
 
     NEW --> ASSIGNED : phân công Sale
     NEW --> DUPLICATE : dedup phone 90 ngày
@@ -332,8 +342,78 @@ Tất cả `"use server"` trong `app/(admin)/admin/leads/actions.ts`. Mọi acti
 | `addLeadActivity({ leadId, type, content, metadata? })` | `leads:edit` | Thêm bản ghi hoạt động vào timeline (ghi nhanh theo loại qua `metadata`) |
 | `addLeadTask(leadId, data)` | `leads:edit` | Tạo task nhắc việc cho Lead |
 | `completeLeadTask(taskId)` | `leads:edit` | Đánh dấu task DONE |
+| `toggleLeadShareAction(leadId, share)` | `leads:edit` + owner hoặc `leads:assign` | Bật/tắt "dùng chung" lead cho CSKH cùng cơ sở (#11 T1, xem §8) — audit + `LeadActivity(NOTE)` |
 
 Sau mỗi mutation: `revalidatePath('/admin/leads')` + `revalidatePath('/admin/leads/[id]')`.
+
+:::note[Guard owner trên mutator — `actorMayMutateLead` (#11 T1 Q2)]
+Ngoài quyền `leads:edit`, các mutator (`updateLeadStatus`, `updateLeadOrderKind`, `updateLeadNote`,
+`updateLeadFields`, `addLeadTask`, `completeLeadTask`) còn qua guard nội bộ
+`actorMayMutateLead(sessionUserId, assignedToId)` — chỉ **owner** (assignee) hoặc actor có
+`leads:view-all` được sửa. Người xem lead nhờ "dùng chung" chỉ **xem + ghi chú**
+(`addLeadActivity` vẫn mở). Guard này đồng thời vá lỗ pre-existing: Sale A gọi action với
+`leadId` của Sale B cùng cơ sở.
+:::
+
+---
+
+## 7. Mask PII lead — quyền `leads:view-pii` (#11 T2)
+
+**File:** `lib/lead/pii.ts` · check quyền: `canViewLeadPii(session.user)` (`lib/auth/permissions.ts`). Ký spec: Kiệt, 10/07/2026 (OI-4).
+
+PII lead gồm (Q7): **SĐT, email, tên PH, tên HS (LeadChild), nội dung tư vấn** (`note` / `handoverNote` / `LeadActivity`). Actor **không có** action `leads:view-pii` chỉ thấy bản mask. Matrix v1 (Q9): `SUPER_ADMIN` / `CENTER_MANAGER` / `SALES_CSM` (trực tiếp CSKH) mặc định **có**; **MARKETING** (`leads:view-all` cross-center) mặc định **không** — cấp per-user khi cần qua `UserPermissionGrant` ALLOW (break-glass, trang `/admin/users/[id]/permissions`).
+
+```ts
+// lib/lead/pii.ts
+/** "Nguyễn Thị Lan" → "Nguyễn T. L." — giữ họ để Marketing vẫn phân biệt được lead. */
+export function maskPersonName(name: string | null | undefined): string
+
+/** Nội dung tư vấn/ghi chú — ẨN HẲN (không mask từng phần, nội dung tự do dễ lộ). */
+export const MASKED_TEXT = "••• (cần quyền xem PII lead — leads:view-pii)";
+export function maskFreeText(v: string | null | undefined): string | null
+
+/** Bộ field PII chung của Lead — mask 1 lượt parentName/phone/email/childName/note. */
+export function maskLeadPiiFields<T>(lead: T, canViewPii: boolean): T
+```
+
+`maskPhone` / `maskEmail` tái dùng từ `lib/utils.ts` (`0818823720` → `081xxxx720`, `abc@gmail.com` → `ab*@gmail.com`). Mask chạy **ở server** trước khi truyền xuống client — chặn leak qua RSC payload, không chỉ che ở UI.
+
+### 7 điểm mask trên UI/API
+
+| # | Bề mặt | File | Chi tiết |
+|---|---|---|---|
+| 1 | Danh sách `/leads` (bảng) | `app/(admin)/admin/leads/page.tsx` | `maskLeadPiiFields` từng row trước khi build payload client |
+| 2 | Kanban `/leads` | `app/(admin)/admin/leads/page.tsx` | mask tên PH / SĐT / tên con trên card |
+| 3 | Chi tiết `/leads/[id]` | `leads/[id]/page.tsx` | mask field lead + `handoverNote` + tên/ghi chú `LeadChild` + nội dung `LeadActivity` |
+| 4 | Form sửa `/leads/[id]/edit` | `leads/[id]/edit/page.tsx` | không có `leads:view-pii` → `redirect` về trang chi tiết (form chứa PII gốc) |
+| 5 | Export CSV | `app/api/admin/leads/export/route.ts` | mask từng cột PII (tên PH/con, SĐT, email, note) trong file xuất |
+| 6 | Inbox Messenger `/crm/messenger` | `crm/messenger/page.tsx` | mask SĐT hội thoại; nội dung tin nhắn cuối **giữ nguyên** (nghiệp vụ inbox cần đọc) |
+| 7 | Báo trùng SĐT khi tạo lead tay | `leads/actions.ts` (`createLeadManual`) | chi tiết trùng (trạng thái + sale phụ trách) chỉ lộ khi **vừa** trong scope **vừa** có `leads:view-pii`; non-holder chỉ nhận thông báo chung |
+
+:::note[`canViewLeadPii` — cố ý dùng can() v1 trực tiếp]
+Helper **không** đi qua `checkPermission` (shadow v2): action mới chưa seed v2 trên prod
+(seed-prod-roles khoá tới sau flip #09) — nếu dùng checkPermission sẽ đẻ lệch shadow v1≠v2.
+Grant per-user (`UserPermissionGrant` ALLOW `leads:view-pii`) đi qua `can()` nên vẫn ăn.
+Sau flip + seed → đổi sang `checkPermission`.
+:::
+
+---
+
+## 8. Lead "dùng chung" trong cơ sở — share-toggle (#11 T1)
+
+Theo câu 10 BGĐ (Kiệt ký spec 10/07/2026). Schema (`prisma/schema.prisma`, model `Lead`):
+
+```prisma
+isSharedWithTeam Boolean   @default(false)
+sharedAt         DateTime? @db.Timestamptz(6)
+sharedById       String?   // ai bật — không FK, chỉ hiển thị
+```
+
+- **Bật/tắt** — `toggleLeadShareAction(leadId, share)` (`leads/actions.ts`): `leads:edit` + `passesScope`; chỉ **owner** (assignee) hoặc **QL cơ sở** (`leads:assign` theo `centerId` lead). Transaction: update 3 field + `logLeadAudit(UPDATE)` + `LeadActivity(NOTE)` ("Bật/Tắt dùng chung").
+- **Phạm vi đọc mở rộng (Q4)** — sale view-own thấy lead của mình **hoặc** lead team đã bật dùng chung: where `AND: [{ OR: [{ assignedToId: me }, { isSharedWithTeam: true }] }]` (gói trong `AND` để không đè `OR` của ô search). **Cách ly cơ sở vẫn do `scopedDb` inject `centerId`** — share không xuyên cơ sở.
+- **Q2 — chỉ xem + ghi chú**: người vào lead nhờ dùng chung (`isSharedViewer`) bị ẩn nút sửa/chuyển/convert/xếp học thử trên UI; server chặn mọi mutator qua `actorMayMutateLead` (§6) — khối ghi chú/hoạt động vẫn mở.
+- **UI**: toggle "Dùng chung cho CSKH cùng cơ sở" trên chi tiết lead (`leads/[id]/_components/share-toggle.tsx` — chỉ render cho owner/QL, server tự guard lại); badge "Dùng chung" trên card Kanban + row bảng.
+- **E2E cách ly**: `tests/e2e/crm/lead-share-visibility.spec.ts` — sale cùng cơ sở chỉ thấy lead khi bật share; sale **cơ sở khác không thấy dù bật** (scopedDb).
 
 ---
 

@@ -26,16 +26,16 @@ Mỗi ADR: **Bối cảnh → Quyết định → Hệ quả → Trạng thái**
 - **Trạng thái**: ✅ Accepted. Xem [RBAC v2](/auth/rbac-v2/).
 
 ## ADR-04 — RBAC động trong DB, ALLOW thắng, flip sau shadow
-- **Bối cảnh**: matrix tĩnh v1 (9 role — gồm PARENT, 147 action) khó mở rộng theo cơ sở/phạm vi.
-- **Quyết định**: `RoleDef` + `RolePermission(action, scopeType)` + `UserOrgRole`; multi-role = union, **ALLOW thắng** (chưa DENY override); chạy **shadow** (so v1/v2 → `RbacShadowDiff`) trước khi flip; cổng `isSafeToEnableRbacV2` (7 ngày 0 lệch).
+- **Bối cảnh**: matrix tĩnh v1 (9 role — gồm PARENT, 153 action tính đến 12/07/2026, baseline 147) khó mở rộng theo cơ sở/phạm vi.
+- **Quyết định**: `RoleDef` (14 role v2) + `RolePermission(action, scopeType)` + `UserOrgRole`; multi-role = union, **ALLOW thắng** (chưa DENY override); chạy **shadow** (so v1/v2 → `RbacShadowDiff`) trước khi flip; cổng `isSafeToEnableRbacV2` (7 ngày 0 lệch).
 - **Hệ quả**: ✅ an toàn khi chuyển; ⚠️ `RBAC_V2_ENABLED` còn OFF — runtime vẫn v1.
-- **Trạng thái**: 🟡 Shadow (chưa flip). Xem [phân quyền v1](/auth/phan-quyen-v1/) · [v2](/auth/rbac-v2/).
+- **Trạng thái**: 🟡 Shadow — **đèn xanh cổng lệch 10/07/2026** (lệch "CẦN XỬ LÝ" = 0, 15 lệch có chủ đích; seed v2 đã vá, runbook diễn tập rollback sẵn) → sẵn sàng flip. Xem [phân quyền v1](/auth/phan-quyen-v1/) · [v2](/auth/rbac-v2/).
 
 ## ADR-05 — scopedDb ép cách ly cơ sở
 - **Bối cảnh**: CS1 không được xem dữ liệu CS2 (rủi ro IDOR theo center).
-- **Quyết định**: `scopedDb(actor)` = Prisma Client Extension chèn `centerId IN [...]` cho 6 read method + `passesScope` chống IDOR; ngoại lệ hẹp `withMakeupException`.
-- **Hệ quả**: ✅ cách ly mặc định + test CI bắt buộc; ⚠️ còn 219 file dùng `@/lib/db` trần (allowlist, đang migrate).
-- **Trạng thái**: 🟡 Accepted, enforce dần. Xem [scopedDb](/auth/scoped-db/).
+- **Quyết định**: `scopedDb(actor)` = Prisma Client Extension chèn `centerId IN [...]` cho các read method + `passesScope` chống IDOR; ngoại lệ hẹp `withMakeupException`; portal phụ huynh dùng `portalDb` (ownership-scope theo `parentUserId`, #03).
+- **Hệ quả**: ✅ cách ly mặc định + test CI bắt buộc; ✅ **#03 ĐÓNG 10/07/2026** — allowlist `@/lib/db` trần từ ~209 còn **3 file**, `ReportCard`/`ConversationMessage`/`EvaluationRound`/`Attendance` đã vào `SCOPED_MODELS`; ⚠️ chiều GHI chưa auto-scope (extension chỉ chặn method đọc).
+- **Trạng thái**: 🟡 Accepted — chiều đọc enforce gần trọn; còn nợ write-scope. Xem [scopedDb](/auth/scoped-db/).
 
 ## ADR-06 — Atomic cho tiền/enrollment; DomainEvent cho side-effect
 - **Bối cảnh**: thao tác "dính chùm" inline gây bug khó lần.
@@ -44,7 +44,7 @@ Mỗi ADR: **Bối cảnh → Quyết định → Hệ quả → Trạng thái**
 - **Trạng thái**: ✅ Accepted.
 
 ## ADR-07 — Login chung + định tuyến host×role tập trung
-- **Bối cảnh**: 3 tên miền (public/admin/portal), redirect theo vai trò.
+- **Bối cảnh**: 4 tên miền (public/admin/portal/giáo viên — xem ADR-14), redirect theo vai trò.
 - **Quyết định**: cổng `/login` chung; rule host×role CHỈ ở `decideRoute()` (+ test), không sửa `proxy.ts`.
 - **Hệ quả**: ✅ một chỗ thay đổi rule, test phủ; ⚠️ phải nhớ "đừng đụng proxy.ts".
 - **Trạng thái**: ✅ Accepted. Xem [định tuyến host](/auth/dinh-tuyen-host/).
@@ -84,3 +84,15 @@ Mỗi ADR: **Bối cảnh → Quyết định → Hệ quả → Trạng thái**
 - **Quyết định**: kiểm `isActive` + `tokenVersion` + `deletedAt` mỗi request `/admin/*`; bump `tokenVersion` để đá toàn bộ phiên.
 - **Hệ quả**: ✅ kiểm soát phiên realtime; ⚠️ 1 DB query/request admin (chấp nhận được).
 - **Trạng thái**: ✅ Accepted. Xem [xác thực & phiên](/auth/xac-thuc-phien/).
+
+## ADR-14 — Site giáo viên riêng `giaovien.satarobo.vn` (đảo quyết định Doc 15 §0)
+- **Bối cảnh**: Doc 15 §0 từng **loại** "teacher domain riêng" khỏi scope (GV làm việc trên admin theo role). Phiếu BGĐ **câu 7** (ký 04/07/2026) duyệt lại: làm site giáo viên riêng.
+- **Quyết định**: **đảo quyết định cũ** — route group `app/(teacher)/teacher/` phục vụ host `giaovien.satarobo.vn`, định tuyến qua `decideRoute()` (không sửa `proxy.ts` rule); rollout **2-phase** bằng flag `TEACHER_SITE_ENABLED` (OFF = hành vi cũ y nguyên). **Flip mặc định ON 10/07/2026** sau khi site GV đủ ~13+ route dữ liệu thật (lịch dạy, điểm danh 6 nhãn, bảng công, giao bài, tài liệu, học bạ, Trial…).
+- **Hệ quả**: ✅ GV thuần đăng nhập `admin.satarobo.vn` được chuyển sang site GV (GV kiêm nhiệm vẫn ở admin); UI riêng theo design system TeachUI; có job CI `e2e-teacher` gác. ⚠️ Rollback = đặt env `TEACHER_SITE_ENABLED="false"` trên Vercel + redeploy (không cần revert code).
+- **Trạng thái**: ✅ Accepted — flip ON 10/07/2026. Xem [định tuyến host](/auth/dinh-tuyen-host/).
+
+## ADR-15 — Vercel Git auto-deploy là nguồn deploy duy nhất (bỏ job deploy Actions)
+- **Bối cảnh**: tồn tại 2 đường deploy song song (Vercel Git-integration + job `deploy` trong GitHub Actions dùng `vercel build/deploy --prebuilt`) → deploy trùng, khó lần vết; 02/07/2026 dính deploy Error transient.
+- **Quyết định**: **gỡ job deploy khỏi Actions** (03/07/2026, commit `de3484d`) — deploy code do **Vercel Git-integration** tự lo khi push `main`. GitHub Actions chỉ còn: CI (`ci.yml`, 7 job) + `deploy.yml` thu gọn thành **migrate-only** (`prisma migrate deploy` lên Supabase prod, guard fail sớm khi thiếu secret `PROD_DATABASE_URL`/`PROD_DIRECT_URL`) + các workflow vận hành DB chạy tay (migrate-status read-only, seed RolePermission v2, seed EmailTemplates, shadow-report, patch UserOrgRole). Feature flag set trong **Vercel Project env**, không inject từ Actions.
+- **Hệ quả**: ✅ một nguồn deploy duy nhất, hết deploy trùng; schema prod luôn migrate trước khi bản build mới chạy. ⚠️ Actions không còn kiểm soát thời điểm deploy — rollback code = revert/redeploy qua Vercel.
+- **Trạng thái**: ✅ Accepted (03/07/2026). Xem [Deployment](/trien-khai/deployment/).

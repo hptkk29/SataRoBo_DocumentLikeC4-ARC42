@@ -18,6 +18,7 @@ Bảng điều hướng nhanh tới từng tính năng. Ô **🚧** = trang skel
 | **CRM** | Phễu lead SR.QD.217 | [🚧 trang](/crm/phieu-lead/) |
 | **LMS** | Lớp offline, điểm danh, học bù, SCORM | [🚧 trang](/lms/luong-hoc/) |
 | **Portal** | Hồ sơ, bài thi, yêu cầu, lịch học | [🚧 trang](/portal/tong-quan/) |
+| **Site Giáo viên** | `giaovien.satarobo.vn` — lịch dạy, điểm danh 6 nhãn, nhận xét, giao bài & chấm bài, Trial rubric 8.0, học bạ, bảng công (14 trang, flag `TEACHER_SITE_ENABLED` mặc định ON) | [trang](/teacher/tong-quan/) |
 | **SIS/Finance** | Enrollment, invoice, payment | [🚧 trang](/sis-finance/tong-quan/) |
 
 ## Kiến trúc tham chiếu

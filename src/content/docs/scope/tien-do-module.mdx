@@ -11,6 +11,11 @@ sidebar:
 Bảng % dưới đây là baseline chấm ~2026-06-30. Sau R5 (2026-06-10) code đã chạy thêm **R6 (hardening)**, **R7 (LMS v3.1)** và **FixLMS** trên nhánh `fixlms`: thêm vai trò `TRAINING`, phiếu đánh giá buổi `SESSION_EVAL`, ngân hàng câu hỏi + `AssignmentTemplate`, giáo án theo buổi, slide PDF/SCORM chung khung, và đợt Lead→Payment→Enroll (hợp nhất sổ Payment, CCCD/địa chỉ PH, 2 đợt duyệt). Một số điểm "flag OFF / chưa commit" ở baseline đã đổi (xem chú thích trong từng module).
 :::
 
+:::tip[Cập nhật 13/07/2026 — đợt go-live 02–12/07 (nhánh `feat/teacher-ui-teachui`, commit `1b1de0a`)]
+Các việc đã **xác minh từ commit/code** (giữ nguyên % baseline, chú thích trong từng module):
+**M1** shadow RBAC v2 đèn xanh 10/07 + scopedDb #03 đóng (allowlist 209→3) · **M2** import lead "đã đăng ký" (07/07) + PII lead #11 (10/07) · **M3** TRAINING có `report-cards:review` + `attendance:edit` (07/07) · **M5** K3 vá cộng đôi "đã nộp" (02/07) + #15 kế toán (08/07) · **M6** `portalDb` ownership-scope + tùy chỉnh giao diện portal (10/07) · **M10** email B1.5 admin tự sửa 9 email (10/07) · **M12** CI thêm job `e2e-teacher`, deploy = Vercel Git auto-deploy duy nhất (03/07). Ngoài ra: **site giáo viên `giaovien.satarobo.vn` chính thức mở** (`TEACHER_SITE_ENABLED` flip ON 10/07, 14 trang dữ liệu thật, reskin TeachUI) — mảng mới ngoài 13 module baseline.
+:::
+
 | # | Module | Tiến độ | % | Còn lại | Trọng số |
 |---|---|---|:---:|:---:|:---:|
 | 1 | Auth & Phân quyền (RBAC) | `████████░░` | 80 | 20% | 8 |
@@ -30,19 +35,20 @@ Bảng % dưới đây là baseline chấm ~2026-06-30. Sau R5 (2026-06-10) code
 ---
 
 ## M1 · Auth & Phân quyền (RBAC) — 80%
-- **✅ Đã xong:** Đăng nhập Credentials+JWT (95%), OTP phụ huynh email (90%), real-time session invalidation theo `tokenVersion` (95%), định tuyến host×role + chống open-redirect (95–100%), **RBAC v1 ma trận tĩnh 147 quyền / 9 vai trò (gồm PARENT, thêm `TRAINING`) đang chạy production** (92%), per-user grant `ALLOW/DENY` (85%), field-level visibility lương/PII (90%), `scopedDb` đọc (80%).
-- **🟡 Đang dở:** RBAC v2 động (OrgUnit + scope) build xong nhưng **shadow, flag OFF** (60%); cây OrgUnit dual-write (65%); `EmployeeOrgAssignment` (60%).
-- **🔴 Còn lại:** **`scopedDb` chưa auto-scope GHI** (15% — xem H1); migrate ~219 file còn `import @/lib/db` trần; đưa ReportCard/Attendance/EvaluationRound ra khỏi `SCOPE_EXEMPT`; đạt 7 ngày `RbacShadowDiff = 0` rồi bật v2; build SMS OTP; refresh grant không cần re-login; gỡ legacy role shim.
+- **✅ Đã xong:** Đăng nhập Credentials+JWT (95%), OTP phụ huynh email (90%), real-time session invalidation theo `tokenVersion` (95%), định tuyến host×role + chống open-redirect (95–100%), **RBAC v1 ma trận tĩnh 153 quyền / 9 vai trò (gồm PARENT, thêm `TRAINING`) đang chạy production** (92% — 147 ở baseline, +6 action đợt go-live: `leads:import`, `leads:view-pii`, `attendance:edit`, `reports:training`…), per-user grant `ALLOW/DENY` (85%), field-level visibility lương/PII (90%), `scopedDb` đọc (80%). *(Cập nhật 13/07: **#03 đóng 10/07** — allowlist `@/lib/db` trần 209→**3 file**; `ReportCard`/`ConversationMessage`/`EvaluationRound`/`Attendance` đã flip vào `SCOPED_MODELS`; mọi call-site wire qua `checkPermission` — đợt 06/07.)*
+- **🟡 Đang dở:** RBAC v2 động (OrgUnit + scope) build xong, chạy **shadow, flag OFF** — *cập nhật 13/07: shadow **đèn xanh 10/07** (cổng lệch "CẦN XỬ LÝ" = 0, 15 lệch có chủ đích), seed v2 đã vá (CENTER_MANAGER 6→78, TEACHER 3→32), runbook diễn tập rollback sẵn → **sẵn sàng flip***; cây OrgUnit dual-write (65%); `EmployeeOrgAssignment` (60%).
+- **🔴 Còn lại:** **`scopedDb` chưa auto-scope GHI** (xem H1 — vẫn mở, extension chỉ chặn 7 method đọc); thao tác flip `RBAC_V2_ENABLED` theo runbook; build SMS OTP; refresh grant không cần re-login; gỡ legacy role shim.
 
 ## M2 · CRM & Tuyển sinh — 81%
 - **✅ Đã xong:** Phễu 15 trạng thái + guard chuyển (85%), webhook đa kênh + verify 2 lớp + idempotent (90%), chống trùng 2 tầng (90%), Messenger 2 chiều (85%), chia lead 3 chế độ (80%), bàn giao/transfer/bulk (85%), SLA engine + cron (85%), học thử V2 (85%), commission 4 tầng + bảng kê (85%), ROAS/CPL/CPA + Meta CAPI (75–85%).
 - **🟡 Đang dở:** **Convert V2 đầy đủ guard đã ON mặc định (entry point duy nhất trên UI)** — còn dọn code v1 + gỡ flag (85%); webhook replay chỉ Messenger (65%); học thử legacy song song (55%).
 - **🔴 Còn lại:** Cắt hẳn code convert v1 + gỡ flag (H2); replay cho Lead Ads/Zalo; hợp nhất 2 generator auto-assign; verify env Meta production. (`hasRecordedPayment` nay đọc thật qua `getLeadPaymentSummary()`, lead auto nhảy REGISTERED khi `ensureOrderPaymentRecorded` — không còn "tạm false".)
+- **Cập nhật 13/07:** ✅ **import lead "đã đăng ký"** từ Excel Sale — UI `/leads/import/registered` + API dry-run/confirm + action `leads:import` (07/07, câu 4.1 BGĐ); ✅ **PII lead #11** — mask 7 điểm + share-toggle + action `leads:view-pii` + e2e cách ly (10/07, Kiệt ký); ✅ chặn gộp lead cross-center khi import (10/07, câu 34).
 
 ## M3 · LMS & Đào tạo — 84%
 - **✅ Đã xong:** Giáo trình/lesson versioning + optimistic lock (88–90%), khóa học/gói/tiên quyết DAG (86%), bài tập + rubric robotics + auto-giao qua event (90%), buổi học lifecycle + checklist (86%), vòng đời lớp + duyệt (90%), sinh buổi né holiday (90%), **điểm danh idempotent + auto học bù** (88%), học bù liên cơ sở (90%), học bạ state machine + PDF (85–86%).
 - **🟡 Đang dở:** **SCORM runtime đầy đủ nhưng flag OFF** (72%); **Eval V2 (đánh giá năng lực) đầy đủ nhưng flag OFF** (70%); session-lifecycle V2 flag OFF (50%); kỹ năng robotics — thiếu UI nhập (72%); hoàn thành/chứng chỉ — chưa kiểm chứng UI (60%).
-- **🔴 Còn lại:** **Cấp quyền duyệt/phát hành học bạ cho vai trò TRAINING** (H5); bật & smoke-test SCORM/Eval V2; sửa `genCertCode` entropy thấp + guard tiêu chí trước khi cấp chứng chỉ; đưa `markAttendance` về matrix `attendance:edit`; hoàn tất 2-phase `AttendanceStatus` & dual-pointer `ClassSession`.
+- **🔴 Còn lại:** ~~Cấp quyền duyệt/phát hành học bạ cho vai trò TRAINING (H5)~~ — ✅ **resolved 07/07** (`report-cards:review` += `TRAINING`, commit `1983aae`); ~~đưa `markAttendance` về matrix `attendance:edit`~~ — ✅ **resolved 07/07** (cùng commit, #16); bật & smoke-test SCORM/Eval V2; sửa `genCertCode` entropy thấp + guard tiêu chí trước khi cấp chứng chỉ; hoàn tất 2-phase `AttendanceStatus` & dual-pointer `ClassSession`.
 
 ## M4 · SIS — Học viên & Ghi danh — 83%
 - **✅ Đã xong:** Data model Student + soft delete (95%), Counter atomic (100%), vòng đời + 12 action bảo lưu/rút/resume (90–95%), tài khoản PH + liên kết con + OTP (85%), xếp lớp Serializable chống vượt sĩ số + tiên quyết (92%), đổi/chuyển lớp + audit (88–90%), **pricing engine + snapshot giá bất biến** (80–95%).
@@ -53,11 +59,13 @@ Bảng % dưới đây là baseline chấm ~2026-06-30. Sau R5 (2026-06-10) code
 - **✅ Đã xong:** Tạo đơn atomic + race guards (95%), state machine Order + optimistic lock (95%), mã đơn atomic (98%), trả góp 2 đợt (90%), **thanh toán 2 tầng record/confirm + idempotency** (95%), biên lai nguyên tử (92%), reject/adjust/refund + audit (90%), công nợ/aging + nhắc nợ cron (85–90%), voucher (90%).
 - **🟡 Đang dở:** Quy trình duyệt `RefundRequest` (70%); cổng thanh toán online (10% — chỉ QR tĩnh); phát hành Invoice (25% — util có, chưa nối UI).
 - **🔴 Còn lại:** **Hợp nhất 2 luồng hoàn tiền** (H3); đồng bộ "tiền thực nhận" giữa công nợ và hoàn tiền; đưa `recomputeOrder` + side-effect vào tx/outbox; **tích hợp cổng thanh toán online thật**; nối UI phát hành hóa đơn; hỗ trợ `OrderType COMBO`.
+- **Cập nhật 13/07:** ✅ **K3 vá cộng đôi "đã nộp"** — plan trả góp là nguồn sự thật + dọn Payment auto trùng (02/07, commit `9d1abd0`) + unit test PAY-DEDUP (03/07); ✅ **#15 kế toán** — cột màn xác nhận + phiếu thu in + CCCD PH mask/break-glass (08/07, commit `d03d7bd`).
 
 ## M6 · Portal Phụ huynh — 84%
 - **✅ Đã xong:** Session/ownership cookie HMAC chống IDOR (95%), dashboard 2 cấp (92%), bài giảng (90%), bài tập (90%), **bài thi tính giờ + tự chấm** (92%), kết quả học tập (90%), nhận xét GV (90%), SataCoin đọc (85%), lịch học (92%), điểm danh 5 chỉ số (90%), yêu cầu/báo vắng (88–92%), tin nhắn 2 chiều (85%), gallery ảnh + consent (85%).
 - **🟡 Đang dở:** Học bạ — fallback 2 hệ (78%); **đánh giá GV + khảo sát NPS round-based flag OFF** (58–62%); signed-URL ảnh flag OFF (50%); cảnh báo rủi ro/chăm sóc HV (65–70%).
 - **🔴 Còn lại:** Bật & QA Eval V2; **bật `MEDIA_SIGNED_URL` + xử lý ảnh/tài liệu lộ URL thô** (H9); hợp nhất 2 luồng khảo sát; thêm trạng thái đã đọc cho thông báo; quyết định ẩn danh đánh giá GV; thêm unique constraint idempotency RiskAlert; **fail-fast khi thiếu secret HMAC ở prod**.
+- **Cập nhật 13/07:** ✅ **`portalDb`** — Prisma client ownership-scope cho portal PH, migrate 15 file (10/07, đóng #03); ✅ **tùy chỉnh giao diện portal** (merge SataUI) + mặc định PH tím/HS cam + contrast guard theo tỉ lệ tương phản (10/07); ✅ cron `parent-request-reminder` nhắc yêu cầu PH quá 12h (#08).
 
 ## M7 · Public / Brand & Marketing — 84%
 - **✅ Đã xong:** Engine RSC+ISR (95%), trang chủ/tin tức/tuyển dụng/học cụ/liên hệ/legal (85–95%), layout + CookieConsent NĐ13 (90–93%), SEO metadata + 11 JSON-LD (92%), Meta CAPI server-side (80%), CMS tin tức + nội dung website (85–90%), marketing dashboard + funnel (85–88%).
@@ -73,15 +81,15 @@ Bảng % dưới đây là baseline chấm ~2026-06-30. Sau R5 (2026-06-10) code
 - **🟡 Còn lại:** Thêm TOCTOU guard cho `adjustStockAction`; reconcile 3 hệ tồn kho; soft-delete cho Kit.
 
 ## M10 · Hệ thống · Cấu hình · Báo cáo — 82%
-- **✅ Đã xong:** Admin shell gate 4 lớp (95%), sidebar 13 nhóm lọc quyền (95%), quản lý tài khoản/email template/log/queue, audit log viewer, tích hợp ngoài, báo cáo + dashboard theo vai trò.
-- **🔴 Còn lại:** **`ManagerDashboard` dùng raw db (rò liên cơ sở)** (H4); sửa lệch guard audit-log; hợp nhất viewer audit (5+ bảng); báo cáo `take` lớn chưa phân trang/aggregate; **dọn các flag OFF lâu**; hoàn thiện tích hợp VietQR/Zalo/MISA.
+- **✅ Đã xong:** Admin shell gate 4 lớp (95%), sidebar 13 nhóm lọc quyền (95%), quản lý tài khoản/email template/log/queue, audit log viewer, tích hợp ngoài, báo cáo + dashboard theo vai trò. (Cập nhật 13/07: ✅ **email B1.5** — admin tự sửa trọn 9 email tự động qua `/admin/email-templates` + workflow seed prod (10/07); ✅ 5 bảng audit cũ freeze, chuyển ghi về `AuditLog` hợp nhất — #05, 09/07.)
+- **🔴 Còn lại:** ~~`ManagerDashboard` dùng raw db (rò liên cơ sở) (H4)~~ — ✅ **resolved 07/07** (toàn bộ dashboard dùng `scopedDb(actor)`); sửa lệch guard audit-log; hợp nhất viewer audit; báo cáo `take` lớn chưa phân trang/aggregate; **dọn các flag OFF lâu**; hoàn thiện tích hợp VietQR/Zalo/MISA.
 
 ## M11 · Tầng dữ liệu (ERD/Schema) — 78%
 - **✅ Đã xong:** Schema 170 model/120 enum chia 5 bounded context (90%+); Outbox DomainEvent idempotent (85%); Counter 11 loại mã (90%); scopedDb đọc (85%); soft-delete + sổ cái bất biến (90%).
 - **🔴 Còn lại:** Hợp nhất audit kép (~9 bảng → `AuditLog`); **đóng hàng loạt 2-phase migration**; bật runtime cho `CoinRuleConfig` (schema-only); đưa partial-unique index (ngoài Prisma) vào version control + test; cân nhắc DB-constraint cho tính bất biến sổ cái.
 
 ## M12 · Hạ tầng & Triển khai — 72% (thấp nhất)
-- **✅ Đã xong:** Vercel serverless + Supabase pooler (90%), 12 Vercel Cron idempotent (85%), quản lý env/secrets (85%), Docker test env + fallback scoop (85%).
+- **✅ Đã xong:** Vercel serverless + Supabase pooler (90%), 13 Vercel Cron idempotent (85% — thêm `parent-request-reminder`), quản lý env/secrets (85%), Docker test env + fallback scoop (85%). (Cập nhật 13/07: ✅ chốt **Vercel Git auto-deploy là nguồn deploy duy nhất** — gỡ job deploy Actions 03/07; ✅ CI thêm job **`e2e-teacher`** 10/07 → 7 job; ✅ 5 workflow vận hành DB prod: migrate-status read-only, seed RolePermission v2, seed EmailTemplates, shadow-report, patch UserOrgRole — xem [Deployment](/trien-khai/deployment/).)
 - **🟡 Đang dở:** R2 storage + signed-URL flag (70%); Redis rate-limit (65% — **fallback chưa định nghĩa**); email infra (70%); CI/CD (75%); observability (75%); tài liệu container phần lớn skeleton (40%).
 - **🔴 Còn lại:** **Bật auto-scope WRITE** (H1); **xử lý `/portal/bai-giang` lộ fileUrl thô** (H9); **chạy DR drill thật** (H10); định nghĩa Redis fallback; hoàn thiện runbook container.
 

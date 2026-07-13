@@ -15,6 +15,7 @@ sidebar:
 | `/admin/leads/cau-hinh-chia` | `leads/cau-hinh-chia/` | Đặt chế độ chia lead theo cơ sở |
 | `/admin/leads/bao-cao-chuyen` | `leads/bao-cao-chuyen/` | Báo cáo chuyển lead liên cơ sở |
 | `/admin/leads/import` | `leads/import/` | Nhập lead từ Excel |
+| `/admin/leads/import/registered` | `leads/import/registered/` | Import danh sách "khách **đã đăng ký**" (Excel Sale, dry-run → confirm) — Task #07 |
 | `/admin/leads/new` | `leads/new/` | Tạo lead thủ công |
 | `/admin/leads/[id]` | `leads/[id]/` | Chi tiết lead — timeline, task, chốt deal |
 | `/admin/leads/[id]/convert` | `leads/[id]/convert/` | Convert v2 (flag-gated) |
@@ -26,7 +27,7 @@ sidebar:
 | `/admin/crm/webhook-replay` | `app/(admin)/admin/crm/webhook-replay/` | Replay webhook thất bại |
 
 **Server Actions chính:**
-- `leads/actions.ts` (~1376 dòng) — toàn bộ lifecycle lead
+- `leads/actions.ts` (~1145 dòng) — toàn bộ lifecycle lead
 - `leads/[id]/convert/actions.ts` — Convert v2 (flag-gated, `scopedDb`)
 - `ban-giao-lead/_actions.ts` — bulk bàn giao
 - `trials/actions.ts` — TrialClass legacy
@@ -44,6 +45,7 @@ Phễu chuẩn SR.QD.217 chạy qua 3 cấp L1 → L2 → L3:
 ```mermaid
 stateDiagram-v2
     [*] --> NEW : webhook/thủ công
+    [*] --> REGISTERED : import "khách đã đăng ký"\n(leads:import, Task 07)
     NEW --> ASSIGNED : autoAssignNewLeadAction
     ASSIGNED --> CONTACTED : updateLeadStatus
     ASSIGNED --> NO_ANSWER : updateLeadStatus
@@ -68,6 +70,8 @@ Mỗi chuyển trạng thái đều chạy qua `canTransitionLeadStatus` (từ `
 
 :::note[AWAITING\_DECISION → REGISTERED — đọc khoản THỰC]
 Chuyển **tay** `AWAITING_DECISION → REGISTERED` yêu cầu `hasRecordedPayment = true`. Cờ này nay **đọc thật** qua `getLeadPaymentSummary(scopedDb, leadId)` (`summary.recordedCount > 0`) — cùng reader với card học phí. Ngoài ra, khi Sale/Kế toán ghi tiền qua `ensureOrderPaymentRecorded()`, lead **tự động nhảy `REGISTERED`** (không cần bấm tay). Việc **convert** (chốt deal) **không** bị chặn theo status này — xem §4.
+
+Riêng luồng **import "khách đã đăng ký"** (§2f) *tạo mới* lead ở thẳng `REGISTERED` — là create, không đi qua guard chuyển trạng thái.
 :::
 
 ## 2. Action surface
@@ -96,6 +100,15 @@ Chuyển **tay** `AWAITING_DECISION → REGISTERED` yêu cầu `hasRecordedPayme
 | `addLeadChild(input)` | `leads:edit` | Thêm con vào lead (R7-01, 1 lead N con) |
 | `updateLeadChild(id, input)` | `leads:edit` | Sửa thông tin con |
 | `deleteLeadChild(id)` | `leads:edit` | Xóa con — bị chặn nếu con đang trong `TrialEnrollment` ACTIVE |
+| `toggleLeadShareAction(leadId, share)` | `leads:edit` + owner hoặc `leads:assign` | Bật/tắt lead "dùng chung" cho CSKH cùng cơ sở (#11 T1) — audit + `LeadActivity(NOTE)`; toggle hiển thị ở chi tiết lead |
+
+:::note[Guard owner trên mutator — `actorMayMutateLead` (#11 T1 Q2)]
+Ngoài quyền, các mutator (`updateLeadStatus`, `updateLeadOrderKind`, `updateLeadNote`,
+`updateLeadFields`, `addLeadTask`, `completeLeadTask`) còn đòi **owner** (assignee) hoặc
+`leads:view-all` qua helper nội bộ `actorMayMutateLead`. Người xem lead nhờ "dùng chung"
+chỉ xem + ghi chú (`addLeadActivity` vẫn mở); UI chi tiết ẩn nút sửa/chuyển/convert cho
+shared-viewer. Chi tiết cơ chế share: [Phiếu Lead §8](/crm/phieu-lead/).
+:::
 
 ### 2b. Convert v2 (`leads/[id]/convert/actions.ts`)
 
@@ -130,6 +143,14 @@ Chuyển **tay** `AWAITING_DECISION → REGISTERED` yêu cầu `hasRecordedPayme
 | `reopenStatementAction(period, reason)` | `crm/commission/actions.ts` | `payments:manage` | Mở lại kỳ `APPROVED → REOPENED` |
 | `replyAction(conversationId, text)` | `crm/messenger/actions.ts` | (scope cơ sở) | Reply hội thoại Messenger; chặn IDOR qua `scopedDb` |
 | `replayAction(deliveryId)` | `crm/webhook-replay/actions.ts` | `settings:edit` | Replay 1 `WebhookDelivery` FAILED; chỉ `SUPER_ADMIN` |
+
+### 2f. Import "khách đã đăng ký" (Task #07)
+
+Không phải Server Action mà là **Route Handler**: `POST /api/admin/import/leads/registered` (`app/api/admin/import/leads/registered/route.ts`) — quyền `leads:import` (v1: `SUPER_ADMIN` / `CENTER_MANAGER` / `SALES_CSM`), multipart `file` (.xlsx ≤ 15MB) + `mode`.
+
+**UI `/admin/leads/import/registered`** (`leads/import/registered/page.tsx`, client — có link từ trang import lead thường): chọn file → chạy **dry-run** (bắt buộc trước, không ghi DB) → xem preview (tổng dòng đọc, bỏ qua, hợp lệ, lỗi per sheet/dòng, sẽ tạo, sẽ gộp, sale/khoá/cơ sở không khớp, **ngoài phạm vi**, **trùng cơ sở khác**) → bấm xác nhận mới ghi (`mode=confirm`). File gửi **nguyên vẹn** lên server parse (multi-sheet theo tháng + header lệch dòng — không parse client như `ExcelImporter` 1-sheet).
+
+Kết quả ghi: Lead **thẳng `REGISTERED`** + `LeadChild` per học viên — **không** tự tạo Student/Enrollment (convert đi flow convert v2). Idempotent: import lại cùng file → 0 record mới. Cách ly cơ sở 2 đường: tạo mới chốt `passesScope` per-lead; gộp SĐT chặn cross-center qua `splitMergesByScope` (câu 34 — chỉ báo SĐT, không lộ dữ liệu cơ sở khác). Parser/planner + guard + CLI dry-run: xem [Nguồn lead — Import "khách đã đăng ký"](/crm/nguon-lead/). E2E: `tests/e2e/crm/import-registered-isolation.spec.ts`.
 
 ## 3. Cách ly cơ sở (scopedDb)
 
@@ -303,8 +324,8 @@ Theo quy trình SR.QD.217: hoa hồng tính theo nguồn (`CommissionSource`: `M
 
 ### `leads/_components/`
 
-- `leads-kanban.tsx` — Kanban drag-and-drop, optimistic status update, mobile-fallback select, quick auto-assign button, inline `CloseDealDialog`.
-- `leads-table.tsx` — Bảng phân trang, filter status/search, export CSV, inline status select, confirm-delete 2-click, slide-out drawer chi tiết.
+- `leads-kanban.tsx` — Kanban drag-and-drop, optimistic status update, mobile-fallback select, quick auto-assign button, inline `CloseDealDialog`; board có cột **`REGISTERED`** (sau `AWAITING_DECISION` — NHÓM 03) + badge **"Dùng chung"** trên card lead đã share (#11 T1).
+- `leads-table.tsx` — Bảng phân trang, filter status/search, export CSV, inline status select, confirm-delete 2-click, slide-out drawer chi tiết; badge **"Dùng chung"** trên row lead đã share. Đầu trang `/admin/leads` có tab preset **"Đã đăng ký"** (`?view=table&status=REGISTERED`) kèm badge đếm `registeredCount` (đếm trên scope hiện tại, bất kể view/filter — `StatusTabs` trong `leads/page.tsx`).
 - `close-deal-dialog.tsx` — Modal chốt deal từ Kanban/table: prefetch lớp + học phí qua `getLeadCloseDealOptions`, auto-fill học phí khi chọn lớp, tùy chọn cấp tài khoản phụ huynh.
 - `lead-form.tsx` — Form tạo/sửa lead thủ công.
 - `lead-children.tsx` — Quản lý danh sách con của lead (R7-01).
@@ -315,6 +336,7 @@ Theo quy trình SR.QD.217: hoa hồng tính theo nguồn (`CommissionSource`: `M
 - `close-deal-button.tsx` — Nút chốt deal từ trang chi tiết.
 - `lead-activity-panel.tsx` — Timeline hoạt động + form thêm activity/task.
 - `reassign-button.tsx` — Nút chia lại tự động.
+- `share-toggle.tsx` — Toggle "Dùng chung cho CSKH cùng cơ sở" (#11 T1) — chỉ render cho owner/QL (`leads:assign`), server action tự guard lại.
 - `transfer-dialog.tsx` — Dialog chuyển lead (đổi sale/cơ sở, nhập handoverNote).
 - `trial-enroll-widget.tsx` — Xếp con vào lớp trải nghiệm V2; hiện xác nhận override khi đầy chỗ.
 
@@ -329,6 +351,23 @@ Theo quy trình SR.QD.217: hoa hồng tính theo nguồn (`CommissionSource`: `M
 - `commission/_components/statement-actions.tsx` — Nút Duyệt / Mở lại kỳ hoa hồng.
 - `messenger/_components/reply-box.tsx` — Khung nhập và gửi reply Messenger.
 - `webhook-replay/_components/replay-button.tsx` — Nút replay 1 delivery.
+
+## 13. Mask PII lead trên UI admin (#11 T2)
+
+Actor không có action **`leads:view-pii`** (v1: `SUPER_ADMIN` / `CENTER_MANAGER` / `SALES_CSM` mặc định có; **MARKETING mặc định không** — cấp per-user qua `UserPermissionGrant` ở `/admin/users/[id]/permissions`) chỉ thấy bản mask của SĐT / email / tên PH-HS / nội dung tư vấn. Mask chạy **ở server** (`maskLeadPiiFields`, `lib/lead/pii.ts`) trước khi build payload client — chặn leak qua RSC payload.
+
+Các bề mặt admin bị mask:
+
+| Bề mặt | Hành vi khi thiếu `leads:view-pii` |
+|---|---|
+| `/admin/leads` (bảng + Kanban) | Tên PH/con dạng "Nguyễn T. L.", SĐT `081xxxx720`, email `ab*@...`, note ẩn hẳn |
+| `/admin/leads/[id]` | Mask field lead + `handoverNote` + tên/ghi chú `LeadChild` + nội dung `LeadActivity` |
+| `/admin/leads/[id]/edit` | `redirect` về trang chi tiết (form sửa chứa PII gốc) |
+| Export CSV (`/api/admin/leads/export`) | Mask từng cột PII trong file xuất |
+| `/admin/crm/messenger` | Mask SĐT hội thoại (nội dung tin nhắn cuối giữ nguyên) |
+| Tạo lead tay trùng SĐT | Thông báo trùng chỉ kèm trạng thái + sale phụ trách khi có quyền + trong scope |
+
+Chi tiết helper + lý do dùng `can()` v1: [Phiếu Lead §7](/crm/phieu-lead/).
 
 ## Liên kết liên quan
 

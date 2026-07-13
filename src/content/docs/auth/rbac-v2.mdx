@@ -5,7 +5,7 @@ sidebar:
   order: 5
 ---
 
-> Tài liệu này đào sâu lớp RBAC động (v2) đang chạy **shadow** bên cạnh matrix tĩnh v1. Mọi mô tả lấy thẳng từ code: `lib/org/`, `lib/auth/actor.ts`, `lib/auth/can.ts`, `lib/auth/rbac-service.ts`, `lib/auth/check-permission.ts`, `lib/auth/permission-eval.ts`, `lib/auth/shadow-compare.ts`, `lib/auth/shadow-report.ts`, `lib/auth/system-actor.ts`, `lib/flags.ts` và `prisma/schema.prisma`.
+> Tài liệu này đào sâu lớp RBAC động (v2) đang chạy **shadow** bên cạnh matrix tĩnh v1. Mọi mô tả lấy thẳng từ code: `lib/org/`, `lib/auth/actor.ts`, `lib/auth/can.ts`, `lib/auth/rbac-service.ts`, `lib/auth/check-permission.ts`, `lib/auth/permission-eval.ts`, `lib/auth/shadow-compare.ts`, `lib/auth/shadow-report.ts`, `lib/auth/system-actor.ts`, `lib/flags.ts`, `prisma/schema.prisma` — và các mảnh go-live #09: `lib/auth/page-gates.ts`, `lib/auth/menu-permissions.ts`, `lib/auth/active-role.ts`, `lib/auth/rbac-intentional.ts`, `prisma/seed-roles.ts`, `prisma/patch-rbac-staff.ts`.
 
 ## Vị trí code
 
@@ -23,10 +23,17 @@ sidebar:
 | `lib/auth/permission-eval.ts` | `evaluatePermission()` — lõi thuần chạy v1+v2 song song + callback shadow |
 | `lib/auth/shadow-compare.ts` | `decidePermission()` — log warn khi v1≠v2, trả v1 (flag OFF) hoặc v2 (flag ON) |
 | `lib/auth/shadow-report.ts` | `recordPermissionShadow()` → ghi `RbacShadowDiff`; `isSafeToEnableRbacV2()` |
-| `lib/auth/check-permission.ts` | `checkPermission(action, target?)` — điểm vào runtime duy nhất |
+| `lib/auth/check-permission.ts` | `checkPermission` / `assertPermission` / `checkAnyPermission` / `assertAnyPermission` — điểm vào runtime duy nhất |
 | `lib/auth/system-actor.ts` | `SYSTEM_ACTOR` — Actor hệ thống cho cron/webhook (bypass scope, `isSuperAdmin=true`) |
+| `lib/auth/page-gates.ts` | `PAGE_GATES` — nguồn duy nhất "ai được vào trang nào"; sidebar + `page.tsx` dùng chung một danh sách action |
+| `lib/auth/menu-permissions.ts` | `grantedMenuActions()` — lọc menu server-side theo đúng hệ quyền cổng trang đang dùng (v1/v2 theo cờ) |
+| `lib/auth/active-role.ts` | #13 "Chuyển vai trò" trong admin — cookie `sr_active_role`, đổi **giao diện**, KHÔNG đổi quyền |
+| `lib/auth/switchable-areas.ts` | #13 helper `listSwitchableAreas()` — chuyển khu vực **cross-host** (admin↔teacher↔portal); **chưa wire** |
+| `lib/auth/rbac-intentional.ts` | `INTENTIONAL` — danh sách thu hẹp CÓ CHỦ ĐÍCH khi flip; nguồn sự thật chung cho parity test + shadow report |
+| `prisma/seed-roles.ts` | `ROLE_SEED` — 14 RoleDef + RolePermission v2 (idempotent: upsert RoleDef + reset permission) |
+| `prisma/patch-rbac-staff.ts` | K1 — gán `UserOrgRole` cho tài khoản thật (map legacy role → RoleDef @ OrgUnit) |
 
-### Trạng thái hiện tại: RBAC_V2_ENABLED mặc định OFF
+### Trạng thái hiện tại: RBAC_V2_ENABLED vẫn OFF — đèn xanh cổng lệch 10/07, chờ flip
 
 `lib/flags.ts`:
 
@@ -36,7 +43,14 @@ export function isRbacV2Enabled(): boolean {
 }
 ```
 
-**Runtime vẫn trả kết quả v1 (matrix tĩnh `permissions.ts`).** V2 chạy song song để thu thập `RbacShadowDiff`. Điều kiện flip: report lệch = 0 trong N ngày sạch (`isSafeToEnableRbacV2()`). Rollback = đổi env tức thì.
+**Runtime vẫn trả kết quả v1 (matrix tĩnh `permissions.ts`).** V2 chạy song song để thu thập `RbacShadowDiff`. Hiện trạng go-live #09 (cập nhật 12/07/2026 — chi tiết ở mục 7 bên dưới):
+
+- ✅ Call-site admin đã wire **đại trà** qua `checkPermission()`/`assertPermission()` (~246 file trong `app/` + `lib/`) — shadow-compare chạy trên traffic thật.
+- ✅ Seed RolePermission v2 đầy đủ **14 role** lên PROD (workflow `seed-prod-roles.yml`); `UserOrgRole` đã patch cho toàn bộ tài khoản thật (K1).
+- ✅ **10/07 (trưa): đèn xanh cổng lệch** — báo cáo shadow "CẦN XỬ LÝ = 0"; 15 lệch còn tồn đều CÓ CHỦ ĐÍCH (`rbac-intentional.ts`), sẽ tự hết sau flip.
+- ⏳ Còn lại trước flip: smoke 9 vai trò, **diễn tập rollback** (`docs/ke-hoach-go-live-2607/runbook-dien-tap-rollback-rbac-v2.md` — cổng (c)), flip `RBAC_V2_ENABLED=true` trước UAT 20/07, giữ shadow 1 tuần sau flip.
+
+Rollback = đổi env — **nhưng trên Vercel đổi env không tác động deployment đang chạy, phải redeploy** (đã kiểm chứng trong runbook diễn tập; Instant Rollback dùng deployment cũ với env đóng băng lúc build).
 
 ---
 
@@ -341,6 +355,12 @@ export async function checkPermission(action: string, target?: Target): Promise<
 }
 ```
 
+Ba biến thể còn lại (cùng file):
+
+- `assertPermission(action, target?)` — ném `PermissionError` nếu không đủ quyền; dùng đầu Server Action / API route.
+- `checkAnyPermission(actions, target?)` — pass nếu có **≥1** action trong danh sách (OR); gọi `auth()` + `resolveActor()` đúng 1 lần thay vì lặp mỗi action. Dùng cặp với `PAGE_GATES` để gate trang. Short-circuit ở action đầu tiên PASS nên shadow-diff chỉ ghi cho action thực sự được đánh giá.
+- `assertAnyPermission(actions, target?)` — bản ném lỗi của `checkAnyPermission`.
+
 ### `decidePermission()` (`lib/auth/shadow-compare.ts`)
 
 ```ts
@@ -370,7 +390,12 @@ export async function isSafeToEnableRbacV2(opts?: {
 }
 ```
 
-Bật `RBAC_V2_ENABLED=true` khi `isSafeToEnableRbacV2()` trả `{ safe: true }` — tức là **không có lệch nào trong 7 ngày gần nhất**. Rollback = xóa env var (tức thì, không cần deploy lại).
+`isSafeToEnableRbacV2()` trả `{ safe: true }` khi **không có lệch nào trong cửa sổ ngày sạch**. Nhưng đếm thô sẽ **không bao giờ về 0** chừng nào người giữ role bị siết còn chạm các trang mà v1 vẫn hiện nút — vì vậy báo cáo vận hành (`scripts/shadow-report.ts`, chạy qua workflow **Shadow-compare report (read-only)**) tách 2 số:
+
+- **CẦN XỬ LÝ** — lệch thật, là cổng flip (DoD #01: 3–5 ngày VN liên tiếp = 0 **trên traffic thật**);
+- **Có chủ đích** — lệch `v1=true/v2=false` do thu hẹp đã ký (`INTENTIONAL` trong `lib/auth/rbac-intentional.ts`), tự hết sau flip.
+
+Rollback = đổi env `RBAC_V2_ENABLED` **+ redeploy** (Vercel không áp env mới lên deployment đang chạy) — quy trình đã viết thành runbook diễn tập riêng (mục 7.8).
 
 ---
 
@@ -422,6 +447,129 @@ export const SYSTEM_ACTOR: Actor = {
 - Dùng cho cron, webhook, DomainEvent dispatcher — không có request/session.
 - Mọi ghi audit dùng `actorId=null`, `actorName="System"` để truy vết rõ là máy.
 - **Không dùng `SYSTEM_ACTOR` thay cho user thật trong request.**
+
+---
+
+## 7. Tiến trình go-live #09 (02/07 → 12/07)
+
+Nguồn: `docs/ke-hoach-go-live-2607/` trong repo code (`shadow-log.md`, `de-xuat-scope-v2-center-manager-teacher.md`, `runbook-dien-tap-rollback-rbac-v2.md`, `smoke-8-vai-tro.md`) + git log nhánh hiện tại.
+
+### 7.1 Wire đại trà call-sites — shadow chạy trên traffic thật
+
+~**246 file** trong `app/` + `lib/` import `lib/auth/check-permission` — phủ các module admin: leads, orders/payments, students, classes, enrollments, nhân sự (employees/jobs/hr_attendance), teachers, inventory/kits, vouchers, reports, email, tin-nhan, honors, notifications, roles, audit-log, users… Mỗi lượt gọi đánh giá v1 + v2 song song và ghi `RbacShadowDiff` khi lệch.
+
+`lib/pending-tasks.ts` (trung tâm phê duyệt & nhắc việc) cũng lọc **nhóm việc** theo đúng hệ quyền đang hiệu lực — đóng gói `evaluatePermission` + cờ `isRbacV2Enabled()` + ghi shadow fire-and-forget cho từng loại việc.
+
+### 7.2 Seed RolePermission v2 — 14 role (`prisma/seed-roles.ts`)
+
+`ROLE_SEED` hiện có **14 role** (số action mỗi role, đếm từ code 12/07):
+
+| RoleDef | Số action | | RoleDef | Số action |
+|---|---|---|---|---|
+| `SUPER_ADMIN` (system) | 4* | | `CENTER_MANAGER` | 80 |
+| `HO_ACCOUNTANT` | 26 | | `CENTER_CLASS_MANAGER` | 5 |
+| `HO_HR` | 23 | | `CENTER_SALES_CSM` | 28 |
+| `CENTER_HR` | 13 | | `TEACHER` | 32 |
+| `HO_MARKETING` | 37 | | `ASSISTANT_TEACHER` | 1 |
+| `TRAINING` | 37 | | `CENTER_ACCOUNTANT` | 8 |
+| `HO_SALE` | 1 | | `PARENT` (system) | 1 |
+
+\* SUPER_ADMIN bypass toàn bộ trong `can()` v2 — 4 dòng seed chỉ để khớp v1 + rõ ý.
+
+Các mốc đáng nhớ:
+
+- **Vá seed stub (09/07, Kiệt duyệt `de-xuat-scope-v2-center-manager-teacher.md`):** trước đó `CENTER_MANAGER` chỉ có **6** permission ở v2 (v1: 111), `TEACHER` có **3** (v1: 35) — đối chiếu tĩnh (`scripts/rbac-parity.ts`) cho thấy ~137 action sẽ mất quyền ngay khi flip. Vá: CENTER_MANAGER 6→78 (nay 80 sau khi #17 thêm `report-cards:*`), TEACHER 3→32. Nguyên tắc quyết định là **giữ / siết / bỏ từng action**, không "chép v1 sang v2".
+- **Quy tắc R1 — scopeType:** action còn ≥1 call-site gọi trần (`checkPermission("leads:view-all")` không target) **phải seed `GLOBAL`** — vì `scopeMatches()` trả `false` khi scope CENTER/CLASS thiếu target, gán scope hẹp cho action gọi trần là *khoá trang*, không phải *siết scope*. Cách ly cơ sở đến từ `scopedDb`, không từ `scopeType`. Guard: `scripts/rbac-scope-audit.ts` + `lib/auth/rbac-scope.test.ts`. Scope hẹp chỉ giữ khi mọi call-site đã truyền target (ví dụ `attendance:edit`).
+- **Role mới `CENTER_HR`** (Kiệt duyệt Phương án A 06/07, addendum HR): subset "vận hành hằng ngày tại cơ sở" của `HO_HR` (13 action, phần lớn scope CENTER) — giống pattern `CENTER_ACCOUNTANT` ⊂ `HO_ACCOUNTANT`. Có `jobs:view/create/edit/delete` (user chốt 09/07: TTS Nhân sự là người đăng tin tuyển dụng). **Không** có lương/hồ sơ cá nhân/payroll (giữ tập trung ở HO_HR).
+- **Role code là `TRAINING`**, không phải `HO_TRAINING` (đã sửa + áp dụng thật lên DEV).
+- **Vá 5 action mồ côi (09/07):** đợt vá seed chuyển 5 action khỏi CENTER_MANAGER nhưng quên thêm vào role nhận bàn giao ⇒ sau flip không role thường nào làm được: `installments:approve`, `inventory:edit` → `HO_ACCOUNTANT`; `news:delete`, `honors:settings` → `HO_MARKETING`; `course-packages:edit` → `TRAINING`. Có test "không action mồ côi" giữ lại.
+- **Parity tĩnh:** `lib/auth/rbac-parity.test.ts` — mọi lệch v1↔v2 ở tầng định nghĩa phải nằm trong danh sách `INTENTIONAL` đã ký; sweep 09/07: 13/13 test pass, không seed-gap ngoài ý muốn.
+
+### 7.3 Thu hẹp có chủ đích khi flip (`lib/auth/rbac-intentional.ts`)
+
+`INTENTIONAL[role]` = action role đó có ở v1 nhưng **cố ý** không có ở v2 — mỗi dòng là quyền người thật sẽ mất ngay khi flip, chỉ thêm khi đã ký:
+
+| Role | Số action siết | Đi về đâu |
+|---|---|---|
+| `CENTER_MANAGER` | 30 | Nội dung đối ngoại → `HO_MARKETING` · chương trình & giáo án → `TRAINING` · tiền & kho → `HO_ACCOUNTANT` · nhân sự & tuyển dụng → `CENTER_HR` · cấu hình hệ thống + xoá cứng → `SUPER_ADMIN` |
+| `HR` | 10 | Lương/hồ sơ cá nhân/tuyển dụng tập trung ở `HO_HR`; TTS cơ sở dùng `CENTER_HR` |
+| `TEACHER` | 3 | `completions:manage`, `sessions:create`, `inventory:movement` (câu 5–6, 48) |
+
+`isIntentionalMismatch()` là hàm phân loại chung cho parity test + shadow report — lệch chỉ được coi "có chủ đích" khi **mọi** nguồn cấp v1 của user đều nằm trong danh sách.
+
+:::caution[Vận hành sau flip]
+Người giữ role bị siết (ví dụ QL cơ sở) sẽ **mất 9 nhóm quyền ngay khi flip** — đúng phiếu đã ký, nhưng phải báo trước để không bị tưởng là hệ hỏng. Tiền/kho/voucher → Kế toán HO; xoá cứng → SUPER_ADMIN; nội dung → Marketing HO.
+:::
+
+### 7.4 Patch `UserOrgRole` cho tài khoản thật (K1) + sự cố 14 user
+
+v2 lấy quyền **duy nhất** từ `UserOrgRole → RoleDef → RolePermission` — nhân sự thật chưa có dòng nào thì `resolveActor()` ra scope rỗng (vỡ dropdown cơ sở, và flip sẽ khoá tài khoản). `prisma/patch-rbac-staff.ts` map role legacy → RoleDef @ OrgUnit:
+
+| Role legacy (v1) | RoleDef @ OrgUnit (v2) |
+|---|---|
+| `SUPER_ADMIN` | `SUPER_ADMIN` @ HO |
+| `CENTER_MANAGER` | `CENTER_MANAGER` @ cơ sở |
+| `SALES_CSM` | `CENTER_SALES_CSM` @ cơ sở |
+| `TEACHER` | `TEACHER` @ cơ sở |
+| `ACCOUNTANT` | có `centerId` → `CENTER_ACCOUNTANT` @ cơ sở; không → `HO_ACCOUNTANT` @ HO |
+| `HR` | có `centerId` → `CENTER_HR` @ cơ sở; không → `HO_HR` @ HO (sửa 06/07 — trước đó hard-code HO) |
+| `MARKETING` | `HO_MARKETING` @ HO |
+| `TRAINING` | `TRAINING` @ HO |
+| `PARENT` | bỏ qua — portal đi theo ownership |
+
+Cơ sở suy từ `User.centerId`, fallback đuôi email `.cs1@`/`.cs2@`; không suy được → **SKIP + cảnh báo** (không đoán bừa). Idempotent (upsert khoá composite), không xoá, không reset RolePermission. Chạy qua workflow **Patch UserOrgRole cho nhân sự (prod)** — mặc định dry-run, `mode=apply` phải gõ đúng chuỗi xác nhận.
+
+Hai sự cố đã gặp (ghi trong `shadow-log.md`):
+
+- **Deadlock bootstrap RC-A (09/07):** không thể set đơn vị cho tài khoản qua UI vì picker "Đơn vị" lọc theo chính `UserOrgRole` của người thao tác — `admin@` chưa có dòng nào ⇒ picker rỗng. Phải chạy patch **trước**, sửa tài khoản sau.
+- **14 người thật thiếu `UserOrgRole` trên prod (sáng 10/07):** batch apply 17 dòng hôm 09/07 **chưa từng chạy thành công** (chỉ có 2 lần dry-run được dán vào chat, không có output apply). Chẩn đoán bằng dry-run (`sẽ ghi 17 · giữ nguyên 2`) → apply lại qua workflow. Không phải bị xoá hàng loạt: `seedRoles()` không đụng `UserOrgRole` (FK `onDelete: Restrict`).
+
+### 7.5 Nhật ký shadow — đèn xanh cổng lệch 10/07
+
+Sau khi apply K1 + re-seed prod đúng đường (workflow) + `TRUNCATE "RbacShadowDiff"`, 3 vòng phân loại trên traffic thật trong ngày 10/07:
+
+| Vòng | Lệch | Kết luận |
+|---|---|---|
+| 1 | 778 | Nhiễu coverage TRƯỚC apply (14 người rỗng quyền v2) — TRUNCATE |
+| 2 | 29 | Tín hiệu thật đầu tiên: **27 lệch thật từ 2 bug** (25 × `hr_attendance:adjust` — call-site `cfg.can` gọi trần mà scanner không thấy → vá seed GLOBAL + mở rộng scanner; 2 × `hr_attendance:checkin` — seed OWN đòi `createdById` nhưng call-site truyền `centerId` → đổi GLOBAL) + 2 có chủ đích |
+| 3 | 15 | **CẦN XỬ LÝ = 0** 🟢 — 15 lệch còn lại đều có chủ đích (QL cơ sở chạm 9 action đã ký siết), tự hết sau flip |
+
+Quy tắc vàng của đồng hồ ngày sạch: mọi thay đổi đổi hành vi v2 (sửa `seed-roles.ts`/`can.ts`/`permissions.ts`, gán/rút `UserOrgRole`) ⇒ `TRUNCATE` + đếm lại từ đầu. Đọc số hằng ngày qua workflow **Shadow-compare report (read-only)** — không mở SQL Editor tay.
+
+### 7.6 PAGE_GATES + menu theo cờ — menu và cổng nói cùng một câu chuyện
+
+Smoke prod 10/07 lòi ra 2 lớp lỗi ngược nhau, cùng gốc là sidebar và `page.tsx` mỗi bên tự khai danh sách action:
+
+1. **Dead link** — menu hiện (perm A) nhưng trang gác bằng action B mà vai đó không có ⇒ bấm vào là văng về `/dashboard`.
+2. **Hở quyền theo URL** — menu giấu nhưng trang gác bằng action rộng hơn ⇒ gõ URL là vào (Kế toán/HR/Marketing đọc được tin nhắn phụ huynh, học bạ). `scopedDb` không cứu được lớp này — nó cách ly *cơ sở*, không cách ly *chức năng*.
+
+Sửa gốc bằng `PAGE_GATES` (`lib/auth/page-gates.ts`): mỗi route khai đúng **một** danh sách action (OR) — sidebar dùng chính mảng này làm `perm`, `page.tsx` dùng chính nó làm gate (qua `checkAnyPermission`) ⇒ không thể lệch nhau nữa; `page-gates.test.ts` khoá lại (ngoại lệ tường minh trong `GATE_MISMATCH_ALLOWLIST`).
+
+**Menu đi theo cờ:** trước 10/07 sidebar lọc menu bằng `can()` v1 tĩnh trong khi cổng trang theo cờ — bật cờ sẽ tự sinh lại đúng 2 lớp lỗi trên. Nay layout admin (server) gọi `grantedMenuActions()` (`lib/auth/menu-permissions.ts`) — trả xuống sidebar tập action đã chốt theo đúng hệ quyền cổng đang dùng. Điểm tinh tế: nhánh v2 hỏi **"user có GIỮ action này không"** (ở bất kỳ scope nào — `v2HoldsAction`), *không* hỏi "dùng được ngay với target này không" — nếu hỏi kiểu sau, lúc flip mọi mục menu gác bằng action scope-CENTER/ASSIGNED sẽ biến mất oan (menu không có target để truyền). An toàn vì action dùng làm gate trần trong `PAGE_GATES` bắt buộc `GLOBAL` (test ép). Menu **không ghi shadow-diff** — tránh bơm ~120 dòng nhiễu mỗi lần mở trang.
+
+### 7.7 Nút "Chuyển vai trò" (#13, câu 11 BGĐ) — đổi giao diện, KHÔNG đổi quyền
+
+Cho người kiêm nhiều vai (QL cơ sở + GV + Đào tạo…). Hai concept **tách bạch**, đừng nhầm:
+
+| | `lib/auth/active-role.ts` | `lib/auth/switchable-areas.ts` |
+|---|---|---|
+| Là gì | Bộ lọc vai trò cookie-based **trong admin** (`sr_active_role`) — đổi menu + panel dashboard mặc định | Helper `listSwitchableAreas()` — chuyển khu vực **cross-host** admin↔teacher↔portal |
+| Trạng thái | **Đã ship** (#13 phase-1, chốt 09/07) | **Chưa wire** — building block đã test, chờ #10 panel đa-vai |
+| Nguồn sự thật | `getEffectiveRoles` (cờ OFF) / `actor.orgRoles` (cờ ON) | `decideRoute` — area "chuyển được" ⇔ decideRoute không đá user khỏi host đó |
+
+Nguyên tắc của `active-role.ts`: quyền **không đổi** — `resolveActor` vẫn union mọi `UserOrgRole`, `checkPermission` vẫn xét toàn bộ vai. Chỉ menu/dashboard bị lọc (`menuUserForRole` / `menuActorForRole`; `isSuperAdmin` hạ theo vai đang chọn để chọn "Giáo viên" không còn thấy menu quản trị; `grantsAllow` giữ nguyên — grant gắn với con người, không gắn với vai). Cookie do client set nên `resolveActiveRoleFrom` chỉ nhận giá trị user **thực sự giữ**. `activeRoleOptions` đổi bộ mã theo cờ: OFF → vai legacy, ON → RoleDef code (2 bộ mã chỉ trùng 5/9 — để switcher chọn mã legacy khi menu đọc v2 là menu nói dối). Kèm dọn dẹp: dedup `getEffectiveRoles` (Set — tránh nhân đôi item RoleSwitcher), gỡ helper chết `hasMultipleRoles`.
+
+Muốn thu hẹp quyền thật theo vai đang chọn (least-privilege) phải nhét `activeRole` vào JWT + lọc trong `resolveActor` + đổi `scopedDb` — đổi hành vi v2, reset đồng hồ shadow ⇒ đã chốt 09/07: giai đoạn này chỉ đổi giao diện.
+
+### 7.8 Runbook rollback + workflow vận hành
+
+| Công cụ | Loại | Vai trò |
+|---|---|---|
+| `.github/workflows/seed-prod-roles.yml` — *Seed Production RolePermission* | `workflow_dispatch` | Seed RoleDef + RolePermission v2 lên PROD (idempotent; **ghi đè** chỉnh tay runtime bằng định nghĩa trong `seed-roles.ts`; không đổi hành vi tới khi flip) |
+| `.github/workflows/shadow-report.yml` — *Shadow-compare report (read-only)* | `workflow_dispatch` | Báo cáo lệch hằng ngày (C1/C2): preflight coverage, lệch theo ngày/action, cổng flip — chỉ đọc, kết quả ở Summary |
+| `.github/workflows/patch-rbac-staff.yml` — *Patch UserOrgRole cho nhân sự (prod)* | `workflow_dispatch` | K1 — mặc định dry-run; apply cần chuỗi xác nhận; ghi xong phải TRUNCATE + đếm lại đồng hồ |
+| `scripts/check-action-guards.mjs` | script tay (chưa vào `ci.yml`) | Quét mọi file `'use server'` + `app/api/**/route.ts`, **fail** nếu exported async function không resolve guard (`auth(` / `assertPermission(` / `checkPermission(`… — trực tiếp hoặc transitively); cron/webhook phải có `CRON_SECRET`/verify chữ ký |
+| `docs/ke-hoach-go-live-2607/runbook-dien-tap-rollback-rbac-v2.md` | runbook | **Cổng (c) của flip #09** — diễn tập đường lui trước khi flip thật + đo thời gian (mục tiêu < 10 phút). Hai sự thật nền: đổi env không tác động deployment đang chạy (phải redeploy); Instant Rollback không build lại, deployment cũ giữ env đóng băng lúc build |
 
 ---
 

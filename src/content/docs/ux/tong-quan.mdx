@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-> Phân tích **lớp giao diện & tương tác thực tế** của site Admin (`admin.satarobo.vn`), từ component thật (`app/(admin)/**/_components`, `components/admin`, `components/ui`). Góc này bổ sung cho các trang data/engine. Hiện chỉ site **Admin** được phân tích UX (Portal đã có mục bảo mật riêng).
+> Phân tích **lớp giao diện & tương tác thực tế** của site Admin (`admin.satarobo.vn`), từ component thật (`app/(admin)/**/_components`, `components/admin`, `components/ui`). Góc này bổ sung cho các trang data/engine. Trang này phân tích site **Admin**; site **giáo viên** (design system TeachUI) xem [Site giáo viên](/teacher/tong-quan/), Portal đã có mục bảo mật riêng.
 
 ## Shell — bố cục sau đăng nhập
 
@@ -31,6 +31,10 @@ flowchart LR
 ## Thư viện UI (admin)
 
 shadcn/ui primitives (20): `accordion · alert · avatar · badge · button · card · dialog · dropdown-menu · form · input · label · progress · select · separator · sheet · sonner · switch · table · tabs · textarea`. Biểu đồ: **Recharts** (admin-only, animation 300ms). **KHÔNG** Magic UI / Framer Motion trong admin (ESLint chặn).
+
+:::note[Design system TeachUI — site giáo viên]
+Từ 07/2026 hệ có thêm design system **TeachUI** cho site giáo viên riêng (`giaovien.satarobo.vn`, route group `app/(teacher)/`): tokens port từ TeachUI với **cam `#F97316` là tone thương hiệu duy nhất** (loại bỏ tím), hỗ trợ **dark mode** (class `.dark` scoped trên `.teacher-root`, cùng pattern với auth "Waves" — không đụng `:root` của admin/portal/public). Chi tiết: [Site giáo viên](/teacher/tong-quan/).
+:::
 
 ## 6 mẫu tương tác chung (toàn bộ module)
 

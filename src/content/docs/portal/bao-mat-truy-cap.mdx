@@ -12,7 +12,8 @@ sidebar:
 ```
 lib/portal/
 ├── session.ts           — getPortalContext / requireActiveStudent / assertOwnsStudent / makeActiveSiteToken
-└── active-site-token.ts — makeToken / verifyToken (ký HMAC SHA-256, không server-only)
+├── active-site-token.ts — makeToken / verifyToken (ký HMAC SHA-256, không server-only)
+└── db.ts                — portalDb(owner): ownership-scope tầng Prisma (#03)
 
 app/(portal)/portal/
 ├── layout.tsx           — auth gate + role guard (hasStaffRole → /dashboard)
@@ -246,6 +247,19 @@ if (hasStaffRole(session.user)) redirect("/dashboard");
 Hàm `hasStaffRole()` từ `lib/auth/permissions.ts` kiểm tra: nếu user có **bất kỳ role nào không phải `PARENT`** (nhân viên có thể đa vai trò), họ bị redirect sang admin dashboard. Điều này ngăn nhân viên vô tình xem portal với ngữ cảnh PARENT.
 
 Metadata layout cũng đặt `robots: { index: false, follow: false }` — Google không index các trang portal.
+
+### Lớp 5 — portalDb: ownership-scope tầng DB (#03)
+
+Từ 10/07/2026, mọi truy vấn đọc của portal đi qua **`portalDb(owner)`** (`lib/portal/db.ts`) — một Prisma Client Extension tương tự [scopedDb](/auth/scoped-db/) của admin, nhưng cách ly theo **quan hệ sở hữu** thay vì cơ sở (actor `PARENT` không có `UserOrgRole` → `visibleCenterIds = []` → `scopedDb` sẽ chặn sạch dữ liệu con).
+
+Cơ chế tóm tắt:
+
+- **READ** trên model có đường sở hữu → tự `AND` điều-kiện-sở-hữu vào `where`: `Student` neo `parentUserId`; nhóm sở hữu trực tiếp (`Enrollment`, `Attendance`, `ExamAttempt`, `ParentRequest`…) neo `studentId IN childIds`; `ConversationMessage` đi qua relation `enrollment → studentId`.
+- Scope theo **tất cả các con** (`childIds`), không theo `activeStudent` — tin nhắn xem cross-child là tính năng. `childIds = []` → deny-all (fail-safe).
+- `findUnique` **hậu kiểm sở hữu** chống IDOR, chịu được `select` hẹp (tự merge field sở hữu vào query rồi strip).
+- **WRITE không hook** — ownership của write vẫn do guard tay + data lo.
+
+`portalDb` là **belt-and-suspenders** trên 3 hàm cổng ở trên, không thay thế chúng: query hiện trạng vốn đã neo `studentId` đúng nên kết quả không đổi — lớp này chỉ chặn thêm khi một query tương lai *quên* neo. 15 file portal đã migrate; code portal mới bắt buộc dùng `portalDb` hoặc helper `lib/portal/*` (ESLint chặn import `@/lib/db` trần). Chi tiết cơ chế + bản đồ sở hữu đầy đủ: [Auth — scopedDb & portalDb](/auth/scoped-db/#portaldb--ownership-scope-cho-portal-phụ-huynh-03-đóng-1007).
 
 ## Liên kết admin → portal
 

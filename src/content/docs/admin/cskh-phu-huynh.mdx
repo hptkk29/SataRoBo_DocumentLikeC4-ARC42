@@ -48,6 +48,10 @@ CONSENT_CHANGE → Đổi đồng ý dùng ảnh (R7-05 AC5)
 OTHER          → Khác
 ```
 
+:::note[Consent ảnh đã self-service (#08, 07/07/2026)]
+Phụ huynh nay **tự bật/thu hồi** đồng ý dùng hình ảnh cho từng con ngay trên portal (trang Hồ sơ con — `setMediaConsentAction`, ghi `AuditLog` `CONSENT_GRANTED/CONSENT_REVOKED` cùng transaction). Admin **không còn phải xử lý thủ công** loại nhu cầu này qua yêu cầu PH; `CONSENT_CHANGE` vẫn tồn tại trong enum nhưng form portal không cho chọn. Tra cứu ai đổi consent lúc nào: xem AuditLog (entityType `StudentConsent`). Chi tiết: [Portal — Hình ảnh & Consent](/portal/hinh-anh-consent/).
+:::
+
 ### 1.2 Vòng đời yêu cầu phụ huynh
 
 ```mermaid
@@ -153,6 +157,14 @@ export async function resolveAbsence(input: {
 | `_components/request-row.tsx` | Hàng yêu cầu trong danh sách — phân nhánh luồng xử lý chung vs. báo vắng |
 | `bao-vang/_components/absence-row.tsx` | Component hàng báo vắng (trang `/bao-vang` nay redirect về `?type=ABSENCE`) |
 
+### 1.6 Thông báo yêu cầu mới + nhắc quá hạn (#08 L8.2, câu 40)
+
+Từ 07/07/2026, admin **được hệ thống báo chủ động** thay vì phải tự vào trang kiểm tra:
+
+- **Khi PH tạo yêu cầu**: `createParentRequest` (portal) phát `DomainEvent` `parent_request.created` **cùng transaction** → handler `lib/events/handlers/parent-request.ts` → `notifyParentRequestCreated` (`lib/portal/parent-request-notify.ts`) tạo `StaffNotification` cho **mọi `SALES_CSM` + `CENTER_MANAGER` active tại cơ sở của học viên** (HV chưa gắn cơ sở → báo tất cả Sale/QL). Idempotent theo `(userId, dedupeKey)` — replay không nhân đôi.
+- **Nhắc quá hạn**: cron `/api/cron/parent-request-reminder` (vercel.json, mỗi giờ) quét `ParentRequest` `PENDING` quá **12h** → nhắc đúng **một lần**/yêu cầu.
+- **Link trong thông báo**: `ABSENCE` → `/parent-requests/bao-vang`; các loại khác → `/parent-requests`.
+
 ---
 
 ## 2. Đánh giá PH / Khảo sát NPS
@@ -180,6 +192,13 @@ Model `ParentFeedback` (`schema.prisma` dòng 3600) — không có enum trạng 
 - `response`: string 1–2000 ký tự (bắt buộc)
 
 **UI component:** `_components/feedback-reply.tsx`
+
+**Cách ly theo cơ sở (L8.1, 04/07/2026)** — `parent-feedback/page.tsx`: `ParentFeedback.studentId` là **cột phẳng** (không có relation `student` trong schema) nên không lọc được `where: { student: { centerId } }`. Trang cách ly **2 bước**:
+
+1. `resolveActor(session.user.id)`; actor **global** (`isSuperAdmin` hoặc `isHoLevel`) → thấy tất cả.
+2. Actor non-global: lấy id học viên trong tầm nhìn qua `scopedDb(actor).student.findMany` (tái dùng cổng cách ly chuẩn #03) → lọc `where: { studentId: { in: [...] } }` — áp cho **cả danh sách lẫn aggregate** (điểm TB, tổng số).
+
+Hệ quả: feedback `studentId = null` (góp ý chung, không gắn học viên) **tự rớt** khỏi kết quả non-global — chỉ SUPER_ADMIN/Hội sở thấy, kèm nhãn "Góp ý chung (chỉ Hội sở thấy)"; UI hiện ghi chú giải thích cho actor cấp cơ sở.
 
 ### 2.2 Khảo sát NPS (`khao-sat`)
 
@@ -385,37 +404,45 @@ Action hoàn tất task: `completeCareTask(id)` — xem mục 5.2 (dùng chung `
 
 ## 7. Tin nhắn hai chiều PH↔GV (`tin-nhan`)
 
-Kênh nhắn tin trực tiếp giữa **phụ huynh và giáo viên/CSKH** theo từng **đăng ký học** (`Enrollment`) — không đi qua Messenger/Zalo. Phía phụ huynh dùng ở Portal; phía admin ở `/admin/tin-nhan`.
+Kênh nhắn tin trực tiếp giữa **phụ huynh và giáo viên/CSKH** — không đi qua Messenger/Zalo. Phía phụ huynh dùng ở Portal; phía admin ở `/admin/tin-nhan`.
+
+:::note[Phương án (b) — hội thoại đọc THEO HỌC VIÊN (Kiệt chọn 10/07/2026)]
+Tin nhắn vẫn **ghi** theo `enrollmentId`, nhưng inbox admin nay hiển thị **theo học viên** (`?s=<studentId>`): mở 1 HV là thấy **toàn bộ lịch sử** qua mọi enrollment (kể cả `TRANSFERRED`/`COMPLETED`) — HV chuyển lớp/cơ sở **không mất liền mạch** hội thoại. Link cũ `?e=<enrollmentId>` (bookmark) vẫn hoạt động — page tự resolve về học viên qua `scopedDb`. E2E: `tests/e2e/r7/conversation-by-student.spec.ts`.
+:::
 
 ### 7.1 Mô hình dữ liệu
 
-Model `ConversationMessage` (thread phẳng theo `enrollmentId`, không có bảng thread riêng):
+Model `ConversationMessage` (phẳng theo `enrollmentId`, không có bảng thread riêng):
 
 | Field | Kiểu | Ghi chú |
 |---|---|---|
-| `enrollmentId` | `String` | Thread = 1 đăng ký học |
+| `enrollmentId` | `String` | Tin ghi vào 1 đăng ký học |
 | `authorUserId` | `String` | Người gửi |
 | `authorSide` | `ConversationSide` | `PARENT` \| `STAFF` |
-| `body` | `Text` | Nội dung |
+| `body` | `Text` | Nội dung (1–2000 ký tự) |
 | `readByParentAt` | `DateTime?` | Null = PH chưa đọc |
 | `readByStaffAt` | `DateTime?` | Null = staff chưa đọc |
+| `centerId` | `String?` | Denormalize từ Enrollment (#03 Pha A); model đã flip vào `SCOPED_MODELS` (Pha B) — cách ly cơ sở tầng query |
 
-Service: `lib/conversation/service` — `getThread()`, `markThreadRead()`, `postMessage()`.
+Service: `lib/conversation/service.ts` — đọc theo HV: `getThreadForStudent(studentId, { classIds? })` · `markStudentThreadRead()` · `listStudentThreadSummaries()` (inbox: tin mới nhất + số tin PH chưa đọc theo HV); ghi: `postMessage()` (emit `conversation.message_posted`, dedupe theo messageId).
 
 ### 7.2 Action surface
 
 | Action | File | Gate | Tác dụng |
 |---|---|---|---|
 | `sendStaffMessage(input)` | `tin-nhan/_actions.ts` | `classes:view-all` \| `classes:view-own` + `staffOwnsEnrollment` | Gửi tin phía staff (`authorSide=STAFF`); chống IDOR theo lớp phụ trách |
-| `staffOwnsEnrollment(actor, enrollmentId)` | `tin-nhan/_actions.ts` | — | Helper: staff có phụ trách lớp của đăng ký này không |
+| `staffOwnsEnrollment(actor, enrollmentId)` | `tin-nhan/_actions.ts` | — (helper nội bộ, **không export** — export sẽ thành public endpoint nhận actor giả) | Staff có phụ trách lớp của đăng ký này không (GV: `assignedClassIds`; Manager/Super: `scopedDb`) |
+
+**Đích trả lời = enrollment HIỆN HÀNH trong tầm nhìn actor** (ưu tiên đang học `CONFIRMED/STUDYING/ACTIVE`, fallback mới nhất) — manager cơ sở mới trả lời vào luồng mới, tin mới mang `centerId` mới. HV không có enrollment nào trong phạm vi actor → **chỉ xem**, không có form trả lời.
 
 ### 7.3 Phân quyền & cách ly cơ sở
 
-Menu gate: `parent-requests:manage` **hoặc** `classes:view-own` (CSKH/quản lý + GV) — ẩn khỏi KT/MKT/HR/Training theo vệ sinh sidebar (FL W0-NAV-2). Trang re-check quyền:
-- **Manager/Super** (`classes:view-all`): danh sách lớp lấy qua `scopedDb(actor)` → **cách ly cơ sở** (CS1 không thấy hội thoại CS2).
-- **GV** (`classes:view-own`): chỉ lớp được phân công (`allowedClassIds`).
+Gate trang gom về `PAGE_GATES["/tin-nhan"]` (`lib/auth/page-gates.ts`): `parent-requests:manage` **hoặc** `classes:view-own`, check bằng `checkAnyPermission` — hội thoại PH là PII, trước 10/07 gác bằng `classes:view-all` khiến Đào tạo/HR/Kế toán/Marketing đọc được tin nhắn mọi nhà bằng cách gõ URL (menu vẫn giấu). Phạm vi đọc quyết định riêng bằng `classes:view-all`:
 
-**UI component:** `_components/reply-form.tsx`.
+- **Manager/Super** (`classes:view-all`): inbox = mọi HV trong tầm nhìn `scopedDb(actor).student` có ≥ 1 tin nhắn — **entitlement theo `Student.centerId` = cơ sở HIỆN TẠI** (tiền lệ câu 20, transfer cập nhật ở `lib/transfer/service.ts`) → CS1 không thấy hội thoại CS2.
+- **GV** (`classes:view-own`): chỉ HV có enrollment trong lớp phân công (`actor.assignedClassIds`), và `getThreadForStudent` lọc `classIds` — GV **không** đọc được lịch sử lớp/cơ sở khác (câu 19).
+
+Khi luồng trải qua ≥ 2 lớp (HV đã chuyển), mỗi tin hiển thị thêm **nhãn lớp**. **UI component:** `_components/reply-form.tsx`.
 
 ---
 

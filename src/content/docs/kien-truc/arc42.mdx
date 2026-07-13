@@ -11,7 +11,7 @@ Tài liệu kiến trúc theo khung **arc42** (12 chương). Mỗi chương tóm
 
 ## 1. Giới thiệu & Mục tiêu
 
-Sata Robo VN = brand hub + Admin CMS + Portal phụ huynh cho trung tâm giáo dục robot (Đà Nẵng), chạy **một app Next.js** trên 3 tên miền. Vận hành đào tạo **offline** Sata 1–8 + Combo, tuyển sinh **Messenger-first**.
+Sata Robo VN = brand hub + Admin CMS + Portal phụ huynh + Site giáo viên cho trung tâm giáo dục robot (Đà Nẵng), chạy **một app Next.js** trên **4 tên miền**: `satarobo.vn` (public), `admin.satarobo.vn`, `hocvien.satarobo.vn` (portal), `giaovien.satarobo.vn` (site GV — `TEACHER_SITE_ENABLED` ON từ 10/07/2026, xem ADR-14); kèm host tĩnh `sale.satarobo.vn` (form nhập liệu Sale → MISA AMIS CRM, không auth). Vận hành đào tạo **offline** Sata 1–8 + Combo, tuyển sinh **Messenger-first**.
 
 **Mục tiêu chất lượng hàng đầu:**
 
@@ -87,7 +87,7 @@ Prod chạy **serverless** trên Vercel (region hnd1) + Supabase pooler + Upstas
 
 ## 9. Quyết định kiến trúc (ADR)
 
-Xem [danh mục ADR](/kien-truc/adr/) — 12 quyết định (modular monolith, OrgUnit, RBAC động, scopedDb, DomainEvent, login chung, idempotency…).
+Xem [danh mục ADR](/kien-truc/adr/) — 15 quyết định (modular monolith, OrgUnit, RBAC động, scopedDb, DomainEvent, login chung, idempotency, site giáo viên riêng, Vercel Git auto-deploy…).
 
 ## 10. Yêu cầu chất lượng
 
@@ -97,13 +97,14 @@ Xem [danh mục ADR](/kien-truc/adr/) — 12 quyết định (modular monolith, 
 
 ## 11. Rủi ro & Nợ kỹ thuật
 
-| Hạng mục | Trạng thái |
+| Hạng mục | Trạng thái (cập nhật 13/07/2026) |
 |---|---|
-| **RBAC v2 chưa bật** | `RBAC_V2_ENABLED` OFF — chạy shadow, cần 7 ngày 0 lệch để flip |
-| **219 file dùng `@/lib/db` trần** | chưa qua scopedDb (allowlist) — mục tiêu → 0, ESLint sẽ chặn |
-| **`ReportCard`/`EvaluationRound` SCOPE_EXEMPT** | scope thủ công — nợ kỹ thuật có ghi chú |
-| **Audit kép** | AuditLog hợp nhất + nhiều bảng audit riêng song song |
-| **Feature-flag còn OFF** | `SCORM_ENABLED`, `EVAL_V2_ENABLED`, `SESSION_LIFECYCLE_V2`, `MEDIA_SIGNED_URL`, `PORTAL_V2_ENABLED`, `RBAC_V2_ENABLED` — build xong, bật dần bằng env. `CONVERT_V2`/`COMMON_LOGIN`/`DISPATCHER` **mặc định ON** |
+| **RBAC v2 chưa bật** | `RBAC_V2_ENABLED` OFF — chạy shadow. **Đèn xanh cổng lệch 10/07/2026** (lệch "CẦN XỬ LÝ" = 0, 15 lệch có chủ đích); seed v2 đã vá + runbook diễn tập rollback → **sẵn sàng flip** |
+| ~~209 file dùng `@/lib/db` trần~~ | ✅ **ĐÓNG 10/07/2026** (#03) — allowlist còn **3 file**; portal phụ huynh dùng `portalDb` (ownership-scope); ESLint khóa cứng |
+| ~~`ReportCard`/`EvaluationRound` SCOPE_EXEMPT~~ | ✅ **ĐÓNG 10/07/2026** — `ReportCard`/`ConversationMessage`/`EvaluationRound` (+`Attendance` 08/07) đã flip vào `SCOPED_MODELS` sau backfill `centerId`; `EvaluationRound` null = vòng toàn hệ thống (`NULL_IS_GLOBAL_MODELS`) |
+| **scopedDb chưa auto-scope chiều GHI** | extension vẫn chỉ chặn method đọc — nợ kỹ thuật lớn nhất còn lại (H1) |
+| **Audit kép** | AuditLog hợp nhất; 5 bảng audit cũ đã **freeze ngừng ghi** (#05, 09/07/2026) — còn dọn viewer |
+| **Feature-flag còn OFF** | `SCORM_ENABLED`, `EVAL_V2_ENABLED`, `SESSION_LIFECYCLE_V2`, `MEDIA_SIGNED_URL`, `PORTAL_V2_ENABLED`, `RBAC_V2_ENABLED` — build xong, bật dần bằng env. `CONVERT_V2`/`COMMON_LOGIN`/`DISPATCHER`/**`TEACHER_SITE_ENABLED`** (flip 10/07/2026) **mặc định ON** |
 | **Bảng 2-phase** | `TrialClass` v1 đọc-only cạnh `TrialClassV2` |
 
 ## 12. Thuật ngữ (Glossary)

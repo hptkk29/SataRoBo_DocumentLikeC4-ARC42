@@ -1,6 +1,6 @@
 ---
 title: "SIS chi tiết — Thanh toán & Biên lai"
-description: Cơ chế 2 tầng Sale-Kế toán, idempotency chống double-confirm, optimistic lock chống race condition, và phát biên lai nguyên tử — đọc thẳng từ code R7-04.
+description: Cơ chế 2 tầng Sale-Kế toán, idempotency chống double-confirm, optimistic lock, phát biên lai nguyên tử, vá cộng đôi "đã nộp" (K3), màn xác nhận kế toán + PII break-glass (#15) — đọc thẳng từ code.
 sidebar:
   order: 5
 ---
@@ -15,7 +15,10 @@ sidebar:
 | `lib/finance/payment.ts` | Business logic thuần: `recordPayment`, `confirmPayment`, `rejectPayment`, `adjustPayment`, `refundPayment` |
 | `lib/finance/receipt.ts` | Phát biên lai nguyên tử (`issueReceipt`) — gọi **trong** transaction xác nhận |
 | `lib/finance/invoice-code.ts` | Sinh mã hoá đơn `INV-{CS}-{YYYY}-####` qua `Counter` |
-| `app/(admin)/admin/payments/_actions.ts` | Server Actions: auth gate, scope check, Zod validate → gọi lib |
+| `app/(admin)/admin/payments/_actions.ts` | Server Actions: auth gate, scope check, Zod validate → gọi lib; flat DTO `PaymentListRow` (PII mask sẵn) + break-glass `revealPaymentsPii` |
+| `lib/finance/pii-mask.ts` | Hàm thuần che PII: `maskNationalId` (CCCD) · `maskAddress` (địa chỉ) — #15 câu 32 |
+| `lib/pdf/receipt.tsx` | Component PDF phiếu thu in (`ReceiptPdf`, `@react-pdf/renderer`) — #15 câu 26 |
+| `app/(admin)/admin/payments/[id]/phieu-thu/route.ts` | Route GET trả PDF phiếu thu — gate `payments:manage` + scopedDb chống IDOR |
 | `prisma/schema.prisma` | `model Payment` · `model Receipt` · `model IdempotencyKey` · `model Counter` |
 
 ---
@@ -137,6 +140,39 @@ export async function ensureOrderPaymentRecorded(tx: Tx, params: {
 3. **Tự đẩy lead sang REGISTERED** — gọi `maybeAdvanceLeadToRegistered` (guard `status = AWAITING_DECISION`, idempotent) + ghi `LeadActivity(STATUS_CHANGE)`. Đây là mấu chốt mở khoá convert (PH-2/S3) mà Sale không phải bấm tay.
 
 > Khoản `auto` này ở `accountantStatus = PENDING` như mọi khoản khác — kế toán vẫn phải xác nhận để sinh `Receipt`. Sổ hợp nhất chỉ giải quyết **tính đủ tiền đã thu** (Ledger-A khớp Ledger-B), không thay bước xác nhận.
+
+### 1.5 K3 — vá cộng đôi "đã nộp": kế hoạch trả góp là NGUỒN SỰ THẬT
+
+**Bug (double-write):** trước K3 có 2 kịch bản làm số "đã nộp" sai:
+
+- **(a) Cộng đôi:** đơn được `CONFIRMED` trước (sinh khoản auto `[auto:order-confirm]` = **full** `totalAmount`), sau đó Sale mới lưu kế hoạch 2 đợt (sinh thêm `[auto:order-installment:dot1]`) → `getLeadPaymentSummary` (`lib/payments/summary.ts`) cộng **cả hai** khoản `RECORDED` → "đã nộp" gấp đôi thực tế.
+- **(b) No-op khi sửa đợt:** sửa lại số tiền đợt 1 (vd 6tr → 5tr) → marker `[auto:order-installment:dot1]` cũ vẫn còn → `ensureOrderPaymentRecorded` thấy marker → **no-op** → sổ giữ số cũ, lệch với kế hoạch mới.
+
+**Fix (K3, `lib/orders/installments.ts`):** kế hoạch trả góp (`OrderInstallment`) là **nguồn sự thật về tiền của đơn**. `recordInstallmentPlan` **xoá mềm MỌI Payment auto cũ** của đơn (mọi marker `[auto:*]`) trong cùng transaction, **trước** khi dựng lại kế hoạch + ghi lại khoản đợt 1:
+
+```ts
+// lib/orders/installments.ts — recordInstallmentPlan (trong db.$transaction)
+await tx.orderInstallment.deleteMany({ where: { orderId } });
+// S1-fix (double-write) — kế hoạch 2 đợt là NGUỒN SỰ THẬT về tiền của đơn:
+// xoá mềm MỌI Payment auto cũ ([auto:order-confirm] khi đơn đã xác nhận tổng,
+// và [auto:order-installment:dotN] của lần lưu trước) TRƯỚC khi dựng lại.
+await tx.payment.updateMany({
+  where: { orderId, deletedAt: null, note: { contains: "[auto:" } },
+  data: { deletedAt: now },
+});
+// ...tạo lại đợt 1 / đợt 2, rồi ensureOrderPaymentRecorded(tx, { soDot: 1, ... })
+```
+
+Chỉ set `deletedAt` (**không** hard-DELETE) nên không vướng FK `Receipt` (Restrict) — khoản auto vốn chưa gắn `enrollmentId` nên chưa bao giờ có `Receipt`. `getLeadPaymentSummary` vốn đã lọc `deletedAt: null` → khoản bị dọn tự biến mất khỏi "đã nộp".
+
+**Data-fix đơn cũ:** migration `prisma/migrations/20260630000100_cleanup_duplicate_auto_payments/migration.sql` — xoá mềm khoản `[auto:order-confirm]` **thừa** trên các đơn đã có khoản `[auto:order-installment:*]` (idempotent, chạy lại không xoá thêm).
+
+**Unit test PAY-DEDUP:**
+
+| File test | Phủ |
+|---|---|
+| `lib/payments/summary.test.ts` | `getLeadPaymentSummary`: 2 đợt 6tr+4tr → đã nộp đúng 10tr; sửa đợt 1 → KHÔNG cộng đôi; guard query phải lọc `saleStatus=RECORDED` + `deletedAt=null` |
+| `lib/finance/payment.ensure.test.ts` | `ensureOrderPaymentRecorded`: bất biến "1 khoản = 1 dòng ledger" — gọi 2 lần chỉ tạo 1; marker phân biệt theo nguồn; sau khi khoản cũ soft-deleted → tạo khoản MỚI (không hồi sinh); suy `centerId`; PH-2 auto-advance lead |
 
 ---
 
@@ -355,6 +391,19 @@ model Receipt {
 }
 ```
 
+### 4.5 Bản in PDF phiếu thu (#15 câu 26)
+
+Kế toán bấm **mã phiếu** ở màn `/admin/payments` → mở PDF in được tại `GET /admin/payments/[id]/phieu-thu` (`app/(admin)/admin/payments/[id]/phieu-thu/route.ts`, render bằng `ReceiptPdf` trong `lib/pdf/receipt.tsx` — `@react-pdf/renderer`, `runtime = "nodejs"`).
+
+Guard theo thứ tự:
+
+1. `auth()` — chưa đăng nhập → 401.
+2. `checkPermission("payments:manage")` — không quyền → 403.
+3. `scopedDb(actor).payment.findUnique` — `Payment ∈ SCOPED_MODELS`, khoản thuộc cơ sở khác → `null` → 404 (**chống IDOR chéo cơ sở**).
+4. Chỉ in khi có `Receipt` trạng thái **ACTIVE** — khoản chưa được kế toán xác nhận → 404 "chưa có phiếu thu để in".
+
+> Phiếu in **KHÔNG chứa CCCD phụ huynh** (PII — chỉ hiển thị có kiểm soát ở màn kế toán, xem §9). Số phiếu giữ nguyên định dạng `RCP-{CC}-{YY}-####` per-cơ-sở (§4.2). Bản điện tử cho phụ huynh đã có sẵn ở Portal.
+
 ---
 
 ## 5. Sequence diagram — toàn bộ luồng
@@ -466,6 +515,60 @@ Mỗi bước đều ghi `writeAudit` với `module: "finance"`, `entityType: "P
 | Từ chối (`rejectPayment`) \| `STATUS_CHANGE` \| `voidedReceipts`, `reason` |
 | Điều chỉnh (`adjustPayment`) \| `CREATE` \| `adjustmentOfId`, `amount`, `reason` |
 | Hoàn tiền (`refundPayment`) \| `CREATE` \| `adjustmentOfId`, `amount < 0`, `reason` |
+| Break-glass PII (`revealPaymentsPii`) \| `payments.pii-unmasked` \| `reason` (≥10 ký tự), `ip`, `userAgent` — ghi **TRƯỚC** khi trả bản raw |
+
+---
+
+## 9. Màn xác nhận kế toán — cột mở rộng + CCCD mask + break-glass (#15 câu 32)
+
+### 9.1 Flat DTO `PaymentListRow` — mask sẵn ở server
+
+Bảng `/admin/payments` (màn xác nhận của kế toán) thêm **7 cột**: tên bé (`studentName`), lớp (`className`), người thu (`collectedByName` — tra tên từ `recordedById`), nguồn học viên (`leadSource`), tên phụ huynh (`parentName`), **CCCD phụ huynh** (`parentNationalId`), **địa chỉ** (`address`) — kèm `receiptCode`/`hasActiveReceipt` để in phiếu thu (§4.5).
+
+Dữ liệu trả về là flat DTO `PaymentListRow` (`app/(admin)/admin/payments/_actions.ts`): CCCD + địa chỉ được **mask ngay ở server** — `queryPayments` **luôn** trả bản che, không bao giờ gửi raw xuống client khi chưa break-glass. Cờ `piiMasked: boolean` cho UI biết đang xem bản che hay bản đầy đủ.
+
+### 9.2 Hàm mask thuần — `lib/finance/pii-mask.ts`
+
+```ts
+// maskNationalId: giữ 4 số đầu + 2 số cuối. "0123456789" → "0123****89";
+// chuỗi ≤6 ký tự → che toàn bộ "****"; null/rỗng → null.
+export function maskNationalId(v: string | null | undefined): string | null
+
+// maskAddress: có dấu phẩy → chỉ lộ 2 đoạn CUỐI (quận/huyện + tỉnh/TP), prefix "…, ".
+// Không tách được quận/tỉnh (1 đoạn) → che TOÀN BỘ "•••" — địa chỉ VN thường mở đầu
+// bằng số nhà + tên đường (phần nhạy cảm nhất).
+export function maskAddress(v: string | null | undefined): string | null
+```
+
+Nguồn dữ liệu CCCD là cột mới **`Student.parentNationalId`** (migration additive, nullable — chốt 07/07: chỉ lưu CCCD **phụ huynh**). Ô nhập ở form học viên gate **field-level** theo `payments:view-pii`: thiếu quyền → create ép `null`, update **bỏ field khỏi payload** (giữ giá trị cũ, không ghi đè rỗng) — xem `app/(admin)/admin/students/_actions.ts`.
+
+### 9.3 Break-glass — `revealPaymentsPii(filters, reason)`
+
+Đường **DUY NHẤT** trả raw CCCD + địa chỉ. Kế toán bấm "Xem đầy đủ" → nhập lý do → server chạy 4 bước theo thứ tự:
+
+```ts
+// app/(admin)/admin/payments/_actions.ts — revealPaymentsPii
+// (1) Quyền: chỉ role có payments:view-pii
+await assertPermission("payments:view-pii");
+// (2) Lý do bắt buộc ≥10 ký tự (breakGlassSchema — lib/validators/audit.ts)
+const parsed = breakGlassSchema.safeParse({ reason });
+// (3) Ghi log break-glass RIÊNG (ai – lúc nào – lý do – ip/userAgent) TRƯỚC khi trả raw
+await writeAudit({ module: "finance", entityType: "Payment", entityId: "*",
+  action: "payments.pii-unmasked", reason: parsed.data.reason, ip, userAgent });
+// (4) Đã audit → mới query & trả rows UNMASK (scopedDb vẫn cách ly cơ sở)
+const rows = await fetchPaymentRows(session.user.id, filters, true);
+```
+
+**Defense in depth:** ngay trong `fetchPaymentRows`, cờ `wantUnmask` chỉ có hiệu lực khi caller **thật sự** có quyền (`wantUnmask && checkPermission("payments:view-pii")`) — thiếu quyền → im lặng trả bản mask. Không tồn tại code path nào trả raw mà không audit.
+
+### 9.4 Quyền `payments:view-pii`
+
+| Matrix | Role có quyền |
+|---|---|
+| v1 (`lib/auth/permissions.ts`) | `SUPER_ADMIN` · `ACCOUNTANT` |
+| v2 (`prisma/seed-roles.ts`) | `HO_ACCOUNTANT` · `CENTER_ACCOUNTANT` — kế toán cơ sở chỉ thấy khoản/CCCD cơ sở mình (cách ly qua `scopedDb`, `Payment ∈ SCOPED_MODELS`) |
+
+Nút "Xem đầy đủ" ở UI cũng gate theo `canViewPii = checkPermission("payments:view-pii")` (`payments/page.tsx`) — người không có quyền không thấy nút, và có gọi thẳng action cũng bị chặn ở bước (1).
 
 ---
 

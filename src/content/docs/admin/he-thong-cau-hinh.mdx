@@ -215,19 +215,34 @@ flowchart TD
 - `{{var_name:date}}` → `dd/MM/yyyy` (Vietnamese locale)
 - `{{var_name:datetime}}` → `dd/MM/yyyy HH:mm`
 
-**Inline triggers có sẵn** (`lib/email/triggers.ts`):
-- `enqueueAccountActivated` — tài khoản PH kích hoạt
-- `enqueueEnrollmentConfirmation` — xác nhận đăng ký khoá
-- `enqueueDebtReminder` — nhắc thanh toán hoá đơn
-- `enqueueNewFeedback` — có nhận xét mới
-- `enqueueNewAssignment` — bài tập mới
-- `enqueueAssignmentGraded` — bài đã chấm điểm
+### 4.2.1 B1.5 (10/07/2026) — admin tự sửa TRỌN 9 email tự động
+
+Trước B1.5, 6 trigger + 3 call-site enqueue **nội dung inline**, không truyền `templateKey` → admin sửa template trong DB **không có tác dụng**. Từ commit `d1dc25e`:
+
+- **`lib/email/template-codes.ts`** — nguồn sự thật duy nhất: 9 mã template + nội dung mặc định (`{{var}}`). Mọi var luôn là string/number có nghĩa — phần điều kiện (tên bé, hạn nộp…) được compose sẵn ở call-site thành var `…Part` (chuỗi rỗng khi thiếu), vì renderer **giữ nguyên** `{{var}}` khi var null/undefined.
+- Mỗi trigger/call-site truyền `templateKey` + `vars`; worker (`lib/email/queue.ts::processEmailQueue`) **ưu tiên `EmailTemplate` ACTIVE trong DB** (bản admin sửa), rồi mới rơi về nội dung inline làm fallback → **admin đổi nội dung email không cần deploy code**.
+- **Seed CREATE-ONLY**: `prisma/seed-email-templates.ts` upsert 9 code nhưng **không đè bản admin đã sửa** khi seed chạy lại; workflow `.github/workflows/seed-prod-email-templates.yml` (workflow_dispatch) seed production.
+
+**9 template tự động** (code trong `EMAIL_TEMPLATE_DEFS`):
+
+| Code | Tên | Nơi gọi |
+|---|---|---|
+| `ACCOUNT_ACTIVATED` | Tài khoản phụ huynh kích hoạt | `enqueueAccountActivated` (`lib/email/triggers.ts`) |
+| `ENROLLMENT_CONFIRMATION` | Xác nhận đăng ký khoá học | `enqueueEnrollmentConfirmation` |
+| `DEBT_REMINDER_ORDER` | Nhắc thanh toán học phí (cron + thủ công) | `enqueueDebtReminder` |
+| `NEW_FEEDBACK` | Nhận xét mới của giáo viên | `enqueueNewFeedback` |
+| `NEW_ASSIGNMENT` | Bài tập mới | `enqueueNewAssignment` |
+| `ASSIGNMENT_GRADED` | Kết quả bài tập (quiz/nộp bài) | `enqueueAssignmentGraded` |
+| `COURSE_COMPLETION` | Chúc mừng hoàn thành khoá + mời khảo sát | call-site `lib/completion/service.ts` |
+| `HOLIDAY_SHIFT` | Dời buổi học do ngày nghỉ (gửi GV) | call-site `lib/holidays/apply.ts` |
+| `RUBRIC_GRADED` | Kết quả chấm bài (rubric) | call-site `assignments/_actions.ts` |
 
 ### 4.3 UI `/admin/email-templates`
 
 - Quyền xem: `emails:view` (`SUPER_ADMIN`, `CENTER_MANAGER`, `MARKETING`, `ACCOUNTANT`)
 - Quyền sửa/tạo: `emails:manage` (`SUPER_ADMIN`, `CENTER_MANAGER`, `MARKETING`)
 - Bảng nhóm theo `trigger`, hiển thị `code`, `name`, `subject`, `sentCount`, badge `isActive`
+- **B1.5:** đây là nơi admin tự sửa nội dung **trọn 9 email tự động** (bảng §4.2.1) — sửa `subject`/`bodyText`/`bodyHtml` với `{{var}}` trong `availableVariables[]`, có hiệu lực ngay lần gửi kế tiếp, không cần deploy
 
 ### 4.4 UI `/admin/email-logs`
 
@@ -359,5 +374,11 @@ Không có quyền gate riêng (mọi staff đăng nhập đều vào được).
 | `isMediaSignedUrlEnabled()` | `MEDIA_SIGNED_URL` | **OFF** | Signed URL R2 cho ảnh lớp |
 | `isEvalV2Enabled()` | `EVAL_V2_ENABLED` | **OFF** | Module đánh giá GV + khảo sát NPS v2 (gate menu sidebar) |
 | `isScormEnabled()` | `SCORM_ENABLED` | **OFF** | SCORM player (gate menu sidebar + route /admin/scorm) |
+| `isPortalV2Enabled()` | `PORTAL_V2_ENABLED` | **OFF** | Portal v2 — giao diện Cổng phụ huynh mới (merge SataUI), chạy song song portal hiện tại |
+| `isTeacherSiteEnabled()` | `TEACHER_SITE_ENABLED` | **ON** 🚀 | L5/L6 — site giáo viên riêng `giaovien.satarobo.vn`. **Flip mặc định ON 10/07/2026** (sau merge batch 1–4, site GV 14 trang dữ liệu thật) |
 
 Flag `eval` và `scorm` kiểm soát menu sidebar — ẩn hoàn toàn khi OFF, không ảnh hưởng các module khác.
+
+:::note[TEACHER_SITE_ENABLED — flip 10/07/2026]
+Mặc định **ON** (`process.env.TEACHER_SITE_ENABLED !== "false"`). Hệ quả: `giaovien.satarobo.vn` phục vụ site GV riêng; **GV thuần** (vai trò nhân sự duy nhất là `TEACHER`) đăng nhập `admin.satarobo.vn` bị `decideRoute` (`lib/auth/route-policy.ts`) chuyển sang site GV — GV **kiêm nhiệm** (thêm vai trò admin khác) vẫn ở admin. **Rollback nhanh:** đặt env `TEACHER_SITE_ENABLED="false"` trên Vercel + redeploy, không cần revert code. Chi tiết site GV: [Site giáo viên](/teacher/tong-quan/).
+:::

@@ -15,6 +15,9 @@ sidebar:
 | Webhook helpers (verify + log) | `lib/lead/webhook.ts` |
 | Chống trùng SĐT | `lib/lead/dedup.ts` |
 | Import Excel | `lib/lead/import.ts` |
+| Import "khách đã đăng ký" — parser + planner (Task #07) | `lib/lead/import-registered.ts` (thuần, unit-test) |
+| Route import "khách đã đăng ký" | `app/api/admin/import/leads/registered/route.ts` |
+| CLI dry-run import "khách đã đăng ký" | `scripts/dry-run-import-registered.ts` |
 | Dedup parent/student (R7) | `lib/crm/dedupe.ts` |
 | Messenger webhook Meta | `lib/crm/meta-webhook.ts` |
 | Ghi hội thoại Messenger | `lib/crm/messenger-service.ts` |
@@ -36,6 +39,15 @@ sidebar:
 | **Zalo OA** | `POST /api/public/webhook/zalo` → `processLeadWebhook("zalo", req)` | JSON flat; alias `ho_ten`, `so_dien_thoai`, `sdt`, `ten_con`, `noi_dung` |
 | **Messenger (Facebook)** | `POST /api/webhooks/meta/messenger` → `handleMessengerWebhook(...)` | Parse `entry[].messaging[]`; tạo `MessengerConversation` + `MessengerMessage`; không tạo Lead ngay (flow CRM riêng) |
 | **Import Excel** | Server Action admin → `parseLeadImportRow(row)` (lib/lead/import.ts) | Cột cố định: Tên phụ huynh \| SĐT \| Email \| Tên con \| Tuổi con \| Cơ sở \| Khoá quan tâm \| Nguồn \| Ghi chú; `normalizePhone` (+84→0); `parseChildAge` (3–18); `normalizeCenterCode` (không hardcode danh sách CS) |
+| **Import "khách đã đăng ký"** (Task #07) | `POST /api/admin/import/leads/registered` (dry-run → confirm) → `parseRegisteredSheets` + `planRegisteredImport` (lib/lead/import-registered.ts) | File Excel thật của Sale, nhiều sheet theo tháng, header lệch dòng — map theo **tên cột** (bỏ dấu), dedupe cross-sheet; lead vào **thẳng `REGISTERED`** + `LeadChild` per học viên — xem mục riêng bên dưới |
+
+:::note[Kênh vệ tinh — `sale.satarobo.vn` → MISA AMIS CRM (không vào pipeline này)]
+Site tĩnh **`sale.satarobo.vn`** (2 trang HTML tự chứa trong `public/sale/`, host-routing qua `proxy.ts`
++ `lib/auth/route-policy.ts`, công khai — không auth) là form nhập liệu cho Sale đẩy khách hàng
+**thẳng về MISA AMIS CRM** (mã nhúng MISA, POST `amisapp.misa.vn/crm/gc/api/open/WebForm/savecollection`) —
+dữ liệu **không** đổ vào pipeline lead nội bộ mô tả ở trang này. Chi tiết:
+[Website & Marketing — Site nhập liệu Sale](/admin/website-marketing/).
+:::
 
 ### Alias key trong `extractLeadFields`
 
@@ -47,6 +59,44 @@ sidebar:
 - `childName` ← `childName`, `child_name`, `ten_con`, `tenCon`
 - `note` ← `note`, `message`, `noi_dung`, `ghi_chu`
 - `externalId` ← `eventId`, `event_id`, `leadgen_id`, `id`, `external_id` (dùng làm idempotency key)
+
+### Import "khách đã đăng ký" — Excel Sale (Task #07)
+
+Backfill danh sách khách **đã đóng tiền** mà Sale đang giữ trên Excel → Lead status **`REGISTERED`** + `LeadChild` per học viên. **Không** tự tạo Student/Enrollment — convert đi flow convert v2 chính thống; mã HV cũ + học phí + tình trạng thanh toán lưu vào note (marker `[Import ĐK Excel]`) để Sale đối chiếu khi convert.
+
+**Bề mặt:** API `POST /api/admin/import/leads/registered` (multipart `file` + `mode=dry-run|confirm`, quyền `leads:import`, giới hạn 15MB) · UI `/leads/import/registered` (link từ trang import lead thường) · CLI `pnpm tsx scripts/dry-run-import-registered.ts <file.xlsx>` — parse + plan trên DB thật, **không ghi gì**, SĐT in ra bị che.
+
+**Parser + planner thuần** (`lib/lead/import-registered.ts` — không import xlsx/db, unit test `import-registered.test.ts`; route chỉ chuyển workbook thành array-of-arrays):
+
+1. **`parseRegisteredSheets(sheets)`** — xử lý đặc thù file thật: 3 sheet theo tháng (sheet sau có thể *tích lũy* data sheet trước → **dedupe cross-sheet** theo SĐT + tên học viên chuẩn hoá là bắt buộc); header khác nhau giữa sheet → detect header row + map theo **tên cột** chuẩn hoá bỏ dấu (không theo index); bỏ dòng không có tên HS + SĐT (~2000 dòng STT đánh sẵn nhưng trống); vá SĐT mất số 0 đầu (cell kiểu number), chuẩn hoá mã HV cũ (`CS1.HV0032` → `CS1.HV.0032`), tách mã cơ sở (`"CS2: Hoàng Diệu"` → `CS2`, fallback từ mã HV).
+2. **`planRegisteredImport(...)`** — gộp theo SĐT (câu 34 phiếu #07): cùng SĐT + cùng tên HS = cùng bản ghi; cùng SĐT + **khác** tên HS = 1 PH nhiều con → 1 Lead nhiều `LeadChild`. Trả `creates` / `merges` (giữ record cũ, bổ sung field trống, append ghi chú) + danh sách **sale/khoá/cơ sở không khớp** (`matchSalesUser` fuzzy tên ngắn "Liên" → User, `buildCourseKeyMap` "Sata 4" → courseId). Học phí giữ **nguyên chuỗi gốc** — không parse số (data có typo `"1.000.0000Đ"`, không tự "sửa" tiền). CCCD học viên **không import** (không lưu giấy tờ tùy thân HS); CCCD phụ huynh lưu vào note có cấu trúc (cần cho xuất hoá đơn — câu 42/32).
+3. **Route** — `mode=dry-run` **bắt buộc chạy trước**: trả preview (tổng dòng, bỏ qua, hợp lệ, lỗi per sheet/dòng, sẽ tạo, sẽ gộp, sale/khoá/cơ sở không khớp, ngoài phạm vi, trùng cơ sở khác) — **không ghi DB**. `mode=confirm` mới ghi. **Idempotent**: import lại cùng file → 0 record mới (dedupe SĐT + tên con; note đã có marker không append lại).
+
+**Quyền `leads:import`** (matrix v1, `lib/auth/permissions.ts`): `SUPER_ADMIN` / `CENTER_MANAGER` / **`SALES_CSM`** — Sale được cấp theo quyết định 07/07/2026 (Sale là người giữ danh sách đăng ký thật — câu 33 phiếu Sale); v2 đã seed CENTER scope cho `CENTER_SALES_CSM`.
+
+#### Chặn gộp cross-center (câu 34 — user chốt 09/07/2026)
+
+Đường GỘP trước đây dedupe SĐT **toàn hệ thống**: Sale CS1 import SĐT đang thuộc lead CS2 sẽ ghi thẳng vào lead CS2 (`scopedDb` chỉ scope **đường đọc**, không chặn đường ghi này). Nay:
+
+```ts
+// lib/lead/import-registered.ts — tách THUẦN khỏi route để test không cần request/DB
+export function splitMergesByScope(
+  merges: LeadMergePlan[],
+  centerIdByPhone: Map<string, string | null>,
+  isInScope: (centerId: string) => boolean,
+): { allowed: LeadMergePlan[]; rejectedPhones: string[] }
+```
+
+- Lead cũ thuộc cơ sở **ngoài phạm vi** actor → **không gộp, không tạo**, chỉ báo lại SĐT (không trả tên PH / trạng thái / người phụ trách — không lộ dữ liệu cơ sở khác; UI hiện nhóm "trùng cơ sở khác").
+- Lead untagged (`centerId = null`) vẫn gộp — nó chưa thuộc cơ sở nào.
+- Đường **tạo mới** cũng chốt scope: `passesScope` per-lead trên đường ghi (dòng gắn cơ sở ngoài phạm vi → không tạo, UI hiện nhóm "ngoài phạm vi").
+
+**E2E cách ly cơ sở:** `tests/e2e/crm/import-registered-isolation.spec.ts` — Sale CS1 nạp file có dòng gắn CS2 → **không** tạo lead CS2 (đối chứng: Sale CS2 chỉ tạo CS2, HO cross-center tạo cả hai) + cách ly picker lớp trải nghiệm; test chạy trực tiếp trên building-block (`parseRegisteredSheets` + `planRegisteredImport` + `passesScope` + `scopedDb`) trên Postgres local.
+
+:::tip[Lead import vào thẳng REGISTERED]
+Đây là **create** — không đi qua guard `canTransitionLeadStatus` (guard chỉ chặn *chuyển* sang
+`REGISTERED` từ trạng thái khác). Xem [Phiếu Lead — state machine](/crm/phieu-lead/).
+:::
 
 ---
 

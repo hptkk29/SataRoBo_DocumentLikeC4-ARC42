@@ -11,9 +11,10 @@ sidebar:
 
 | File | Vai trò |
 |---|---|
-| `proxy.ts` (183 dòng) | Middleware Next.js — đọc host/pathname/session, gọi `decideRoute()`, thực thi `RouteDecision` |
-| `lib/auth/route-policy.ts` (332 dòng) | **Nguồn sự thật duy nhất** — `decideRoute()` thuần tuý (không phụ thuộc `NextRequest`) |
+| `proxy.ts` (236 dòng) | Middleware Next.js — đọc host/pathname/session, gọi `decideRoute()`, thực thi `RouteDecision` |
+| `lib/auth/route-policy.ts` (475 dòng) | **Nguồn sự thật duy nhất** — `decideRoute()` thuần tuý (không phụ thuộc `NextRequest`) |
 | `lib/auth/route-policy.test.ts` | Bảng tổ hợp host × role × sessionValid — CI chặn regression |
+| `lib/flags.ts` | Flag `TEACHER_SITE_ENABLED` (mặc định **ON** từ 10/07/2026) gate host giaovien |
 
 **Nguyên tắc bất di bất dịch:** muốn thay đổi rule host × role, **chỉ sửa `decideRoute()` trong `route-policy.ts` và cập nhật test**. Không sửa `proxy.ts` cho mục đích này — `proxy.ts` chỉ là lớp thực thi cơ học.
 
@@ -24,14 +25,18 @@ sidebar:
 `proxy.ts` dùng hàm `detectHost()` để phân loại host header thành `HostKind`:
 
 ```ts
-const PUBLIC_HOST = "satarobo.vn";
-const ADMIN_HOST  = "admin.satarobo.vn";
-const PORTAL_HOST = "hocvien.satarobo.vn";
+const PUBLIC_HOST  = "satarobo.vn";
+const ADMIN_HOST   = "admin.satarobo.vn";
+const PORTAL_HOST  = "hocvien.satarobo.vn";
+const SALE_HOST    = "sale.satarobo.vn";     // Site tĩnh nhập liệu Sale → MISA AMIS CRM
+const TEACHER_HOST = "giaovien.satarobo.vn"; // L6 — site giáo viên (flag TEACHER_SITE_ENABLED)
 
 function detectHost(host: string): HostKind {
   if (host === PUBLIC_HOST || host === `www.${PUBLIC_HOST}`) return "public";
   if (host === ADMIN_HOST)   return "admin";
   if (host === PORTAL_HOST)  return "portal";
+  if (host === SALE_HOST)    return "sale";
+  if (host === TEACHER_HOST) return "teacher";
   if (host.endsWith(".vercel.app")) return "vercel";
   return "unknown"; // localhost, preview deployments
 }
@@ -44,8 +49,10 @@ function detectHost(host: string): HostKind {
 | `satarobo.vn` hoặc `www.satarobo.vn` | `public` | `(public)/` | Ai cũng vào |
 | `admin.satarobo.vn` | `admin` | `(admin)/admin/` | Chỉ staff; thêm `X-Robots-Tag: noindex` |
 | `hocvien.satarobo.vn` | `portal` | `(portal)/portal/` | Chỉ PARENT |
+| `giaovien.satarobo.vn` | `teacher` | `(teacher)/teacher/` | Chỉ role TEACHER (kể cả kiêm nhiệm), gate flag `TEACHER_SITE_ENABLED`; cũng `noindex` như admin |
+| `sale.satarobo.vn` | `sale` | `public/sale/*.html` | Site tĩnh **công khai, không auth** — 2 trang form nhập liệu Sale đẩy về MISA AMIS CRM |
 | `*.vercel.app` (production) | `vercel` | Canonicalize → đúng host | Redirect 308 |
-| Khác (`localhost`, preview) | `unknown` | Dev passthrough | Gate tối thiểu PARENT ↛ /admin |
+| Khác (`localhost`, preview) | `unknown` | Dev passthrough | Gate tối thiểu PARENT ↛ /admin; site GV dùng path thật `/teacher/*` |
 
 ### Domain legacy redirect
 
@@ -59,7 +66,13 @@ Hai domain cũ được xử lý ở BRANCH 1 của `proxy.ts` (canonicalize ver
 ### Sau khi detectHost — proxy.ts gọi decideRoute()
 
 ```ts
-if (kind === "public" || kind === "admin" || kind === "portal") {
+if (
+  kind === "public" ||
+  kind === "admin" ||
+  kind === "portal" ||
+  kind === "sale" ||
+  kind === "teacher"
+) {
   const decision = decideRoute({
     hostKind: kind,
     pathname,
@@ -68,7 +81,8 @@ if (kind === "public" || kind === "admin" || kind === "portal") {
     sessionValid: Boolean(session?.user),
   });
   const response = execute(req, decision);
-  return kind === "admin" ? withAdminHeaders(response) : response;
+  // Admin + teacher là khu nội bộ → noindex (SEO defense).
+  return kind === "admin" || kind === "teacher" ? withAdminHeaders(response) : response;
 }
 ```
 
@@ -85,10 +99,18 @@ if (kind === "public" || kind === "admin" || kind === "portal") {
 - **Staff** = mọi role trừ `PARENT` (8 role). Phép union — user có ≥ 1 role staff → coi là staff.
 - **PARENT** = chỉ gồm `PARENT`, không kiêm nhân viên. Nếu lỡ trộn `[CENTER_MANAGER, PARENT]` → coi là STAFF (phòng vệ).
 - **`authed`** = `hasAnyRole && sessionValid`. Token hết hạn / bị deactivate → `!authed`.
+- **`isTeacher`** = có role `TEACHER` trong union (kể cả kiêm nhiệm) → được vào host giaovien khi flag ON.
+- **`isTeacherOnly` (GV THUẦN)** = role nhân sự **duy nhất** là `TEACHER` (không kiêm CM/Sale/HR…) → bị chuyển từ admin host sang site GV. GV kiêm vai trò admin thì `isTeacherOnly = false` — vẫn ở admin.
+- **`teacherSiteOn`** = input `teacherSiteEnabled` (test truyền tường minh) hoặc đọc `isTeacherSiteEnabled()` từ env — **mặc định ON**.
 
 ```ts
-const isStaff  = authed && effectiveRoles.some((r) => r !== null && r !== "PARENT");
-const isParent = authed && !isStaff && effectiveRoles.includes("PARENT");
+const isStaff   = authed && effectiveRoles.some((r) => r !== null && r !== "PARENT");
+const isParent  = authed && !isStaff && effectiveRoles.includes("PARENT");
+const isTeacher = authed && effectiveRoles.includes("TEACHER");
+const isTeacherOnly =
+  isTeacher &&
+  effectiveRoles.filter((r) => r !== null && r !== "PARENT").every((r) => r === "TEACHER");
+const teacherSiteOn = input.teacherSiteEnabled ?? isTeacherSiteEnabled();
 ```
 
 ---
@@ -159,6 +181,55 @@ if (hostKind === "portal") {
 
 ---
 
+### Host = `teacher` (giaovien.satarobo.vn) — Site Giáo viên
+
+**Quy tắc:** chỉ user có role `TEACHER` (kể cả kiêm nhiệm), gate 2-phase qua flag `TEACHER_SITE_ENABLED` (**mặc định ON** từ 10/07/2026 — phiếu BGĐ câu 7). Clean URL rewrite nội bộ → `/teacher/*`. Xem chi tiết site tại [Tổng quan Site GV](/teacher/tong-quan/).
+
+| Pathname | Session | Kết quả |
+|---|---|---|
+| Bất kỳ (flag **OFF** — rollback) | PARENT | `redirectHost portal /` (307) |
+| Bất kỳ (flag **OFF** — rollback) | Khác (kể cả GV, ẩn danh) | `redirectHost admin /dashboard` (307) — GV tiếp tục dùng admin, **không đổi hành vi cũ** |
+| Infra (`/api/`, `/_next/`...) | bất kỳ | `next` |
+| `/login`, `/kich-hoat` | TEACHER đã login | `redirectPath /` (teacher home) |
+| `/login`, `/kich-hoat` | Staff không TEACHER | `redirectHost admin /dashboard` (307) |
+| `/login`, `/kich-hoat` | PARENT | `redirectHost portal /` (307) |
+| `/login`, `/kich-hoat` | Chưa login | `next` (form login / OTP công khai) |
+| Mọi route bảo vệ | Chưa authed | `redirectPath /login?callbackUrl=<path>` |
+| Mọi route bảo vệ | Staff không TEACHER | `redirectHost admin /dashboard` (307) |
+| Mọi route bảo vệ | PARENT | `redirectHost portal /` (307) |
+| Path lạc khu (`/dashboard`, `/portal/*`, legacy `/admin/*`) | TEACHER | `redirectPath /` (teacher home) |
+| `/teacher/...` | TEACHER | `next` |
+| `/` | TEACHER | `rewrite /teacher` |
+| `/lich`, `/lop`, `/bang-cong`... (clean URL) | TEACHER | `rewrite /teacher/lich`, `rewrite /teacher/lop`... |
+
+```ts
+if (hostKind === "teacher") {
+  // ... infra + flag OFF + /login + /kich-hoat đã xử lý trên ...
+
+  if (!authed) {
+    return { type: "redirectPath", path: "/login",
+      callbackUrl: sanitizeCallbackUrl(pathname), reason: invalidReason };
+  }
+  // Đã login nhưng KHÔNG có role TEACHER → về đúng khu của họ.
+  if (!isTeacher) {
+    if (isStaff)
+      return { type: "redirectHost", host: "admin", path: STAFF_HOME, status: 307 };
+    return { type: "redirectHost", host: "portal", path: "/", status: 307 };
+  }
+  if (isAdminRoute(pathname) || isPortalPath(pathname) || isLegacyAdminPrefixed(pathname))
+    return { type: "redirectPath", path: TEACHER_HOME };
+  if (isTeacherPath(pathname)) return { type: "next" };
+  if (pathname === "/") return { type: "rewrite", path: "/teacher" };
+  return { type: "rewrite", path: "/teacher" + pathname };
+}
+```
+
+:::note[Host `sale` (sale.satarobo.vn) — không auth]
+`decideRoute()` còn xử lý host thứ 5: site tĩnh **công khai** cho Sale nhập liệu đẩy về MISA AMIS CRM — bỏ qua role/session, chỉ rewrite clean URL (`/` → `/sale/nhap-lieu.html`, `/thank-you` → `/sale/thank-you.html`); path lạ → về `/`.
+:::
+
+---
+
 ### Host = `admin` (admin.satarobo.vn)
 
 **Quy tắc:** clean URL — không prefix `/admin` trên URL bar. Internal rewrite gắn `/admin` trước khi Next.js phục vụ.
@@ -168,6 +239,7 @@ if (hostKind === "portal") {
 | Infra (`/api/`, `/_next/`...) | bất kỳ | `next` |
 | `/portal/...` | bất kỳ | `redirectHost portal /` (308) |
 | `/admin/X` (legacy bookmark) | bất kỳ | `redirectPath /X` (strip prefix, giữ host admin) |
+| Bất kỳ path còn lại | **GV THUẦN** (`isTeacherOnly`, flag ON) | `redirectHost teacher /` (307) — chuyển sang site GV; **GV kiêm nhiệm không bị đá** |
 | `/` | Staff | `redirectPath /dashboard` |
 | `/` | PARENT | `redirectHost portal /` (307) |
 | `/` | Chưa authed | `redirectPath /login` |
@@ -184,7 +256,16 @@ if (hostKind === "portal") {
 
 ```ts
 if (hostKind === "admin") {
-  // ... infra + /portal/* + legacy /admin/X + / + /login + /kich-hoat ...
+  // ... infra + /portal/* + legacy /admin/X ...
+
+  // L6 (flag TEACHER_SITE_ENABLED ON): GV THUẦN → site GV riêng (giaovien).
+  // Flag OFF → KHÔNG đụng (GV vẫn làm việc trên admin — 2-phase). GV kiêm vai trò
+  // admin (CM...) KHÔNG bị đá (isTeacherOnly=false).
+  if (teacherSiteOn && isTeacherOnly) {
+    return { type: "redirectHost", host: "teacher", path: "/", status: 307 };
+  }
+
+  // ... / + /login + /kich-hoat ...
 
   if (isAdminRoute(pathname)) {
     if (!authed) {
@@ -203,7 +284,7 @@ if (hostKind === "admin") {
 
 ---
 
-### Tóm tắt bảng ma trận host × role (3 host chính)
+### Tóm tắt bảng ma trận host × role (4 host chính)
 
 | Host | Role | Route | Kết quả |
 |---|---|---|---|
@@ -211,6 +292,8 @@ if (hostKind === "admin") {
 | public | Bất kỳ | `/admin/leads` | redirectHost admin `/leads` (308) |
 | public | Bất kỳ | `/portal/lich-hoc` | redirectHost portal `/` (308) |
 | admin | Staff (8 role) | `/leads` | rewrite `/admin/leads` |
+| admin | **GV THUẦN** (chỉ TEACHER, flag ON) | bất kỳ | redirectHost teacher `/` (307) |
+| admin | GV kiêm nhiệm (TEACHER + CM…) | `/leads` | rewrite `/admin/leads` (ở lại admin) |
 | admin | PARENT | `/dashboard` | redirectHost portal `/` (307) |
 | admin | Chưa login | `/leads` | redirectPath `/login?callbackUrl=/leads` |
 | admin | Staff | `/login` | redirectPath `/dashboard` |
@@ -223,6 +306,13 @@ if (hostKind === "admin") {
 | portal | Chưa login | `/lich-hoc` | redirectPath `/login?callbackUrl=/lich-hoc` |
 | portal | PARENT (đã login) | `/login` | redirectPath `/` |
 | portal | Staff | `/login` | redirectHost admin `/dashboard` (307) |
+| teacher | TEACHER (kể cả kiêm nhiệm) | `/lich` | rewrite `/teacher/lich` |
+| teacher | TEACHER | `/` | rewrite `/teacher` |
+| teacher | TEACHER | `/dashboard` | redirectPath `/` (teacher home) |
+| teacher | Staff không TEACHER | `/lich` | redirectHost admin `/dashboard` (307) |
+| teacher | PARENT | `/lich` | redirectHost portal `/` (307) |
+| teacher | Chưa login | `/lich` | redirectPath `/login?callbackUrl=/lich` |
+| teacher | Bất kỳ (flag **OFF**) | bất kỳ | redirectHost admin `/dashboard` (307); PARENT → portal |
 
 ---
 
@@ -233,7 +323,7 @@ flowchart TD
     REQ([HTTP Request]) --> DH[detectHost host-header]
     DH --> |vercel + production| CV[Canonicalize → đúng host 308]
     DH --> |unknown localhost| DEV[Dev passthrough\ngate tối thiểu PARENT ↛ /admin]
-    DH --> |public / admin / portal| DR[decideRoute\nhostKind × pathname × role × sessionValid]
+    DH --> |public / admin / portal / teacher / sale| DR[decideRoute\nhostKind × pathname × role × sessionValid]
 
     DR --> PUB{host = public?}
     PUB --> |/portal/*| RP308[redirectHost portal / 308]
@@ -244,6 +334,7 @@ flowchart TD
     ADM --> |infra path| NEXT2[next ✅]
     ADM --> |/portal/*| RP308b[redirectHost portal / 308]
     ADM --> |legacy /admin/X| STRIP[redirectPath /X giữ host admin]
+    ADM --> |GV THUẦN + flag ON| TEA307[redirectHost teacher / 307\nGV kiêm nhiệm ở lại admin]
     ADM --> |isAdminRoute?| ADMR{isAdminRoute}
     ADMR --> |không authed| LOGIN1[redirectPath /login?callbackUrl=\nreason=session-invalidated nếu token cũ]
     ADMR --> |PARENT| RP307[redirectHost portal / 307]
@@ -262,6 +353,15 @@ flowchart TD
     PRT --> |PARENT /portal/*| NEXT6[next ✅]
     PRT --> |PARENT / | RW2[rewrite /portal]
     PRT --> |PARENT /clean-path| RW3[rewrite /portal/clean-path ✅]
+
+    DR --> TEA{host = teacher?}
+    TEA --> |flag OFF| BOUNCE[redirectHost admin /dashboard 307\nPARENT → portal]
+    TEA --> |infra path| NEXT7[next ✅]
+    TEA --> |chưa authed| LOGIN3[redirectPath /login?callbackUrl=]
+    TEA --> |không có TEACHER| KICK[Staff → admin /dashboard 307\nPARENT → portal / 307]
+    TEA --> |TEACHER path lạc khu| TH[redirectPath / teacher home]
+    TEA --> |TEACHER / | RW4[rewrite /teacher]
+    TEA --> |TEACHER /clean-path| RW5[rewrite /teacher/clean-path ✅]
 ```
 
 ---
@@ -323,6 +423,14 @@ export function sanitizeCallbackUrl(p: string): string {
 
 `/api/...`, `/_next/...`, `/favicon.ico`, `/robots.txt`, `/sitemap.xml`, `/manifest.json` → `next` ngay, không qua logic auth. Đảm bảo API routes và static assets không bị redirect vòng lặp.
 
+### 8. GV kiêm nhiệm KHÔNG bị đá khỏi admin
+
+Rule chuyển GV sang site GV dùng `isTeacherOnly` (role nhân sự **duy nhất** là TEACHER), **không** dùng `isTeacher`. User `[TEACHER, CENTER_MANAGER]` → `isTeacherOnly = false` → vẫn làm việc trên admin (và vẫn vào được giaovien nếu muốn, vì `isTeacher = true`). Riêng `[TEACHER, PARENT]` vẫn tính là GV thuần (PARENT bị loại trước khi xét).
+
+### 9. Rollback site GV bằng env — không revert code
+
+`TEACHER_SITE_ENABLED` mặc định **ON** (`process.env.TEACHER_SITE_ENABLED !== "false"` — flip 10/07/2026). Đặt env `TEACHER_SITE_ENABLED="false"` trên Vercel + redeploy → host giaovien bounce về admin, GV thuần không bị chuyển khỏi admin nữa — hành vi quay về đúng như trước khi mở site (2-phase). Layout `app/(teacher)` cũng tự gate flag nên không lộ trang khi flag OFF.
+
 ---
 
 ## Invariants bảo mật (test CI bắt)
@@ -354,3 +462,4 @@ it("staff KHÔNG bao giờ nhận rewrite vào /portal/*", () => {
 - [Xác thực phiên (Auth.js)](/auth/xac-thuc-phien/) — JWT callback, tokenVersion, session lifecycle.
 - [Luồng tổng quát](/tong-quan/luong-tong-quat/) — sơ đồ request từ browser → middleware → RSC → Server Action.
 - [RBAC v2](/auth/rbac-v2/) — Tầng 2: phân quyền feature (ai xem lương, ai xoá lead).
+- [Tổng quan Site GV](/teacher/tong-quan/) — các trang trên host giaovien, TeachUI, giới hạn quyền của TEACHER.

@@ -47,7 +47,9 @@ Hai gate quyền riêng: `requireRole()` (gate sửa nội dung) và `requireTra
 | `archiveLessonAction(lessonId)` | `curriculum:edit` | Soft-archive buổi + AuditLog |
 | `unarchiveLessonAction(lessonId)` | `curriculum:edit` | Khôi phục buổi + AuditLog |
 | `submitLessonChangeRequest({ lessonId, content })` | `questions:author` | GV gửi đề xuất chỉnh sửa buổi |
-| `handleLessonChangeRequest({ requestId, decision, response? })` | `training:manage` | Đào tạo xử lý đề xuất (`ACCEPTED` \| `REJECTED`) |
+| `handleLessonChangeRequest({ requestId, decision, response? })` | `lesson-change:approve` | Duyệt đề xuất (`ACCEPTED` \| `REJECTED`) — `SUPER_ADMIN`/`TRAINING`/`CENTER_MANAGER` (QĐ-T3b: tách khỏi `training:manage` để QL cơ sở duyệt được; **mở khoá buổi `LOCKED`** vẫn `training:manage`) |
+
+> GV còn gửi đề xuất từ **site giáo viên** — nút "Đề xuất sửa giáo án" trên buổi ở trang Lịch dạy (`requestLessonChangeAction` @ `app/(teacher)/teacher/lich/_actions.ts`, verify buổi thuộc GV). Xem [Chương trình & Buổi học §2.3](/lms/chuong-trinh-buoi-hoc/).
 
 ### 2.2 Gói học — `course-packages/_actions.ts`
 
@@ -100,6 +102,8 @@ Hai gate quyền riêng: `requireRole()` (gate sửa nội dung) và `requireTra
 | `addAssignmentQuestion(input)` | `assignments:edit` | Thêm câu hỏi vào bài tập (`MULTIPLE_CHOICE`/`TRUE_FALSE`/`SHORT_ANSWER`/`CODE`/`ESSAY`) |
 | `updateAssignmentQuestion(id, input)` | `assignments:edit` | Sửa câu hỏi (replace choices trong transaction) |
 | `deleteAssignmentQuestion(id)` | `assignments:edit` | Xoá câu hỏi (Choice cascade) |
+
+> **Cách ly cơ sở (Nhóm 01 L1):** `Assignment`/`AssignmentSubmission` không có `centerId` (∉ `SCOPED_MODELS`) → các action trên cách ly **tay** qua `class.centerId ∈ actor.visibleCenterIds` (helper `classCenterVisible` / `assignmentClassVisible` trong `_actions.ts`; HO/SUPER bypass) — chặn actor cơ sở này thao tác bài tập lớp cơ sở khác bằng id đoán mò. GV giao template cho lớp mình từ **site GV** qua action riêng `assignTemplateAction` (xem mục 9).
 
 ### 2.7 Học liệu buổi (SCORM + PDF) — `scorm/_actions.ts`
 
@@ -352,9 +356,11 @@ else          await db.scormAttempt.create({ data: { packageId, userId, classSes
 
 ### Bảo vệ nội dung (best-effort)
 
-- **Blur overlay** khi `document.hidden` / mất focus / nhấn `PrintScreen`.
-- **Watermark canvas** `{employeeCode} · {name} · HH:mm:ss` đổi vị trí mỗi 15–30s + `MutationObserver` tự khôi phục nếu bị xoá qua DevTools.
+- **Blur overlay** khi rời thật khỏi cửa sổ học (đổi tab / thu nhỏ / sang app khác) hoặc nhấn `PrintScreen`; chặn chuột phải + `Ctrl/Cmd+P/S`.
+- **Watermark theo câu 56 (#14 — Toại, tối giản để không phá trải nghiệm bé):** 1 chữ **"SataRobo"** cỡ lớn rất mờ (`opacity 0.07`) giữa khung (vẫn đọc slide được) + nhãn `mã NV · tên · HH:mm:ss` nhỏ ở góc phải dưới để truy vết người trình chiếu; đồng hồ re-render mỗi giây → React tự dựng lại lớp watermark nếu bị can thiệp DOM (`components/admin/slide-stage.tsx`).
+- **Chặn tải giữ nguyên:** iframe sandbox **không** `allow-downloads`, player không có nút tải, asset chỉ đi qua proxy.
 - **Asset riêng tư**: `/api/scorm/asset/[...path]` **KHÔNG** redirect sang URL public/presigned — **proxy luồng byte từ R2 qua chính app** (same-origin). Vé HMAC (`verifyScormTicket`, TTL 10p) lấy từ query `?t` (hop đầu `index.html`/`source.pdf`) hoặc **cookie `scorm_at`** (asset con relative mất query), buộc khớp `userId` đăng nhập → PARENT/HV/chia sẻ link đều 403; path traversal 403.
+- **Viewer trên site GV**: route mirror `/teacher/scorm/play/[id]` (`app/(teacher)/teacher/scorm/play/[id]/page.tsx`) giữ nguyên toàn bộ gate (`canOpenScorm` + vé + `ScormAccessLog` + watermark/blur); fail-gate redirect về `/teacher` thay vì `notFound()`. Điểm vào: Thư viện tài liệu site GV (`/teacher/tai-lieu`). Xem [SCORM Runtime & Ingest §9.1](/lms/scorm/).
 
 ---
 
@@ -408,6 +414,8 @@ Kho **đề bài mẫu** gắn với khung chương trình (`Curriculum`) và bu
 **Mục đích:** Đào tạo soạn đề một lần, các GV tái dùng khi giao bài lớp mình, đảm bảo đồng nhất nội dung toàn hệ thống.
 
 Quyền xem/tạo: `assignments:create`. Học viên và GV không có quyền này → bị redirect về `/assignments`.
+
+**GV giao template từ site GV (#06 L6):** GV không cần vào admin — màn "Chấm bài" site GV (`/teacher/cham-bai`) có dialog **"Giao bài"** (`assignTemplateAction`): chọn template từ thư viện này + lớp mình + hạn nộp → sinh `Assignment` **PUBLISHED ngay** + clone câu hỏi + tạo submission `NOT_SUBMITTED` cho HV active. Quyền khoá 2 lớp: capability riêng `assignments:assign-own` (`SUPER_ADMIN`/`CENTER_MANAGER`/`TEACHER`) + `classId ∈ actor.assignedClassIds` (cấp LỚP — GV không soạn/sửa kho, chỉ giao lại). Chi tiết → [Bài tập, Kỹ năng & Rubric](/lms/bai-tap-ky-nang/).
 
 **Cấu trúc thư mục:**
 ```

@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-> **Đây là RBAC đang chạy thực tế (v1).** Mọi cuộc gọi `can()` / `assertCan()` trong production đều đi qua file này. RBAC v2 (động, đọc từ DB) đang chạy **song song dạng shadow** — xem [`/auth/rbac-v2/`](/auth/rbac-v2/) để so sánh. Khi v2 được bật, file này trở thành fallback.
+> **Đây là RBAC đang chạy thực tế (v1).** Từ đợt go-live RBAC v2 (07/2026), phần lớn call-site admin gọi quyền qua `checkPermission()` / `assertPermission()` (`lib/auth/check-permission.ts`) — hàm này chạy v1 + v2 **song song dạng shadow**, nhưng flag `RBAC_V2_ENABLED` vẫn OFF nên **kết quả trả về luôn là v1** (ma trận trong file này). Xem [`/auth/rbac-v2/`](/auth/rbac-v2/) để so sánh. Khi v2 được bật, file này trở thành fallback.
 
 ## Vị trí code
 
@@ -42,7 +42,7 @@ Enum `Role` trong `prisma/schema.prisma` — 9 giá trị (Phase T0.1 đổi tê
 
 ### Định nghĩa
 
-Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"<resource>:<verb>"`. Tổng cộng **147 action** (Phase 5.13 + FixLMS: thêm `training:manage`, `trials:config`, `lesson-change:approve`, `teaching-materials:view-own-class`, `installments:approve`).
+Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"<resource>:<verb>"`. Tổng cộng **153 action** (Phase 5.13 + FixLMS: thêm `training:manage`, `trials:config`, `lesson-change:approve`, `teaching-materials:view-own-class`, `installments:approve`; go-live RBAC 07/2026 thêm 6 action: `leads:import`, `leads:view-pii`, `payments:view-pii`, `audit-logs:view-pii`, `reports:training`, `assignments:assign-own`).
 
 `lib/auth/action-registry.ts` export `ACTION_REGISTRY = ALL_ACTIONS` (object keys của `PERMISSIONS`) làm single source of truth cho validator và UI dropdown gán quyền.
 
@@ -53,14 +53,14 @@ Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"
 | `employees` | 7 | `employees:view-all`, `employees:view-salary`, `employees:view-personal` |
 | `honors` | 5 | `honors:create`, `honors:settings` |
 | `jobs` | 4 | `jobs:create`, `jobs:delete` |
-| `leads` | 7 | `leads:view-all`, `leads:view-own`, `leads:assign`, `leads:export` |
-| `trials` / `training` / `lesson-change` | 8 | `trials:manage`, `trials:assign-teacher`, `trials:override-capacity`, `trials:config`, `training:manage`, `lesson-change:approve` |
+| `leads` | 9 | `leads:view-all`, `leads:view-own`, `leads:assign`, `leads:export`, `leads:import`, `leads:view-pii` |
+| `trials` / `training` / `lesson-change` / `reports` | 9 | `trials:manage`, `trials:assign-teacher`, `trials:override-capacity`, `trials:config`, `training:manage`, `lesson-change:approve`, `reports:training` |
 | `students` | 7 | `students:view-all`, `students:view-own-class`, `students:change-code`, `students:import` |
 | `classes` / `class_group` | 9 | `classes:view-all`, `classes:view-own`, `class_group:create` |
 | `enrollments` / `completions` | 8 | `enrollments:transfer`, `enrollments:cancel`, `completions:manage` |
 | `sessions` / `attendance` | 6 | `sessions:create`, `attendance:mark`, `attendance:edit` |
 | `curriculum` / `courses` / `course-packages` | 10 | `curriculum:delete`, `courses:edit`, `course-packages:edit` |
-| `questions` / `exams` / `assignments` | 14 | `questions:author`, `exams:grade`, `assignments:grade` |
+| `questions` / `exams` / `assignments` | 15 | `questions:author`, `exams:grade`, `assignments:grade`, `assignments:assign-own` |
 | `evaluations` / `report-cards` / `satacoin` | 6 | `evaluations:view-aggregate`, `report-cards:review`, `satacoin:manage` |
 | `media` / `documents` / `teaching-materials` | 7 | `media:approve`, `documents:upload`, `teaching-materials:view-own-class` |
 | `hr_attendance` | 3 | `hr_attendance:checkin`, `hr_attendance:view`, `hr_attendance:adjust` |
@@ -69,15 +69,40 @@ Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"
 | `centers` / `rooms` / `holidays` | 6 | `centers:edit`, `rooms:edit`, `holidays:edit` |
 | `inventory` / `kits` | 6 | `inventory:movement`, `inventory:audit`, `kits:edit` |
 | `site-content` | 2 | `site-content:view`, `site-content:edit` |
-| `audit-logs` / `settings` / `users` / `roles` | 6 | `settings:edit`, `users:manage`, `roles:manage` |
-| `payments` / `orders` / `installments` | 6 | `payments:record`, `payments:confirm`, `installments:approve`, `orders:manage` |
+| `audit-logs` / `settings` / `users` / `roles` | 7 | `settings:edit`, `users:manage`, `roles:manage`, `audit-logs:view-pii` |
+| `payments` / `orders` / `installments` | 7 | `payments:record`, `payments:confirm`, `payments:view-pii`, `installments:approve`, `orders:manage` |
 | `vouchers` / `products` | 4 | `vouchers:manage`, `products:manage` |
 | `notifications` / `parent-requests` / `parent-feedback` | 3 | `notifications:manage`, `parent-feedback:view` |
 | `emails` | 2 | `emails:view`, `emails:manage` |
 
 ### Verbs chuẩn
 
-`view-all` · `view-own` · `view-public` · `view-own-class` · `view-salary` · `view-personal` · `create` · `edit` · `delete` · `manage` · `settings` · `config` · `import` · `export` · `assign` · `transfer` · `cancel` · `upload` · `approve` · `publish` · `movement` · `audit` · `mark` · `author` · `grade`
+`view-all` · `view-own` · `view-public` · `view-own-class` · `view-salary` · `view-personal` · `view-pii` · `create` · `edit` · `delete` · `manage` · `settings` · `config` · `import` · `export` · `assign` · `assign-own` · `transfer` · `cancel` · `upload` · `approve` · `publish` · `movement` · `audit` · `mark` · `author` · `grade`
+
+### Action `*:view-pii` — break-glass có audit
+
+:::caution[3 action `*:view-pii` không phải quyền xem thông thường]
+PII (SĐT/email/CCCD/địa chỉ) **mask mặc định** trên UI. Action `*:view-pii` chỉ mở nút "Xem đầy đủ" — bấm vào phải nhập **reason** và hệ thống ghi **audit log riêng** (break-glass). Kiểm soát nằm ở reason + audit, không chỉ ở role.
+:::
+
+| Action | Role được cấp (v1) | Nguồn quyết định |
+|---|---|---|
+| `audit-logs:view-pii` | `SUPER_ADMIN`, `CENTER_MANAGER` | #05 — câu 13 BGĐ (đã ký); QL cơ sở chỉ xem cơ sở mình (scope ép ở tầng query); log riêng `audit.pii-unmasked` |
+| `payments:view-pii` | `SUPER_ADMIN`, `ACCOUNTANT` | #15 (câu 32) — CCCD PH + địa chỉ ở màn thanh toán; reason ≥ 10 ký tự; **KHÔNG mở cho CENTER_MANAGER** |
+| `leads:view-pii` | `SUPER_ADMIN`, `CENTER_MANAGER`, `SALES_CSM` | #11 T2 (OI-4, Kiệt ký 10/07) — Sale/QL cơ sở trực tiếp CSKH được xem; `MARKETING` mặc định **không có**, cấp per-user qua grant khi cần |
+
+### Grant mới trong đợt go-live RBAC (07/2026)
+
+Các dòng ma trận thêm/đổi so với bản FixLMS (đều đã xác minh trong `lib/auth/permissions.ts`):
+
+| Action | Role được cấp (v1) | Ghi chú |
+|---|---|---|
+| `leads:import` | `SUPER_ADMIN`, `CENTER_MANAGER`, `SALES_CSM` | Task #07 — import "khách đã đăng ký" từ Excel (Lead REGISTERED + LeadChild), theo pattern `students:import`; SALES_CSM được cấp theo quyết định 07/07/2026 (Sale giữ danh sách đăng ký thật) |
+| `reports:training` | `SUPER_ADMIN`, `TRAINING`, `CENTER_MANAGER` | Gác 3 báo cáo đào tạo (`/bao-cao/dao-tao`, `hieu-suat-gv`, `cohort`) — "báo cáo của chức năng nào thì role chức năng đó xem"; trước đây gác `classes:view-all` nên HR/Kế toán/Marketing mở được bằng URL |
+| `assignments:assign-own` | `SUPER_ADMIN`, `CENTER_MANAGER`, `TEACHER` | GV giao lại template bài tập cho **lớp mình được phân công** — action tự khoá `classId ∈ assignedClassIds`; GV không soạn kho/không sửa bài admin (khác `assignments:create` của TRAINING) |
+| `attendance:edit` | + `SALES_CSM` | #16 (Kiệt duyệt 07/07/2026, Phương án A) — CSKH được sửa/hồi tố điểm danh; cửa sổ 7 ngày enforce ở call-site (`markAttendance`) |
+| `report-cards:manage` / `report-cards:review` | `manage`: + `TRAINING`; `review`: `SUPER_ADMIN`, `CENTER_MANAGER`, `TRAINING` | #17 — duyệt học bạ: GV giữ `manage` (viết DRAFT + đánh giá buổi), **không** có `review`; siết sửa-sau-thu-hồi làm ở tầng action (`saveReportCardAction`) |
+| `leads:view-own`, `students:view-own-class`, `classes:view-own`, `enrollments:view-own` | + `SUPER_ADMIN` | Vá 09/07 — 4 action này thiếu `SUPER_ADMIN` trong matrix v1 trong khi v2 bypass toàn bộ ⇒ đẻ lệch shadow giả `v1=false/v2=true`. Kèm test bất biến *"SUPER_ADMIN phủ toàn bộ action"* |
 
 ---
 
@@ -288,9 +313,10 @@ enum GrantType {
 | `hasStaffRole(user)` | User có ≥1 vai trò ≠ PARENT không |
 | `isParentOnly(user)` | User CHỈ có vai trò PARENT (không kèm staff) |
 | `canViewParentContact(user)` | Được xem SĐT/email phụ huynh (PII) — chỉ `SUPER_ADMIN`, `CENTER_MANAGER`, `ACCOUNTANT`, `SALES_CSM` |
+| `canViewLeadPii(user)` | Được xem PII lead (`leads:view-pii`, #11 T2). **Cố ý** gọi `can()` v1 trực tiếp (không qua `checkPermission`): action mới chưa seed v2 trên prod (seed-prod-roles khoá tới sau flip #09) — đi qua shadow sẽ đẻ lệch giả làm bẩn đồng hồ #01. Grant per-user ALLOW vẫn ăn vì đi qua `can()` |
 | `isSuperAdmin(role)` | Shortcut kiểm tra SUPER_ADMIN |
 | `isRole(role, ...allowed)` | Kiểm tra role đơn thuần (không xét roles[]) |
-| `ALL_ACTIONS` | `Object.keys(PERMISSIONS)` — danh sách 147 action, single source of truth |
+| `ALL_ACTIONS` | `Object.keys(PERMISSIONS)` — danh sách 153 action, single source of truth |
 
 ---
 

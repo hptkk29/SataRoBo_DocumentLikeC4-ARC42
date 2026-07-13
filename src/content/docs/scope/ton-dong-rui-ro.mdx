@@ -15,6 +15,20 @@ Các fix **PH-1** (split-brain Payment), **PH-2** (Lead→REGISTERED), **C4/C5**
 **Còn lại:** đảm bảo `prisma migrate deploy` chạy trên **staging/prod** (mới có ở repo/local) — xác minh bằng `prisma migrate status` mỗi môi trường trước go-live.
 :::
 
+:::tip[Cập nhật 13/07/2026 — đã xử lý trong đợt go-live 02–12/07 (xác minh từ commit/code nhánh `feat/teacher-ui-teachui`)]
+| Mục | Trạng thái | Ngày | Commit ref |
+|---|---|---|---|
+| **H4** — dashboard raw db | ✅ **RESOLVED** — toàn bộ dashboard (manager/sales/accountant/teacher/marketing-hr) dùng `scopedDb(actor)` | 07/07/2026 | `f4aa723` + batch scopedDb C2 |
+| **H5** — TRAINING thiếu quyền học bạ | ✅ **RESOLVED** — `report-cards:review` += `TRAINING`; kèm `attendance:edit` (#16) | 07/07/2026 | `1983aae` |
+| **M1** — ~209 file `@/lib/db` trần | ✅ **RESOLVED** — #03 ĐÓNG, allowlist còn **3 file**; portal có `portalDb` ownership-scope | 10/07/2026 | `9cbeebe` (18→3), `9b21a4e` (portalDb) |
+| SCOPE_EXEMPT 3 model | ✅ **RESOLVED** — `ReportCard`/`ConversationMessage`/`EvaluationRound` flip vào `SCOPED_MODELS` (Pha A backfill + Pha B flip); `Attendance` flip #04 08/07 | 10/07/2026 | `86edfbc`, `246834b` |
+| **PII lead (#11)** — SĐT/PII lead lộ cross-role | ✅ **RESOLVED** — action `leads:view-pii` + share-toggle lead + mask 7 điểm UI + e2e cách ly (Kiệt ký 10/07) | 10/07/2026 | `17159d4` (core), `58ed286` (UI+sweep) |
+| **K3** — cộng đôi "đã nộp" (trả góp) | ✅ **RESOLVED** — plan trả góp là nguồn sự thật + dọn Payment auto trùng; unit test PAY-DEDUP | 02–03/07/2026 | `9d1abd0`, `1667b4d` |
+| Shadow RBAC v2 (#01) | 🟢 **Đèn xanh cổng lệch 10/07** — "CẦN XỬ LÝ" = 0 (15 lệch có chủ đích); seed v2 đã vá (`dfbabc7`); runbook diễn tập rollback (`422ddd6`). `RBAC_V2_ENABLED` vẫn **OFF** — sẵn sàng flip | 10/07/2026 | `79898d4` |
+
+Vẫn **MỞ** (xác minh code 13/07): **H1** (write-scope — `lib/db-scope.ts` vẫn chỉ chặn method đọc), **H2** (dọn code convert v1), **H3** (hoàn tiền tách rời), **H6** (import ca đè tháng), **H7** (verify env GA4/Pixel prod), **H8** (`SCORM_ENABLED`/`EVAL_V2_ENABLED`/`SESSION_LIFECYCLE_V2` mặc định OFF), **H9** (`MEDIA_SIGNED_URL` mặc định OFF), **H10** (DR chưa drill).
+:::
+
 ## 10 tồn đọng nghiêm trọng (HIGH)
 
 ### Nhóm 🛡️ Bảo mật & cách ly đa cơ sở
@@ -22,7 +36,7 @@ Các fix **PH-1** (split-brain Payment), **PH-2** (Lead→REGISTERED), **C4/C5**
 | Mã | Vấn đề | Bằng chứng | Giải pháp | PD |
 |---|---|---|---|:---:|
 | **H1** | **`scopedDb` không auto-scope GHI** (create/update/delete/upsert + nested include) → IDOR write, CS1 ghi/sửa dữ liệu CS2 | `xuong-song-rbac` trụ 3: "đọc OK / write chưa auto-scope"; `db-scope.ts` chỉ `$extends` 6 method đọc | Mở rộng Prisma Extension chặn write (validate `centerId` payload + `where`), đệ quy include, **fail-closed**; thêm test CI write-path | 8–12 |
-| **H4** | **`ManagerDashboard` dùng raw db** không `scopedDb` → CENTER_MANAGER thấy dữ liệu liên cơ sở | `bao-cao.mdx §7`: 10 query raw db (known gap) | Thay `db` → `scopedDb(actor)` ở dashboard + KPI; test cách ly | 2–4 |
+| **H4** ✅ | ~~`ManagerDashboard` dùng raw db~~ — **RESOLVED 07/07/2026**: toàn bộ dashboard đã dùng `scopedDb(actor)` (batch scopedDb C2, `f4aa723`) | `manager-dashboard.tsx:81` `const sdb = scopedDb(actor)` — xác minh code 13/07 | ~~Thay `db` → `scopedDb(actor)`~~ đã làm; giữ test cách ly | — |
 | **H9** | **Ảnh học sinh + `/portal/bai-giang` phục vụ qua fileUrl R2 thô** (`MEDIA_SIGNED_URL` OFF) → rò rỉ PII trẻ em | `hinh-anh-consent.mdx §6` mặc định OFF; `resolveMediaUrl` fallback fileUrl | Bật `MEDIA_SIGNED_URL` prod sau verify presign; **fail-closed** ẩn ảnh thay vì fallback URL trần | 3–5 |
 
 ### Nhóm 💵 Toàn vẹn tiền
@@ -36,7 +50,7 @@ Các fix **PH-1** (split-brain Payment), **PH-2** (Lead→REGISTERED), **C4/C5**
 
 | Mã | Vấn đề | Bằng chứng | Giải pháp | PD |
 |---|---|---|---|:---:|
-| **H5** | **Vai trò TRAINING thiếu quyền duyệt/phát hành ReportCard & CourseCompletion** → nghẽn học bạ | `phong-dao-tao.md`: `permissions.ts:382,390,391` | Thêm capability `review` cho TRAINING (hoặc xác nhận dồn lên CENTER_MANAGER) | 1–2 |
+| **H5** ✅ | ~~Vai trò TRAINING thiếu quyền duyệt/phát hành ReportCard~~ — **RESOLVED 07/07/2026**: `report-cards:review` cấp cho `TRAINING` (#17, commit `1983aae`; kèm `attendance:edit` #16) | `permissions.ts`: `"report-cards:review": ["SUPER_ADMIN", "CENTER_MANAGER", "TRAINING"]` — xác minh code 13/07 | ~~Thêm capability `review`~~ đã làm; seed v2 tương ứng đã vá (`dfbabc7`) | — |
 | **H6** | **`importApprovedShifts` đè TOÀN BỘ lịch tháng** (`deleteMany→createMany` 5000 dòng, không rollback) | `nhan-su §6.3`: "ĐÈ HOÀN TOÀN lịch tháng" | Preview/diff trước commit; **upsert theo `[userId,date]`**; snapshot trước khi đè để rollback | 3–4 |
 | **H7** | **GA4 + Meta Pixel phụ thuộc env prod** → nếu thiếu env, không track ROAS | Thực tế `<MetaPixel />` + `<GA4 />` **đã mount ở root `app/layout.tsx`** với snippet `fbq`/`gtag` thật, consent-gated; điều kiện chạy = `NEXT_PUBLIC_META_PIXEL_ID` / `NEXT_PUBLIC_GA4_ID` set + user cấp consent | Xác minh env production đã cấu hình; kiểm GA4 realtime + Meta Events Manager; CI check tag | 1–2 |
 | **H8** | **SCORM + Eval V2 build hoàn chỉnh nhưng flag OFF** → "đã làm" nhưng chưa chạy thật, rủi ro vỡ khi bật | `lib/flags.ts isScormEnabled/isEvalV2Enabled` OFF | Rollout có kiểm soát: bật staging → e2e → bật prod theo cơ sở; CI chạy với flag ON định kỳ | 5–8 |
@@ -48,8 +62,8 @@ Sổ rủi ro cũ §11 ghi *"consent ảnh không có UI cấp/thu hồi"* và *
 
 ## Nợ kỹ thuật MEDIUM nổi bật
 
-- **~219 file còn `import @/lib/db` trần** (bỏ qua `scopedDb`) — migrate theo lô, allowlist → 0. *(M1)*
-- **RBAC v1 (chạy) + v2 (shadow) song song** — UI `/admin/roles` cấu hình nhưng chưa hiệu lực. *(M2)*
+- ~~**~209 file còn `import @/lib/db` trần**~~ — ✅ **RESOLVED 10/07/2026**: #03 đóng, allowlist còn **3 file** (`9cbeebe`); portal dùng `portalDb` ownership-scope. *(M1)*
+- **RBAC v1 (chạy) + v2 (shadow) song song** — UI `/admin/roles` cấu hình nhưng chưa hiệu lực. *(M2 — cập nhật 13/07: shadow đèn xanh 10/07, cổng lệch = 0; còn thao tác flip theo runbook.)*
 - **Hàng loạt cặp "2 luồng song song"**: TrialClass v1/v2, Assignment/HomeworkAssignment, EnrollmentStatus legacy/D5, 2 generator mã HV, audit kép 9 bảng, NPS legacy/round-based. *(M3)*
 - **Side-effect ngoài transaction** (email/event/`recomputeOrder`/`MakeupNeed`) → nên đưa vào outbox. *(M4)*
 - **Idempotency chỉ ở app-layer** (RiskAlert thiếu unique constraint; bất biến sổ cái không có DB-constraint). *(M7)*
@@ -60,13 +74,13 @@ Sổ rủi ro cũ §11 ghi *"consent ảnh không có UI cấp/thu hồi"* và *
 
 | Rủi ro | Tác động | Khả năng | Dự phòng |
 |---|---|:---:|---|
-| Rò rỉ dữ liệu chéo cơ sở (write-scope, dashboard, model mới quên `SCOPED_MODELS`) | Cao | Trung bình | Ưu tiên H1; giữ test CI `[A0-04]`; checklist PR route/model mới |
+| Rò rỉ dữ liệu chéo cơ sở (write-scope, ~~dashboard~~ ✅, model mới quên `SCOPED_MODELS`) | Cao | Trung bình (13/07: chiều đọc phủ gần trọn — allowlist 3 file; **chiều ghi vẫn hở**) | Ưu tiên H1; giữ test CI `[A0-04]`; checklist PR route/model mới |
 | Lệch sổ cái tiền (hoàn tiền tách rời, side-effect ngoài tx) | Cao | Trung bình | Tự động hóa bút toán; outbox; job đối soát định kỳ |
 | Bật feature-flag lộ bug chưa test prod (5 flag OFF lâu) | Trung bình–Cao | Cao | CI/e2e với flag ON trên staging; bật theo cơ sở |
 | Mất dữ liệu vận hành (DR chưa drill, import ca đè tháng, hard-delete) | Cao | Thấp–Trung bình | DR drill; soft-delete; preview/rollback cho import |
 | Lộ PII trẻ em (ảnh URL thô, secret HMAC chỉ warn) | Cao (pháp lý/uy tín) | Trung bình | Signed-URL fail-closed; fail-fast secret; audit ảnh |
 | Mất tracking marketing (thiếu env GA4/Meta ở prod; component đã mount) | Trung bình | Trung bình | Verify env prod; health-check + alert khi sync 0 record |
 | Phụ thuộc 1 vùng + chuỗi SaaS (Vercel/Supabase/Upstash/R2/Resend) | Cao nếu sự cố | Thấp | Monitor status; runbook DR; (tương lai) Dockerfile self-host |
-| Cutover RBAC v2 / migrate orgUnitId sai | Cao | Trung bình | Shadow diff = 0 trước flip; bật theo cohort; cờ rollback |
+| Cutover RBAC v2 / migrate orgUnitId sai | Cao | Trung bình → **Thấp** (13/07: shadow đèn xanh 10/07 + runbook diễn tập rollback) | Shadow diff = 0 trước flip ✅ đạt 10/07; bật theo cohort; cờ rollback |
 | Nợ kỹ thuật tích tụ (split-brain, schema 170 model) | Trung bình | Cao | Đặt mốc sunset từng cặp 2-phase; `@deprecated` rõ |
 | Audit dựa tài liệu, chưa soi code trực tiếp | Thấp–Trung bình | Trung bình | Đối chiếu chọn mẫu 15 hàm/Phase với repo (1–2 ngày) |

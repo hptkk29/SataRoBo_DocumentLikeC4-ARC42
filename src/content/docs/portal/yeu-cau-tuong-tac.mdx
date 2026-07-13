@@ -16,7 +16,8 @@ sidebar:
 | Đánh giá trung tâm (rating 1–5) | `/portal/danh-gia` | `app/(portal)/portal/danh-gia/actions.ts` |
 | Khảo sát / NPS | `/portal/khao-sat` | `app/(portal)/portal/khao-sat/_actions.ts` + `_eval-actions.ts` |
 | Thông báo | `/portal/thong-bao` | `lib/portal/notifications.ts` |
-| Tin nhắn | `/portal/tin-nhan` | `app/(portal)/portal/tin-nhan/actions.ts` + `lib/comms/messaging` |
+| Tin nhắn | `/portal/tin-nhan` | `app/(portal)/portal/tin-nhan/actions.ts` + `lib/conversation/service.ts` |
+| Notify yêu cầu PH (#08) | — | `lib/portal/parent-request-notify.ts` + `lib/events/handlers/parent-request.ts` |
 
 Nhãn hiển thị tập trung tại `lib/portal/request-labels.ts`.
 
@@ -38,7 +39,7 @@ Nhãn hiển thị tập trung tại `lib/portal/request-labels.ts`.
 | `OTHER` | Khác |
 | `CONSENT_CHANGE` | Đổi đồng ý dùng ảnh |
 
-> **Lưu ý:** `CONSENT_CHANGE` không xuất hiện trong `ALL_REQUEST_TYPES` (export trong `request-labels.ts`) — nghĩa là form portal không cho phụ huynh tự chọn loại này; đây là loại dành cho luồng khác (admin hoặc lập trình viên).
+> **Lưu ý:** `CONSENT_CHANGE` không xuất hiện trong `ALL_REQUEST_TYPES` (export trong `request-labels.ts`) — form portal không cho phụ huynh chọn loại này. Từ 07/07/2026 nhu cầu đổi consent ảnh đã đi thẳng qua **toggle self-service** trên trang Hồ sơ con (#08 — xem [Hình ảnh & Consent](/portal/hinh-anh-consent/)), không cần tạo yêu cầu.
 
 ### 1.2 State machine `ParentRequestStatus`
 
@@ -93,7 +94,24 @@ if (!sess) return { ok: false, error: "Buổi học không hợp lệ" };
 
 **Ownership check:** `requireActiveStudent()` từ `lib/portal/session` — xác minh phụ huynh đang đăng nhập và có con đang được chọn (`activeSite`). `studentId` + `parentUserId` được gắn trực tiếp vào bản ghi `ParentRequest`.
 
-### 1.4 Server Action `cancelParentRequest`
+**Tạo yêu cầu + phát event trong cùng transaction (#08 L8.2):** từ 07/07/2026, `createParentRequest` bọc `db.$transaction` — tạo `ParentRequest` rồi `publishEvent("parent_request.created", {...}, { tx, dedupeKey: "parent_request.created:<requestId>" })` (outbox atomic: rollback nghiệp vụ → không có event; dedupeKey → replay không nhân đôi thông báo).
+
+### 1.4 Thông báo yêu cầu PH cho Sale/QL cơ sở (#08 L8.2, câu 40)
+
+```mermaid
+flowchart LR
+    A[createParentRequest\ntx: ParentRequest + DomainEvent] --> B[handler onParentRequestCreated\nlib/events/handlers/parent-request.ts]
+    B --> C[notifyParentRequestCreated\nlib/portal/parent-request-notify.ts]
+    C --> D[StaffNotification per-user\nidempotent theo userId × dedupeKey]
+    E[Cron mỗi giờ\n/api/cron/parent-request-reminder] --> F[runParentRequestReminder\nPENDING quá 12h → nhắc 1 LẦN]
+    F --> D
+```
+
+- **Người nhận** (`getParentRequestRecipients`): mọi user active có role `SALES_CSM` hoặc `CENTER_MANAGER` **tại cơ sở của học viên** (`centerId`); HV chưa gắn cơ sở (`centerId` null) → báo mọi Sale/QL (an toàn hơn bỏ sót).
+- **Kênh**: `StaffNotification` (inbox nhân sự), upsert theo `(userId, dedupeKey)` — chạy lại không nhân đôi. Link admin: `/parent-requests/bao-vang` cho `ABSENCE`, còn lại `/parent-requests`.
+- **Nhắc quá hạn**: cron `/api/cron/parent-request-reminder` (vercel.json, lịch `0 * * * *`) quét `ParentRequest` `PENDING` quá `PARENT_REQUEST_REMINDER_MS` = **12h** → nhắc đúng **một lần**/yêu cầu (dedupeKey `parent_request.reminder:<id>`).
+
+### 1.5 Server Action `cancelParentRequest`
 
 ```ts
 export async function cancelParentRequest(id: string): Promise<{ ok: boolean; error?: string }>
@@ -103,7 +121,7 @@ export async function cancelParentRequest(id: string): Promise<{ ok: boolean; er
 - Gọi `assertOwnsStudent(req.studentId)` để chặn phụ huynh huỷ yêu cầu của con người khác.
 - Guard: `req.status !== "PENDING"` → trả lỗi "Chỉ huỷ được yêu cầu đang chờ xử lý".
 
-### 1.5 Model `ParentRequest` (schema tóm tắt)
+### 1.6 Model `ParentRequest` (schema tóm tắt)
 
 | Trường | Kiểu | Ghi chú |
 |---|---|---|
@@ -120,7 +138,7 @@ export async function cancelParentRequest(id: string): Promise<{ ok: boolean; er
 | `handledByName` | String? | Tên nhân viên lưu nhanh |
 | `handledAt` | DateTime? | Thời điểm xử lý |
 
-### 1.6 Form UI
+### 1.7 Form UI
 
 - `_components/request-form.tsx` — Client Component, chọn loại qua `<select>`.
 - Loại `ABSENCE`: hiện thêm dropdown buổi học sắp tới (lọc `!s.past` từ `getStudentSessions`).
@@ -343,44 +361,58 @@ export async function getParentNotificationCount(parentUserId: string): Promise<
 
 ## 6. Tin nhắn (`/portal/tin-nhan`)
 
-### 6.1 Kiến trúc
+### 6.1 Kiến trúc — ghi theo enrollment, đọc theo HỌC VIÊN
 
-Tính năng LMS-15 — nhắn tin 2 chiều phụ huynh ↔ giáo viên/trung tâm. Code portal gọi qua `lib/comms/messaging`:
+Tính năng LMS-15 — nhắn tin 2 chiều phụ huynh ↔ giáo viên/trung tâm, service thuần nghiệp vụ ở `lib/conversation/service.ts` (model `ConversationMessage`, **không** có bảng thread riêng).
+
+:::note[Phương án (b) — Kiệt chọn 10/07/2026]
+Tin nhắn vẫn **ghi** vào từng `enrollmentId` (`postMessage`), nhưng **đọc GỘP THEO HỌC VIÊN**: `getThreadForStudent(studentId)` trả toàn bộ tin qua **mọi** enrollment của bé (kể cả `TRANSFERRED`/`COMPLETED`), thứ tự thời gian — phụ huynh **không mất liền mạch** trao đổi khi con chuyển lớp/cơ sở. Trước đó mỗi enrollment là một luồng tách biệt.
+:::
 
 ```mermaid
 flowchart LR
-    PH[Phụ huynh\n/portal/tin-nhan] -- sendParentMessage --> action[actions.ts]
-    action -- postParentMessage --> lib[lib/comms/messaging]
-    lib -- db.message* --> DB[(Database)]
-    Admin[Admin\n/admin/tin-nhan] -- listThreads, reply --> lib
+    PH[Phụ huynh\n/portal/tin-nhan?e=enrollmentId] -- sendParentMessage --> action[actions.ts]
+    action -- "postMessage (authorSide=PARENT)" --> lib[lib/conversation/service.ts]
+    lib -- db.conversationMessage --> DB[(Database)]
+    lib -- "publishEvent conversation.message_posted\n(dedupeKey theo messageId)" --> EV[DomainEvent → thông báo phía đối diện]
+    Admin[Admin\n/admin/tin-nhan?s=studentId] -- "getThreadForStudent + reply" --> lib
 ```
+
+**API service** (caller gác quyền + ownership; service không tự auth):
+
+| Hàm | Vai trò |
+|---|---|
+| `postMessage({ enrollmentId, authorUserId, authorSide, body, tx? })` | Ghi 1 tin (1–2000 ký tự) + denormalize `centerId` từ Enrollment (#03) + emit event |
+| `getThreadForStudent(studentId, { classIds? })` | Toàn bộ tin của HV qua mọi enrollment, kèm `className` từng tin |
+| `markStudentThreadRead(studentId, side, { classIds? })` | Đánh dấu đã đọc trên **mọi** enrollment của HV |
+| `countUnreadForParentByStudent(parentUserId)` | Badge chưa đọc **theo từng con** (tính cả tin ở lớp cũ) |
+| `listStudentThreadSummaries(studentIds, { classIds? })` | Inbox admin: tin mới nhất + số tin PH chưa đọc theo HV |
+
+`classIds` để GV chỉ đọc luồng thuộc lớp phân công (câu 19). `ConversationMessage.centerId` được denormalize và đã flip vào `SCOPED_MODELS` (#03 Pha A/B) — cách ly cơ sở ở tầng query cho actor admin.
 
 ### 6.2 Server Action `sendParentMessage`
 
 ```ts
 // app/(portal)/portal/tin-nhan/actions.ts
 export async function sendParentMessage(input: {
-  threadId?: string;
-  subject?: string | null;
+  enrollmentId: string;
   body: string;
-}): Promise<{ ok: boolean; error?: string; threadId?: string }>
+}): Promise<{ ok: boolean; error?: string }>
 ```
 
-- `requireActiveStudent()` — xác minh phụ huynh + con đang chọn.
-- Gọi `postParentMessage({ parentUserId, parentName, studentId, threadId, subject, body })` từ `lib/comms/messaging`.
-- Nếu `threadId` truyền vào → trả lời thread cũ. Không có → mở thread mới.
-- Sau khi gửi: `revalidatePath("/portal/tin-nhan")` + `revalidatePath("/portal/tin-nhan/[id]")`.
+- Auth: `session.user.role === "PARENT"`; validate Zod (body 1–2000 ký tự).
+- **Ownership 2 lớp**: `portalDb({ parentUserId, childIds })` tra enrollment (belt) + `assertOwnsStudent(enr.studentId)` (suspenders) — enrollment phải thuộc con của PH đang đăng nhập. **Không lộ `studentId` trên URL** — chỉ dùng `enrollmentId`.
+- Gọi `postMessage({ enrollmentId, authorUserId, authorSide: "PARENT", body })` → tạo `ConversationMessage` + emit `conversation.message_posted` (handler tạo thông báo cho staff, idempotent theo messageId).
 
-### 6.3 Danh sách thread (`/portal/tin-nhan`)
+### 6.3 Trang `/portal/tin-nhan` — chọn luồng, đọc gộp
 
-- `listParentThreads(ctx.parentUserId)` — lấy danh sách hội thoại.
-- Mỗi thread hiển thị: `subject`, `lastBody` (preview tin cuối), badge `unread` (số tin chưa đọc màu cam).
+Một trang duy nhất (không còn route `[id]`), query `?e=<enrollmentId>`:
 
-### 6.4 Chi tiết thread (`/portal/tin-nhan/[id]`)
+- **Sidebar trái**: các enrollment **đang học** (`CONFIRMED/STUDYING/ACTIVE`) của tất cả các con — mỗi mục hiện tên con + lớp + khoá; badge đỏ = số tin GV gửi chưa đọc **gộp theo học viên** (`countUnreadForParentByStudent`).
+- **Chọn 1 mục**: resolve `?e=` → `studentId` (qua `portalDb`, chống IDOR) → `markStudentThreadRead(studentId, "PARENT")` → `getThreadForStudent(studentId)` hiển thị **toàn bộ lịch sử** của bé qua mọi enrollment. Khi lịch sử trải qua ≥ 2 lớp (bé đã chuyển), mỗi tin có thêm **nhãn lớp**.
+- Tin của PH bên phải nền cam, của giáo viên bên trái nền xám; form gửi (`MessageForm`) gửi vào `enrollmentId` đang chọn.
 
-- `getParentThread(parentUserId, id)` — trả về mảng tin nhắn.
-- Mỗi tin: `senderName`, `body`, `createdAt`, cờ `mine` (tin của phụ huynh hiển thị bên phải `bg-orange-100`, tin của trung tâm bên trái `bg-muted`).
-- Form reply dùng `MessageForm` với `threadId` truyền vào.
+Phía admin đọc cùng dữ liệu theo học viên tại `/admin/tin-nhan` — xem [CSKH & Phụ huynh](/admin/cskh-phu-huynh/).
 
 ---
 

@@ -7,7 +7,17 @@ sidebar:
 
 import { Card, CardGrid } from "@astrojs/starlight/components";
 
-> **Bản đồ kiểm soát một-trang** cho chủ dự án & khách hàng. Baseline audit chấm ngày **2026-06-30** (~200 tính năng con). Từ đó code đã tiến thêm trên nhánh `fixlms` (đợt Lead→Payment→Enroll + FixLMS): **blocker B0 đã được giải quyết** (migration `20260629142518_lead_payment_enroll_fields` + fix PH-1/PH-2/C4/C5 đã commit vào repo), và `CONVERT_V2` chạy **mặc định ON** (convert v2 là entry point duy nhất). Các % dưới đây giữ theo baseline, cần chấm lại sau khi soi trực tiếp `fixlms`.
+> **Bản đồ kiểm soát một-trang** cho chủ dự án & khách hàng. Baseline audit chấm ngày **2026-06-30** (~200 tính năng con). Từ đó code đã tiến thêm trên nhánh `fixlms` (đợt Lead→Payment→Enroll + FixLMS): **blocker B0 đã được giải quyết** (migration `20260629142518_lead_payment_enroll_fields` + fix PH-1/PH-2/C4/C5 đã commit vào repo), và `CONVERT_V2` chạy **mặc định ON** (convert v2 là entry point duy nhất). Các % dưới đây giữ theo baseline, cần chấm lại sau khi soi trực tiếp repo.
+
+:::tip[Cập nhật 13/07/2026 — baseline code mới: nhánh `feat/teacher-ui-teachui` (commit `1b1de0a`, 12/07/2026)]
+Đợt go-live 02–12/07 đã **xác minh từ commit/code** các việc xong sau (chi tiết + commit ref ở [Tồn đọng & Rủi ro](/scope/ton-dong-rui-ro/)):
+- **Site giáo viên `giaovien.satarobo.vn` chính thức mở** — `TEACHER_SITE_ENABLED` flip mặc định **ON** 10/07 (câu 7 BGĐ), ~13+ route dữ liệu thật, reskin TeachUI 10–12/07, có job CI `e2e-teacher` riêng.
+- **RBAC v2 shadow đèn xanh 10/07** (cổng lệch "CẦN XỬ LÝ" = 0, 15 lệch có chủ đích) — seed v2 đã vá (CENTER_MANAGER 6→78, TEACHER 3→32), runbook diễn tập rollback sẵn; `RBAC_V2_ENABLED` vẫn **OFF**, sẵn sàng flip.
+- **scopedDb #03 ĐÓNG 10/07** — allowlist `@/lib/db` trần từ ~209 file còn **3 file**; portal phụ huynh có `portalDb` (ownership-scope); `ReportCard`/`ConversationMessage`/`EvaluationRound`/`Attendance` đã vào `SCOPED_MODELS`. *(Chiều GHI vẫn chưa auto-scope — H1 còn mở.)*
+- **PII lead #11 xong 10/07** (Kiệt ký) — action `leads:view-pii`, mask 7 điểm + share-toggle + e2e cách ly.
+- **K3 vá cộng đôi "đã nộp"** (02/07) + unit test PAY-DEDUP (03/07); **#15 kế toán** (08/07) — màn xác nhận + phiếu thu in + CCCD PH mask/break-glass.
+- **Email B1.5** (10/07) — admin tự sửa trọn 9 email tự động; **import lead "đã đăng ký"** từ Excel Sale (07/07); **tùy chỉnh giao diện Cổng phụ huynh** (10/07).
+:::
 
 <CardGrid>
   <Card title="🎯 Hoàn thành tính năng" icon="approve-check">
@@ -72,14 +82,17 @@ pie showData
 ## 3 điều quan trọng nhất
 
 :::danger[Cần xử lý ngay]
-1. **Cách ly dữ liệu đa cơ sở mới chặn chiều ĐỌC, chưa chặn chiều GHI** (`scopedDb`) → CS1 có thể ghi/sửa dữ liệu CS2. Vi phạm mục tiêu cốt lõi #1. **Ưu tiên số 1.**
+1. **Cách ly dữ liệu đa cơ sở mới chặn chiều ĐỌC, chưa chặn chiều GHI** (`scopedDb`) → CS1 có thể ghi/sửa dữ liệu CS2. Vi phạm mục tiêu cốt lõi #1. **Ưu tiên số 1.** *(Cập nhật 13/07: chiều đọc đã phủ gần trọn — allowlist còn 3 file, dashboard đã scoped; chiều GHI vẫn chưa auto-scope.)*
 2. **Toàn vẹn tiền — hoàn tiền:** vẫn còn **2 luồng hoàn tiền** tách rời (duyệt `RefundRequest` chưa tự sinh bút toán `refundPayment`) → rủi ro lệch sổ cái. Cần hợp nhất (H3).
-3. **`RBAC v2` chưa flip** — runtime vẫn matrix v1; cần 7 ngày shadow-diff = 0 trước khi bật.
+3. **`RBAC v2` chưa flip** — runtime vẫn matrix v1. *(Cập nhật 13/07: shadow **đèn xanh 10/07** — cổng lệch "CẦN XỬ LÝ" = 0; seed v2 đã vá + runbook rollback sẵn → chỉ còn thao tác flip theo runbook.)*
 :::
 
 :::tip[Đã giải quyết so với baseline]
 - **B0 (fix tiền/ghi danh chưa commit) — RESOLVED:** migration `20260629142518_lead_payment_enroll_fields` + fix PH-1/PH-2/C4/C5 đã commit vào `fixlms` (working tree không còn treo).
 - **H2 (2 luồng convert) — phần lớn xử lý:** `CONVERT_V2_ENABLED` mặc định **ON**, convert v2 (guard payment + multi-student + dedupe) là **entry point duy nhất** trên UI; đường v1 chỉ còn là kill-switch khẩn cấp (`=false`). Việc còn lại: cắt hẳn code v1 + gỡ flag.
+- **H4 (dashboard raw db) — RESOLVED 07/07/2026:** toàn bộ dashboard (manager/sales/accountant/teacher/marketing-hr) đã dùng `scopedDb(actor)` (batch scopedDb C2).
+- **H5 (TRAINING thiếu quyền học bạ) — RESOLVED 07/07/2026:** `report-cards:review` cấp cho `TRAINING` + action `attendance:edit` (commit `1983aae`).
+- **M1 (~209 file `@/lib/db` trần) — RESOLVED 10/07/2026:** #03 đóng, allowlist còn **3 file** (commit `9cbeebe`).
 :::
 
 ## Phân loại 10 tồn đọng nghiêm trọng (HIGH)
@@ -88,7 +101,7 @@ pie showData
 flowchart LR
   subgraph SEC["🛡️ Bảo mật & cách ly"]
     H1["H1 · write-scope chưa chặn"]
-    H4["H4 · dashboard raw db"]
+    H4["H4 · dashboard raw db — ✅ resolved 07/07"]
     H9["H9 · ảnh lộ URL thô (PII)"]
   end
   subgraph MONEY["💵 Toàn vẹn tiền"]
@@ -96,7 +109,7 @@ flowchart LR
     H3["H3 · hoàn tiền tách rời"]
   end
   subgraph OPS["⚙️ Vận hành & tính năng"]
-    H5["H5 · TRAINING thiếu quyền học bạ"]
+    H5["H5 · TRAINING thiếu quyền học bạ — ✅ resolved 07/07"]
     H6["H6 · import ca đè cả tháng"]
     H7["H7 · GA4/Pixel: verify env prod"]
     H8["H8 · SCORM/Eval V2 flag OFF"]

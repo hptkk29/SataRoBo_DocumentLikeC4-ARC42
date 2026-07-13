@@ -288,6 +288,21 @@ Hàm này được expose qua `reassignLeadsFromAction(userId)` — quyền `lea
 
 ---
 
+## 7. "Dùng chung" lead ≠ bàn giao (#11 T1)
+
+Ngoài bàn giao/chuyển (đổi hẳn owner), lead còn có chế độ **"dùng chung" trong cơ sở** (`Lead.isSharedWithTeam`, bật/tắt qua `toggleLeadShareAction` — chỉ owner hoặc QL cơ sở `leads:assign`). Khác biệt then chốt:
+
+| | Dùng chung (share) | Bàn giao / chuyển (`transferLead`) |
+|---|---|---|
+| Owner (`assignedToId`) | **Không đổi** | Đổi sang sale/cơ sở mới |
+| Người khác làm được gì | Chỉ **xem + ghi chú** — mutator server chặn qua `actorMayMutateLead` | Sale nhận toàn quyền chăm sóc |
+| Phạm vi | Trong cơ sở (`scopedDb` vẫn cách ly — không xuyên cơ sở) | Có thể liên cơ sở (`toCenterId`) |
+| Dấu vết | Audit + `LeadActivity(NOTE)` | `LeadTransfer` + `LeadActivity(HANDOVER)` (khoá auto-assign) |
+
+Chi tiết cơ chế share (schema, phạm vi đọc mở rộng, e2e): [Phiếu Lead & Pipeline §8](/crm/phieu-lead/).
+
+---
+
 ## Cross-links
 
 - [Phiếu Lead & Pipeline](/crm/phieu-lead/) — state machine trạng thái lead, timeline activity

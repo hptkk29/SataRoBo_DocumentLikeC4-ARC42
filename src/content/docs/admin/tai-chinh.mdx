@@ -19,9 +19,10 @@ app/(admin)/admin/
 │   ├── [id]/page.tsx
 │   ├── _actions.ts    # 8 Server Action
 │   └── _components/
-├── payments/          # Thanh toán — ghi nhận, xác nhận, điều chỉnh
+├── payments/          # Thanh toán — màn xác nhận kế toán: ghi nhận, xác nhận, điều chỉnh, PII break-glass
 │   ├── page.tsx
-│   ├── _actions.ts    # 6 Server Action
+│   ├── [id]/phieu-thu/route.ts  # GET → PDF phiếu thu in (#15 câu 26)
+│   ├── _actions.ts    # 7 Server Action (thêm revealPaymentsPii)
 │   └── _components/
 ├── cong-no/           # Công nợ — aging bucket, nhắc nợ
 │   ├── page.tsx
@@ -43,11 +44,14 @@ lib/
 │   ├── debt.ts        # computeDebt · getDebtRows · getOverdueOrders · remindOverdueSingleOrders
 │   ├── refund.ts      # computeRefund (PRORATE_SESSION/FULL/NONE) · suggestEnrollmentRefund
 │   ├── pricing.ts     # computeEnrollmentPrice (AMOUNT/PERCENT discount)
-│   └── receipt.ts     # issueReceipt (phát biên lai RCP-CC-YY-SEQ, gọi trong tx)
+│   ├── receipt.ts     # issueReceipt (phát biên lai RCP-CC-YY-SEQ, gọi trong tx)
+│   └── pii-mask.ts    # maskNationalId · maskAddress — che CCCD PH + địa chỉ (#15)
+├── pdf/
+│   └── receipt.tsx    # ReceiptPdf — bản in PDF phiếu thu (@react-pdf/renderer, #15)
 ├── orders/
-│   ├── status.ts      # canTransition() · ORDER_STATUS_LABEL · ORDER_TYPE_LABEL
+│   ├── status.ts      # canTransition() · deriveInstallmentBadge() · ORDER_STATUS_LABEL
 │   ├── code.ts        # generateOrderCode() → ORD-YYMMDD-NNNNNN
-│   └── installments.ts # recordInstallmentPlan · markInstallmentPaid
+│   └── installments.ts # recordInstallmentPlan · markInstallmentPaid · approve/rejectInstallmentPlan
 └── vouchers/
     └── compute.ts     # validateAndComputeDiscount() (read-only, caller write trong tx)
 ```
@@ -135,23 +139,25 @@ Mỗi `Order` chứa `OrderItem[]` — polymorphic liên kết `enrollmentId` / 
 
 ### 2a-bis. Duyệt kế hoạch trả góp 2 đợt (`orders/_components/_installment-approval-actions.ts`)
 
-Khi đơn dùng **kế hoạch 2 đợt** (`OrderInstallment`), Sale ghi kế hoạch nhưng **QLCS/Super phải duyệt** trước khi hiệu lực. Trạng thái duyệt lưu ở `Order.installmentApprovalStatus`:
+Khi đơn dùng **kế hoạch 2 đợt** (`OrderInstallment`), Sale ghi kế hoạch nhưng phải có người **duyệt** (quyền `installments:approve`) trước khi tiền đợt 2 được tính vào sổ. Trạng thái duyệt lưu ở `Order.installmentApprovalStatus`:
 
 **Enum `InstallmentApprovalStatus`**: `PENDING_APPROVAL` · `APPROVED` · `REJECTED`.
 
 | Action | Quyền | Tác dụng |
 |---|---|---|
 | `requestInstallmentApprovalAction(orderId)` | `orders:manage` (Sale) | Yêu cầu duyệt kế hoạch 2 đợt → `PENDING_APPROVAL` |
-| `approveInstallmentPlanAction(orderId, reason?)` | `installments:approve` | Duyệt kế hoạch → `APPROVED` |
+| `approveInstallmentPlanAction(orderId, reason?)` | `installments:approve` | Duyệt kế hoạch → `APPROVED` (+ ghi bù `Payment` đợt 2 nếu đã PAID trước lúc duyệt) |
 | `rejectInstallmentPlanAction(orderId, reason)` | `installments:approve` | Từ chối kế hoạch → `REJECTED` (`reason` bắt buộc) |
 
-Cả ba đều đi qua `loadScopedOrder` (cách ly cơ sở) rồi delegate lib `requestInstallmentApproval` / `approveInstallmentPlan` / `rejectInstallmentPlan` (`assertCan` bên trong lib).
+Cả ba đều đi qua `loadScopedOrder` (auth + `scopedDb` cách ly cơ sở, chống IDOR) rồi delegate lib `requestInstallmentApproval` / `approveInstallmentPlan` / `rejectInstallmentPlan`.
 
-:::note[Quyền `installments:approve` tách khỏi `orders:manage`]
-Sale ghi/ sửa đơn (`orders:manage`) **không** tự duyệt được kế hoạch 2 đợt của mình. Quyền `installments:approve` chỉ thuộc `SUPER_ADMIN` và `CENTER_MANAGER` (`lib/auth/permissions.ts`) — phân tách người làm và người duyệt.
+:::note[Gate theo cờ RBAC_V2_ENABLED (#17/#09)]
+Gate **chính** là `checkPermission("installments:approve")` đặt tại wrapper server action — đây là nơi cờ `RBAC_V2_ENABLED` có hiệu lực và sinh shadow-diff. `assertCan` (matrix v1) bên trong lib chỉ còn là **lớp phòng thủ** cho caller gọi thẳng lib (e2e). Role có quyền: **v1** = `SUPER_ADMIN` / `CENTER_MANAGER` / `ACCOUNTANT` · **v2** = `HO_ACCOUNTANT` (chuyển khỏi QLCS — tiền quản lý tập trung ở Hội sở). Sale (`orders:manage`) vẫn **không** tự duyệt được kế hoạch của mình — phân tách người làm và người duyệt.
 :::
 
-### 2b. Thanh toán (`payments/_actions.ts` + `lib/finance/payment.ts`) — 6 Server Action
+Ở cái nhìn danh sách, tiến độ trả góp hiển thị bằng **badge suy diễn** `deriveInstallmentBadge` (`lib/orders/status.ts`): "Đã đóng đợt 1" (đợt 1 PAID, đợt 2 PENDING) / "Trả góp 2 đợt" (đợt 1 chưa PAID) — không thêm enum `OrderStatus` mới.
+
+### 2b. Thanh toán (`payments/_actions.ts` + `lib/finance/payment.ts`) — màn xác nhận của kế toán
 
 | Action | Quyền | Tác dụng |
 |---|---|---|
@@ -160,11 +166,17 @@ Sale ghi/ sửa đơn (`orders:manage`) **không** tự duyệt được kế ho
 | `rejectPaymentAction` | `payments:confirm` | Gọi `rejectPayment()` — optimistic lock, void biên lai, bắt buộc `rejectReason` |
 | `adjustPaymentAction` | `payments:confirm` | Gọi `adjustPayment()` — tạo Payment mới `ADJUSTED`, không sửa bản gốc |
 | `refundPaymentAction` | `payments:confirm` | Gọi `refundPayment()` — tạo Payment âm `REFUNDED` |
-| `getPaymentsAction` | `payments:manage` | Lấy danh sách payment có filter |
+| `queryPayments` | `payments:record` (list gate `payments:manage` ở page) | Danh sách khoản — flat DTO `PaymentListRow`, PII **luôn mask** |
+| `revealPaymentsPii(filters, reason)` | `payments:view-pii` | **Break-glass**: reason ≥10 ký tự + audit `payments.pii-unmasked` **trước** khi trả raw |
 
 Phân quyền xác nhận chi tiết (từ `payments/page.tsx`):
 - **Ghi nhận** (`recordPaymentAction`): `SALES_CSM` + nhân viên có `payments:record`.
 - **Xác nhận / từ chối / điều chỉnh** (`canConfirm`): `ACCOUNTANT` \| `SUPER_ADMIN` \| `CENTER_MANAGER`.
+- **Xem đầy đủ PII** (`canViewPii`): `payments:view-pii` — v1: `SUPER_ADMIN` \| `ACCOUNTANT`; v2: `HO_ACCOUNTANT` \| `CENTER_ACCOUNTANT` (cách ly cơ sở qua `scopedDb`).
+
+**Cột màn xác nhận (#15 câu 32):** bảng `/admin/payments` thêm 7 cột — tên bé, lớp, người thu (tra tên từ `recordedById`), nguồn học viên, tên PH, **CCCD PH**, **địa chỉ**. CCCD (nguồn: cột mới `Student.parentNationalId`, chỉ role có `payments:view-pii` nhập/sửa được ở form học viên) + địa chỉ được **mask mặc định ngay ở server** (`lib/finance/pii-mask.ts`: `0123****89` / `…, quận, tỉnh`); bấm "Xem đầy đủ" → nhập lý do ≥10 ký tự → `revealPaymentsPii` (đường **duy nhất** trả raw, đã `assertPermission` + `writeAudit`).
+
+**Phiếu thu in (#15 câu 26):** cột mã phiếu link tới `GET /admin/payments/[id]/phieu-thu` — PDF in được (`lib/pdf/receipt.tsx`), gate `payments:manage` + `scopedDb` chống IDOR, chỉ in khi có `Receipt` **ACTIVE**, **không in CCCD**. Số phiếu giữ `RCP-CSx-YY-NNNN` per-cơ-sở. Chi tiết: [Thanh toán & Biên lai §4.5, §9](/sis-finance/thanh-toan-bien-lai/).
 
 ### 2c. Mã khuyến mãi (`vouchers/_actions.ts`) — 3 Server Action
 
@@ -462,7 +474,7 @@ Dùng khi rút khoá (`withdrawStudentAction`) — **chỉ gợi ý, không ghi 
 - `send-email-modal.tsx` — gửi email xác nhận đơn
 
 ### `payments/_components/`
-- `payments-client.tsx` — form ghi nhận + bảng với nút per-row Xác nhận/Từ chối/Điều chỉnh
+- `payments-client.tsx` — form ghi nhận + bảng với nút per-row Xác nhận/Từ chối/Điều chỉnh; 7 cột mở rộng (#15) với CCCD PH/địa chỉ mask; nút **"Xem đầy đủ"** mở dialog break-glass (lý do ≥10 ký tự → `revealPaymentsPii`); mã phiếu link tới bản in PDF `/admin/payments/[id]/phieu-thu`
 
 ### `cong-no/_components/`
 - `debt-filter-bar.tsx` — lọc theo cơ sở, bucket quá hạn
@@ -485,3 +497,6 @@ Dùng khi rút khoá (`withdrawStudentAction`) — **chỉ gợi ý, không ghi 
 | Idempotency | `IdempotencyKey` bảng DB trong `confirmPayment` (FIX-H8) |
 | Optimistic lock | `updateMany where updatedAt=expectedAt` → `STALE_WRITE` (FIX-H9) |
 | Phân tách Sales/Kế toán | `recordedById ≠ confirmedById` enforce trong `confirmPayment` (AC5) |
+| Nguồn sự thật "đã nộp" (K3) | Kế hoạch trả góp (`OrderInstallment`) — `recordInstallmentPlan` xoá mềm mọi `Payment [auto:*]` cũ trước khi dựng lại, hết cộng đôi |
+| PII màn thanh toán (#15) | CCCD PH + địa chỉ mask mặc định; break-glass duy nhất `revealPaymentsPii` (`payments:view-pii` + reason ≥10 + audit `payments.pii-unmasked`) |
+| Phiếu thu in (#15) | `GET /admin/payments/[id]/phieu-thu` — chỉ khi `Receipt` ACTIVE, không in CCCD |

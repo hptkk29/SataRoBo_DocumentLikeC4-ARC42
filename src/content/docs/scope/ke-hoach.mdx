@@ -7,6 +7,18 @@ sidebar:
 
 > Kế hoạch **sprint-ready** cho 6 workstream. Mỗi hạng mục có mã (khớp [Tồn đọng & Rủi ro](/scope/ton-dong-rui-ro/)), cách làm theo file/hàm thật, tiêu chí nghiệm thu, kiểm thử và effort (ngày-người).
 
+:::caution[Cập nhật 13/07/2026 — một số tiền đề bên dưới đã LỖI THỜI sau đợt go-live 02–12/07]
+Kế hoạch giữ nguyên làm tài liệu tham chiếu, nhưng khi thực thi cần trừ đi các việc **đã xong** (xác minh từ commit/code nhánh `feat/teacher-ui-teachui`, chi tiết ở [Tồn đọng & Rủi ro](/scope/ton-dong-rui-ro/)):
+- **WS-A / H4 (`A2-1`, `A2-2`)** — ✅ xong 07/07: toàn bộ dashboard đã dùng `scopedDb(actor)`.
+- **WS-A / M1 (`A4-1`–`A4-3`)** — ✅ vượt mục tiêu 10/07: allowlist `@/lib/db` trần từ ~209 còn **3 file** (mục tiêu sprint là ≤120); #03 ĐÓNG, portal dùng `portalDb`.
+- **WS-A / `A5-1`–`A5-2`** — ✅ xong 08–10/07: `Attendance` (#04) + `ReportCard`/`ConversationMessage`/`EvaluationRound` (#03 Pha A backfill + Pha B) đã vào `SCOPED_MODELS`.
+- **WS-C / H5 (`H5-1`–`H5-5`)** — ✅ xong 07/07: `report-cards:review` cấp cho `TRAINING` (commit `1983aae`), seed v2 tương ứng đã vá.
+- **WS-C / M2-1, M2-2** — ✅ đạt cổng 10/07: shadow-report chạy qua workflow read-only, lệch "CẦN XỬ LÝ" = 0 (đèn xanh); còn **M2-3/M2-4** (UI roles hiệu lực + flip `RBAC_V2_ENABLED` theo cohort) và M2-5.
+- **WS-B / B0.3** — ✅ xong: `prisma migrate deploy` chạy tự động khi push `main` (`deploy.yml`); deploy code do **Vercel Git auto-deploy** (job deploy Actions đã gỡ 03/07).
+
+**Vẫn nguyên giá trị:** WS-A/H1 (write-scope — `lib/db-scope.ts` vẫn chỉ chặn method đọc), H9 (`MEDIA_SIGNED_URL` OFF), WS-B/H2-H3-M4, WS-C/H8 (3 flag OFF) + M3, WS-D, WS-E, WS-F.
+:::
+
 ## Lộ trình & thứ tự ưu tiên
 
 ```mermaid
@@ -43,7 +55,7 @@ Bản đầy đủ (in/chia sẻ được) ở `scope/KE-HOACH-TRIEN-KHAI-CHI-TI
 - **Chặn IDOR ghi chéo cơ sở:** mọi thao tác `create` / `update` / `updateMany` / `delete` / `deleteMany` / `upsert` qua `scopedDb(actor)` đều bị validate `centerId` (cả payload `data` lẫn `where`); ghi sai cơ sở bị từ chối **fail-closed**. Có test `[A0-04]` write-path xanh trong CI.
 - **Dashboard sạch:** `ManagerDashboard` không còn query `db` trần — 10 KPI query chuyển sang `scopedDb(actor)`; `CENTER_MANAGER@CS1` chỉ thấy số liệu CS1 (kiểm chứng bằng test cách ly).
 - **Không rò rỉ PII trẻ em:** `MEDIA_SIGNED_URL=true` trên production sau khi verify presign; ảnh học sinh và tài liệu `/portal/bai-giang` phục vụ qua presigned GET R2, link cũ/đoán ID trả `403`.
-- **Giảm bề mặt `@/lib/db` trần:** số entry trong `lib/eslint/db-import-allowlist.mjs` giảm về **0 cho nhóm model nhạy cảm** (`Lead`, `Order`, `Student`, `Payment`) trong phạm vi sprint; tổng allowlist từ ~219 → ≤ 120.
+- **Giảm bề mặt `@/lib/db` trần:** số entry trong `lib/eslint/db-import-allowlist.mjs` giảm về **0 cho nhóm model nhạy cảm** (`Lead`, `Order`, `Student`, `Payment`) trong phạm vi sprint; tổng allowlist từ ~209 → ≤ 120.
 - **Khép tech-debt SCOPE_EXEMPT:** `ReportCard` / `Attendance` / `EvaluationRound` được chuẩn hóa `centerId` non-null và đưa vào `SCOPED_MODELS` (hoặc giữ exempt có lý do văn bản hóa); HMAC secret thiếu env → **crash khi khởi động ở prod** thay vì chỉ `console.warn`.
 - **Bất biến CI:** test `[A0-04-T12-01]` tiếp tục bắt mọi model có `centerId` phải nằm đúng 1 trong 2 set (`SCOPED_MODELS` / `SCOPE_EXEMPT`); thêm test write-path và test cách ly dashboard vào pipeline.
 
@@ -81,11 +93,11 @@ Quy ước cột `Effort (PD)` = người-ngày. Các task con của cùng một
 `resolveMediaUrl` hiện **fail-safe = trả `fileUrl` trần** khi ký lỗi (hinh-anh-consent.mdx §6). Với ảnh trẻ em đây là rủi ro rò rỉ PII — `A3-3` phải quyết định rõ giữ fail-safe (ưu tiên không vỡ trang) hay đổi fail-closed (ưu tiên bảo mật) và ghi vào ADR.
 :::
 
-#### M1 — Migrate ~219 file `@/lib/db` trần → `scopedDb` (MEDIUM)
+#### M1 — Migrate ~209 file `@/lib/db` trần → `scopedDb` (MEDIUM)
 
 | ID | Hạng mục | Cách làm (file/hàm cụ thể + bước kỹ thuật) | Tiêu chí nghiệm thu | Kiểm thử | Effort (PD) | Phụ thuộc |
 |---|---|---|---|---|---|---|
-| `A4-1` | Phân loại allowlist theo độ nhạy | Đọc `lib/eslint/db-import-allowlist.mjs` (~219 entry). Gán nhãn mỗi file theo model chạm tới: **P0** (`Lead`/`Order`/`Student`/`Payment`), **P1** (model khác trong `SCOPED_MODELS`), **P2** (chỉ model không scope như `Post`/`OrgUnit`). Xuất bảng theo dõi để migrate theo lô. | Có danh sách P0/P1/P2 với số lượng từng nhóm; định nghĩa thứ tự migrate | — (chỉ phân loại) | 1–2 | — |
+| `A4-1` | Phân loại allowlist theo độ nhạy | Đọc `lib/eslint/db-import-allowlist.mjs` (~209 entry). Gán nhãn mỗi file theo model chạm tới: **P0** (`Lead`/`Order`/`Student`/`Payment`), **P1** (model khác trong `SCOPED_MODELS`), **P2** (chỉ model không scope như `Post`/`OrgUnit`). Xuất bảng theo dõi để migrate theo lô. | Có danh sách P0/P1/P2 với số lượng từng nhóm; định nghĩa thứ tự migrate | — (chỉ phân loại) | 1–2 | — |
 | `A4-2` | Migrate lô P0 (model nhạy cảm) | Với mỗi file P0: lấy `actor` qua `getActor()`/`resolveActor()`, đổi `import { db }` đọc/ghi model nhạy cảm sang `scopedDb(actor)`; giữ `db` trần cho thao tác hạ tầng (kèm `bypass: true` + `logScopeBypass` nếu cần). **Xóa file khỏi allowlist** sau khi migrate để ESLint khóa cứng. | Toàn bộ entry P0 = 0 trong allowlist; ESLint chặn import `@/lib/db` mới ở `app/(admin)`/`app/(portal)` | Lint xanh + test cách ly cho từng module P0 | 5–7 | `A1-2`, `A4-1` |
 | `A4-3` | Migrate lô P1 (giai đoạn 2, tùy chọn trong sprint) | Lặp `A4-2` cho nhóm P1; có thể tách sang sprint kế. Mục tiêu sprint này: tổng allowlist ≤ 120. P2 chỉ cần ghi chú "an toàn" (model không `centerId`), không bắt buộc migrate. | Allowlist ≤ 120; báo cáo tiến độ về 0 cho các sprint sau | Lint + regression theo module | 3–6 | `A4-2` |
 

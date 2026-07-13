@@ -7,6 +7,10 @@ sidebar:
 
 > Đào sâu nhóm **Nhân sự & Giáo viên** — bao gồm 4 khu vực code: `nhan-su/`, `teachers/`, `cham-cong/`, và `jobs/`+`honors/`. Mọi mô tả lấy từ file `actions.ts` / `_actions.ts` + `lib/auth/permissions.ts` + `prisma/schema.prisma` thật.
 
+:::caution[GV thuần không còn làm việc trên admin (flip 10/07/2026)]
+Từ khi flag `TEACHER_SITE_ENABLED` mặc định **ON** (10/07/2026), **giáo viên thuần** (vai trò nhân sự duy nhất là `TEACHER`) đăng nhập `admin.satarobo.vn` bị `decideRoute` (`lib/auth/route-policy.ts`) chuyển sang **site giáo viên riêng** `giaovien.satarobo.vn` — GV **kiêm nhiệm** (thêm vai trò CM/Sale/HR…) vẫn làm việc trên admin như cũ. Bảng công của GV nay xem được ngay trên site GV (`/teacher/bang-cong`); các trang admin trong tài liệu này (chấm công, lịch ca, chỉnh công…) vẫn là nơi **quản lý/HR** thao tác. Xem [Site giáo viên](/teacher/tong-quan/).
+:::
+
 ## Vị trí code
 
 | Module | Route | File chính |
@@ -139,6 +143,8 @@ Guard chung: `requireTeacherManager(targetUserId)` — `can(session.user, "emplo
 ---
 
 ## 4. Luồng Chấm công
+
+> **Lưu ý cho GV thuần:** từ flip 10/07/2026, GV thuần xem bảng công/lịch ca của mình trên site GV (`/teacher/bang-cong` — xem [Site giáo viên](/teacher/tong-quan/)); các route admin dưới đây phục vụ nhân viên văn phòng + quản lý/HR (duyệt ca, chỉnh công, checklist cơ sở).
 
 ### 4.1 Enums chấm công
 
