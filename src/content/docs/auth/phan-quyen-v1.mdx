@@ -42,7 +42,7 @@ Enum `Role` trong `prisma/schema.prisma` — 9 giá trị (Phase T0.1 đổi tê
 
 ### Định nghĩa
 
-Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"<resource>:<verb>"`. Tổng cộng **153 action** (Phase 5.13 + FixLMS: thêm `training:manage`, `trials:config`, `lesson-change:approve`, `teaching-materials:view-own-class`, `installments:approve`; go-live RBAC 07/2026 thêm 6 action: `leads:import`, `leads:view-pii`, `payments:view-pii`, `audit-logs:view-pii`, `reports:training`, `assignments:assign-own`).
+Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"<resource>:<verb>"`. **Production hiện có 152 action** (Phase 5.13 + FixLMS: thêm `training:manage`, `trials:config`, `lesson-change:approve`, `teaching-materials:view-own-class`, `installments:approve`; go-live RBAC 07/2026 thêm 5 action: `leads:import`, `leads:view-pii`, `payments:view-pii`, `audit-logs:view-pii`, `reports:training`). Action thứ **153** — `assignments:assign-own` ("Giao bài" trên site GV) — 🚧 mới có trên nhánh `feat/teacher-ui-teachui`, chưa deploy.
 
 `lib/auth/action-registry.ts` export `ACTION_REGISTRY = ALL_ACTIONS` (object keys của `PERMISSIONS`) làm single source of truth cho validator và UI dropdown gán quyền.
 
@@ -60,7 +60,7 @@ Type `Action` trong `lib/auth/permissions.ts` là union string literal dạng `"
 | `enrollments` / `completions` | 8 | `enrollments:transfer`, `enrollments:cancel`, `completions:manage` |
 | `sessions` / `attendance` | 6 | `sessions:create`, `attendance:mark`, `attendance:edit` |
 | `curriculum` / `courses` / `course-packages` | 10 | `curriculum:delete`, `courses:edit`, `course-packages:edit` |
-| `questions` / `exams` / `assignments` | 15 | `questions:author`, `exams:grade`, `assignments:grade`, `assignments:assign-own` |
+| `questions` / `exams` / `assignments` | 14 (+1 🚧) | `questions:author`, `exams:grade`, `assignments:grade`, 🚧 `assignments:assign-own` (nhánh TeachUI) |
 | `evaluations` / `report-cards` / `satacoin` | 6 | `evaluations:view-aggregate`, `report-cards:review`, `satacoin:manage` |
 | `media` / `documents` / `teaching-materials` | 7 | `media:approve`, `documents:upload`, `teaching-materials:view-own-class` |
 | `hr_attendance` | 3 | `hr_attendance:checkin`, `hr_attendance:view`, `hr_attendance:adjust` |
@@ -316,7 +316,7 @@ enum GrantType {
 | `canViewLeadPii(user)` | Được xem PII lead (`leads:view-pii`, #11 T2). **Cố ý** gọi `can()` v1 trực tiếp (không qua `checkPermission`): action mới chưa seed v2 trên prod (seed-prod-roles khoá tới sau flip #09) — đi qua shadow sẽ đẻ lệch giả làm bẩn đồng hồ #01. Grant per-user ALLOW vẫn ăn vì đi qua `can()` |
 | `isSuperAdmin(role)` | Shortcut kiểm tra SUPER_ADMIN |
 | `isRole(role, ...allowed)` | Kiểm tra role đơn thuần (không xét roles[]) |
-| `ALL_ACTIONS` | `Object.keys(PERMISSIONS)` — danh sách 153 action, single source of truth |
+| `ALL_ACTIONS` | `Object.keys(PERMISSIONS)` — danh sách action, single source of truth (**152 trên production**; 153 trên nhánh TeachUI) |
 
 ---
 

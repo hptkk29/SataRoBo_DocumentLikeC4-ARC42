@@ -26,8 +26,8 @@ import C4View from "../../../components/C4View.astro";
 ## Sự thật cốt lõi (từ code)
 
 - **1 provider duy nhất**: Credentials (email + bcrypt), JWT strategy. Phụ huynh kích hoạt/đăng nhập qua **OTP** (HMAC-SHA256, TTL 5 phút).
-- **Định tuyến tập trung**: 3 domain (public/admin/portal) + 2 domain legacy redirect; rule host×role **chỉ** ở `decideRoute()` — không sửa `proxy.ts`.
-- **RBAC đang chạy là v1**: 9 vai trò (thêm `TRAINING` — Đào tạo, quản lý toàn bộ LMS), **153 action** `resource:verb` (6 action mới đợt go-live 07/2026, gồm 3 action break-glass `*:view-pii`), multi-role = **union**. Thứ tự: SUPER_ADMIN bypass → grant DENY → grant ALLOW → union matrix.
+- **Định tuyến tập trung**: 4 domain (public/admin/portal/**giaovien** — site GV, ON từ 10/07/2026) + host tĩnh sale + 2 domain legacy redirect; rule host×role **chỉ** ở `decideRoute()` — không sửa `proxy.ts`.
+- **RBAC đang chạy là v1**: 9 vai trò (thêm `TRAINING` — Đào tạo, quản lý toàn bộ LMS), **152 action** `resource:verb` trên production (5 action mới đợt go-live 07/2026, gồm 3 action break-glass `*:view-pii`; action 153 `assignments:assign-own` 🚧 trên nhánh TeachUI), multi-role = **union**. Thứ tự: SUPER_ADMIN bypass → grant DENY → grant ALLOW → union matrix.
 - **RBAC v2 sẵn sàng flip nhưng `RBAC_V2_ENABLED` vẫn OFF** — call-site admin đã wire đại trà qua `checkPermission()` (shadow v1↔v2, ghi `RbacShadowDiff`); seed v2 14 role + patch `UserOrgRole` đã xong trên prod; **đèn xanh cổng lệch 10/07** (CẦN XỬ LÝ = 0, 15 lệch còn lại là thu hẹp có chủ đích). Còn lại: smoke 9 vai trò + diễn tập rollback → flip trước UAT 20/07.
 - **Cách ly cơ sở bằng Prisma Extension**: `scopedDb(actor)` tự chèn `centerId IN [...]`; CS1 không thấy CS2 (test CI bắt buộc). Ngoại lệ hẹp: học bù cross-center (`withMakeupException`, 4 model).
 - **Vô hiệu phiên tức thì**: `tokenVersion` + `isActive` + `deletedAt` kiểm mỗi request `/admin/*`.

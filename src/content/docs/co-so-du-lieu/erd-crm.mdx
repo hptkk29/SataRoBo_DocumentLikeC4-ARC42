@@ -37,7 +37,7 @@ Cross-link: [Tổng quan CRM](/crm/tong-quan/) · Tất cả tên field và quan
 | **TrialClassSession** | Từng buổi của lớp trải nghiệm (sinh tự động khi tạo lớp). |
 | **TrialEnrollment** | Ghi danh 1 LeadChild vào 1 TrialClassV2. |
 | **TrialAttendance** | Điểm danh + nhận xét per buổi per LeadChild. |
-| **TrialRubricEval** | Phiếu đánh giá buổi trải nghiệm theo **rubric thang 8.0** — 1 phiếu/TrialEnrollment (`@unique`); GV site chấm, xuất PDF. |
+| **TrialRubricEval** 🚧 | *(Chưa lên production — nhánh TeachUI)* Phiếu đánh giá buổi trải nghiệm theo **rubric thang 8.0** — 1 phiếu/TrialEnrollment (`@unique`); GV site chấm, xuất PDF. |
 | **CommissionStatement** | Kỳ hoa hồng (DRAFT → APPROVED → REOPENED), tổng hợp CommissionLine. |
 | **CommissionLine** | Dòng hoa hồng cụ thể: tier, amount, clawback, leadId. |
 | **CommissionRateConfig** | Tỉ lệ hoa hồng theo tier × kỳ thời gian (thay hằng số, Σ ≤ 8%). |
@@ -601,7 +601,7 @@ Lead (1) ──→ LeadChild (N)
 - **Lead.childName / childAge** (field cũ) giữ đọc-only 2-phase — code mới đọc qua `LeadChild`.
 - 1 LeadChild có thể ghi danh nhiều TrialClassV2, nhưng chỉ 1 enrollment ACTIVE tại 1 thời điểm (partial-unique trong migration).
 - **TrialClass** (v1) gắn trực tiếp vào Lead, giữ đọc-only; **TrialClassV2** gắn qua LeadChild.
-- **TrialRubricEval** (site GV): 1 phiếu/`TrialEnrollment` (`trialEnrollmentId @unique`), ref **phẳng** tới TrialEnrollment + buổi (không FK — blast radius nhỏ). `scores` là JSON `criterionId → points` theo 6 tiêu chí (focus/interact/keyboard/experience/absorb/logic); cấu trúc rubric **cố định trong `lib/trial/rubric.ts`**, không drive bằng DB. GV lưu xong xuất PDF ngay.
+- **TrialRubricEval** (site GV — 🚧 chưa lên production, nhánh `feat/teacher-ui-teachui`): 1 phiếu/`TrialEnrollment` (`trialEnrollmentId @unique`), ref **phẳng** tới TrialEnrollment + buổi (không FK — blast radius nhỏ). `scores` là JSON `criterionId → points` theo 6 tiêu chí (focus/interact/keyboard/experience/absorb/logic); cấu trúc rubric **cố định trong `lib/trial/rubric.ts`**, không drive bằng DB. GV lưu xong xuất PDF ngay.
 
 ### Commission flow
 

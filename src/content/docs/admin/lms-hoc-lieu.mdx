@@ -415,7 +415,7 @@ Kho **đề bài mẫu** gắn với khung chương trình (`Curriculum`) và bu
 
 Quyền xem/tạo: `assignments:create`. Học viên và GV không có quyền này → bị redirect về `/assignments`.
 
-**GV giao template từ site GV (#06 L6):** GV không cần vào admin — màn "Chấm bài" site GV (`/teacher/cham-bai`) có dialog **"Giao bài"** (`assignTemplateAction`): chọn template từ thư viện này + lớp mình + hạn nộp → sinh `Assignment` **PUBLISHED ngay** + clone câu hỏi + tạo submission `NOT_SUBMITTED` cho HV active. Quyền khoá 2 lớp: capability riêng `assignments:assign-own` (`SUPER_ADMIN`/`CENTER_MANAGER`/`TEACHER`) + `classId ∈ actor.assignedClassIds` (cấp LỚP — GV không soạn/sửa kho, chỉ giao lại). Chi tiết → [Bài tập, Kỹ năng & Rubric](/lms/bai-tap-ky-nang/).
+**🚧 GV giao template từ site GV (#06 L6 — nhánh TeachUI, chưa lên production):** GV không cần vào admin — màn "Chấm bài" site GV (`/teacher/cham-bai`) có dialog **"Giao bài"** (`assignTemplateAction`): chọn template từ thư viện này + lớp mình + hạn nộp → sinh `Assignment` **PUBLISHED ngay** + clone câu hỏi + tạo submission `NOT_SUBMITTED` cho HV active. Quyền khoá 2 lớp: capability riêng `assignments:assign-own` (`SUPER_ADMIN`/`CENTER_MANAGER`/`TEACHER`) + `classId ∈ actor.assignedClassIds` (cấp LỚP — GV không soạn/sửa kho, chỉ giao lại). Chi tiết → [Bài tập, Kỹ năng & Rubric](/lms/bai-tap-ky-nang/).
 
 **Cấu trúc thư mục:**
 ```

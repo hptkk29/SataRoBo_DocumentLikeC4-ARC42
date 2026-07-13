@@ -26,7 +26,7 @@ Mỗi ADR: **Bối cảnh → Quyết định → Hệ quả → Trạng thái**
 - **Trạng thái**: ✅ Accepted. Xem [RBAC v2](/auth/rbac-v2/).
 
 ## ADR-04 — RBAC động trong DB, ALLOW thắng, flip sau shadow
-- **Bối cảnh**: matrix tĩnh v1 (9 role — gồm PARENT, 153 action tính đến 12/07/2026, baseline 147) khó mở rộng theo cơ sở/phạm vi.
+- **Bối cảnh**: matrix tĩnh v1 (9 role — gồm PARENT, **152 action** trên production tính đến 12/07/2026, baseline 147; +1 action 🚧 nhánh TeachUI = 153) khó mở rộng theo cơ sở/phạm vi.
 - **Quyết định**: `RoleDef` (14 role v2) + `RolePermission(action, scopeType)` + `UserOrgRole`; multi-role = union, **ALLOW thắng** (chưa DENY override); chạy **shadow** (so v1/v2 → `RbacShadowDiff`) trước khi flip; cổng `isSafeToEnableRbacV2` (7 ngày 0 lệch).
 - **Hệ quả**: ✅ an toàn khi chuyển; ⚠️ `RBAC_V2_ENABLED` còn OFF — runtime vẫn v1.
 - **Trạng thái**: 🟡 Shadow — **đèn xanh cổng lệch 10/07/2026** (lệch "CẦN XỬ LÝ" = 0, 15 lệch có chủ đích; seed v2 đã vá, runbook diễn tập rollback sẵn) → sẵn sàng flip. Xem [phân quyền v1](/auth/phan-quyen-v1/) · [v2](/auth/rbac-v2/).
@@ -88,7 +88,7 @@ Mỗi ADR: **Bối cảnh → Quyết định → Hệ quả → Trạng thái**
 ## ADR-14 — Site giáo viên riêng `giaovien.satarobo.vn` (đảo quyết định Doc 15 §0)
 - **Bối cảnh**: Doc 15 §0 từng **loại** "teacher domain riêng" khỏi scope (GV làm việc trên admin theo role). Phiếu BGĐ **câu 7** (ký 04/07/2026) duyệt lại: làm site giáo viên riêng.
 - **Quyết định**: **đảo quyết định cũ** — route group `app/(teacher)/teacher/` phục vụ host `giaovien.satarobo.vn`, định tuyến qua `decideRoute()` (không sửa `proxy.ts` rule); rollout **2-phase** bằng flag `TEACHER_SITE_ENABLED` (OFF = hành vi cũ y nguyên). **Flip mặc định ON 10/07/2026** sau khi site GV đủ ~13+ route dữ liệu thật (lịch dạy, điểm danh 6 nhãn, bảng công, giao bài, tài liệu, học bạ, Trial…).
-- **Hệ quả**: ✅ GV thuần đăng nhập `admin.satarobo.vn` được chuyển sang site GV (GV kiêm nhiệm vẫn ở admin); UI riêng theo design system TeachUI; có job CI `e2e-teacher` gác. ⚠️ Rollback = đặt env `TEACHER_SITE_ENABLED="false"` trên Vercel + redeploy (không cần revert code).
+- **Hệ quả**: ✅ GV thuần đăng nhập `admin.satarobo.vn` được chuyển sang site GV (GV kiêm nhiệm vẫn ở admin); UI production = bản port batch 1–4 (🚧 reskin TeachUI nằm trên nhánh `feat/teacher-ui-teachui`, chưa merge); có job CI `e2e-teacher` gác. ⚠️ Rollback = đặt env `TEACHER_SITE_ENABLED="false"` trên Vercel + redeploy (không cần revert code).
 - **Trạng thái**: ✅ Accepted — flip ON 10/07/2026. Xem [định tuyến host](/auth/dinh-tuyen-host/).
 
 ## ADR-15 — Vercel Git auto-deploy là nguồn deploy duy nhất (bỏ job deploy Actions)

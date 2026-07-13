@@ -15,7 +15,7 @@ Các fix **PH-1** (split-brain Payment), **PH-2** (Lead→REGISTERED), **C4/C5**
 **Còn lại:** đảm bảo `prisma migrate deploy` chạy trên **staging/prod** (mới có ở repo/local) — xác minh bằng `prisma migrate status` mỗi môi trường trước go-live.
 :::
 
-:::tip[Cập nhật 13/07/2026 — đã xử lý trong đợt go-live 02–12/07 (xác minh từ commit/code nhánh `feat/teacher-ui-teachui`)]
+:::tip[Cập nhật 13/07/2026 — đã xử lý trong đợt go-live 02–12/07 (tất cả mục dưới đã merge vào `origin/main` = production)]
 | Mục | Trạng thái | Ngày | Commit ref |
 |---|---|---|---|
 | **H4** — dashboard raw db | ✅ **RESOLVED** — toàn bộ dashboard (manager/sales/accountant/teacher/marketing-hr) dùng `scopedDb(actor)` | 07/07/2026 | `f4aa723` + batch scopedDb C2 |

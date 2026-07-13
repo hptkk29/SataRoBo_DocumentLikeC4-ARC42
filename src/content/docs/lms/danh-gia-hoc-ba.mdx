@@ -393,7 +393,11 @@ const existing = await tx.evalResponse.findFirst({
 
 ---
 
-## 5C. Phiếu đánh giá Trial — rubric thang 8.0 (site GV)
+## 5C. 🚧 Phiếu đánh giá Trial — rubric thang 8.0 (site GV — chưa lên production)
+
+:::note[Trạng thái]
+Mục này thuộc nhánh `feat/teacher-ui-teachui` (chưa merge vào `main`) — production **chưa có** trang `/teacher/trial` lẫn model `TrialRubricEval`.
+:::
 
 Khác `SESSION_EVAL` (form động qua `EvalForm`), phiếu đánh giá **buổi trải nghiệm** dùng bộ rubric **CỐ ĐỊNH trong code** (`lib/trial/rubric.ts`): 3 nhóm × 2 tiêu chí (Thái độ học tập · Thao tác máy tính · Tư duy học tập), mỗi tiêu chí chọn 1 trong 3 mức điểm, tổng tối đa `RUBRIC_MAX = 8`. Xếp loại theo `rankOf(total)`: **Tốt** ≥ 6.5 · **Khá** ≥ 5 · **Trung bình** ≥ 3.5 · còn lại **Cần cố gắng**.
 
@@ -702,4 +706,4 @@ Font: `NotoSans-Regular.ttf` / `NotoSans-Bold.ttf` từ `public/fonts/` (hỗ tr
 | Tiêu chí năng lực theo khóa | `/admin/report-cards/criteria/` | Đào tạo cấu hình `ReportCardCriterion` |
 | Hồ sơ học viên (xem học bạ) | `/admin/hoc-vien/[id]/` | Xem danh sách học bạ của 1 HV |
 | Site GV — học bạ lớp mình | [`/teacher/hoc-ba`](/teacher/tong-quan/) | GV nhập/nộp (capability `manage`); mốc buổi 5/12 |
-| Site GV — phiếu Trial rubric 8.0 | [`/teacher/trial`](/teacher/tong-quan/) | GV nhập phiếu + xuất PDF (`TrialRubricEval`) |
+| 🚧 Site GV — phiếu Trial rubric 8.0 | [`/teacher/trial`](/teacher/tong-quan/) | *(nhánh TeachUI, chưa deploy)* GV nhập phiếu + xuất PDF (`TrialRubricEval`) |

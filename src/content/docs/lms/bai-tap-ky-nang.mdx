@@ -237,7 +237,11 @@ Luồng:
 
 `cloneQuestionForAssignment` sao chép nguyên field câu hỏi (type/text/explanation/imageUrl/difficulty/tags/`curriculumId`/`courseId`/`points`/`timeLimitSec`/`lessonId`/correctAnswer/isPublic/notes) + `choices` (order/text/isCorrect/imageUrl). GV mở lớp sẽ thấy bài `DRAFT` sẵn để rà rồi `publish`.
 
-### GV giao bài từ site GV — `assignTemplateAction` (#06 L6)
+### 🚧 GV giao bài từ site GV — `assignTemplateAction` (#06 L6 — chưa lên production)
+
+:::note[Trạng thái]
+Tính năng này (dialog "Giao bài" + action `assignments:assign-own`) thuộc nhánh `feat/teacher-ui-teachui`, **chưa merge vào `main`** — production GV mới chấm bài trên site GV, chưa tự giao template.
+:::
 
 Ngoài đường tự sinh khi tạo lớp ở trên, GV **tự giao** một template cho lớp mình ngay trên **site giáo viên** `/teacher/cham-bai` (dialog "Giao bài" — `assign-dialog.tsx`, action `assignTemplateAction` @ `app/(teacher)/teacher/cham-bai/_actions.ts`):
 

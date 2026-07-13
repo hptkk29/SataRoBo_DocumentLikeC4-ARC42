@@ -1,11 +1,11 @@
 ---
 title: Tổng quan ERD — Cơ sở dữ liệu
-description: Bản đồ cơ sở dữ liệu Sata Robo — 171 model chia theo bounded context, kèm quy ước thiết kế chung.
+description: Bản đồ cơ sở dữ liệu Sata Robo — 170 model (production) chia theo bounded context, kèm quy ước thiết kế chung.
 sidebar:
   order: 1
 ---
 
-> ERD sinh từ `prisma/schema.prisma` THẬT (PostgreSQL/Supabase, Prisma 5) — đồng bộ code ngày 12/07/2026. Toàn DB hiện có **171 model · 123 enum**, chia theo **5 bounded context**. Mỗi context có trang ERD riêng (Mermaid `erDiagram`).
+> ERD sinh từ `prisma/schema.prisma` THẬT (PostgreSQL/Supabase, Prisma 5) — đồng bộ **production** (`origin/main`, commit `47a04ea`, 12/07/2026). DB production hiện có **170 model · 123 enum**, chia theo **5 bounded context**. Mỗi context có trang ERD riêng (Mermaid `erDiagram`). *(Nhánh TeachUI chưa merge thêm model `TrialRubricEval` → 171 — xem note bên dưới.)*
 
 :::note[Cập nhật theo main mới nhất]
 So với bản tài liệu trước, main thêm 5 model — `AssignmentTemplate`(+`AssignmentTemplateQuestion`), `ConversationMessage`, `LeadTrialHistory`, `RefundRequest` — và 4 enum: `ConversationSide`, `RefundStatus`, `RefundTrigger`, `ScormCompletion`. Đã bổ sung vào các trang ERD tương ứng.
@@ -16,7 +16,9 @@ Nhánh `fixlms` thêm **3 enum** (đưa tổng lên 123): `OrderKind` (COURSE/PR
 :::
 
 :::note[Cập nhật 12/07/2026]
-Model **mới duy nhất** so với `fixlms`: `TrialRubricEval` — phiếu đánh giá buổi trải nghiệm theo rubric thang 8.0 của site GV (1 phiếu/`TrialEnrollment`, xuất PDF) — đưa tổng lên **171 model** (enum giữ 123). Xem cụm Trial trong [ERD CRM](/co-so-du-lieu/erd-crm/). Field mới trên model có sẵn: `Lead.isSharedWithTeam/sharedAt/sharedById` (#11 — "dùng chung" lead trong cùng cơ sở), `Lead.expectedCourseId/expectedProductId` (G2 — khoá/sản phẩm dự kiến theo loại đơn), `Student.parentNationalId` (#15 — CCCD phụ huynh, PII mask + audit khi xem), `ConversationMessage.centerId` (#03 — denormalize để cách ly cơ sở).
+Field mới trên model có sẵn (đều **đã lên production**): `Lead.isSharedWithTeam/sharedAt/sharedById` (#11 — "dùng chung" lead trong cùng cơ sở), `Lead.expectedCourseId/expectedProductId` (G2 — khoá/sản phẩm dự kiến theo loại đơn), `Student.parentNationalId` (#15 — CCCD phụ huynh, PII mask + audit khi xem), `ConversationMessage.centerId` (#03 — denormalize để cách ly cơ sở).
+
+🚧 **Chưa lên production**: model `TrialRubricEval` — phiếu đánh giá buổi trải nghiệm theo rubric thang 8.0 của site GV (1 phiếu/`TrialEnrollment`, xuất PDF) — nằm trên nhánh `feat/teacher-ui-teachui`, khi merge sẽ đưa tổng lên **171 model** (enum giữ 123). Xem cụm Trial trong [ERD CRM](/co-so-du-lieu/erd-crm/).
 :::
 
 ## 5 bounded context
@@ -24,7 +26,7 @@ Model **mới duy nhất** so với `fixlms`: `TrialRubricEval` — phiếu đá
 | Context | Số model | Trang ERD |
 |---|---|---|
 | **Người dùng, Tổ chức & Nhân sự** | ~31 | [→](/co-so-du-lieu/erd-auth-org/) |
-| **CRM** (Lead, Trial, Commission, Messenger) | ~31 | [→](/co-so-du-lieu/erd-crm/) |
+| **CRM** (Lead, Trial, Commission, Messenger) | ~30 (🚧 +1 `TrialRubricEval` khi merge nhánh TeachUI) | [→](/co-so-du-lieu/erd-crm/) |
 | **SIS & Finance** (Học viên, Enrollment, Order, Payment) | ~28 | [→](/co-so-du-lieu/erd-sis-finance/) |
 | **LMS** (Curriculum, Lớp/Buổi, Bài tập/Thi, SCORM, Học bạ) | ~37 | [→](/co-so-du-lieu/erd-lms/) |
 | **Vận hành & Hệ thống** (Kho, Web, CSKH, Email, Audit) | ~36 | [→](/co-so-du-lieu/erd-vanhanh-hethong/) |
